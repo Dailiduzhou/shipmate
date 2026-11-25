@@ -1,0 +1,543 @@
+//go:build linux
+
+package sandbox
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+// 隔离链建立失败的显式退出码（父进程据此翻译为 ErrIsolationSetup）。
+const (
+	childExitUnshareFailed = 66
+	childExitMapFailed     = 67
+	childExitMountFailed   = 68
+	childExitLimitFailed   = 69
+	childExitExecFailed    = 70
+	childSetupFailPrefix   = "SBXSETUPFAIL:"
+)
+
+// defaultDevNodes 为必须提供的最小设备集合：全部为宿主共享的无害内核节点，
+// bind 源不存在或 bind 失败一律 Fail-Closed。
+var defaultDevNodes = []string{"/dev/null", "/dev/zero", "/dev/random", "/dev/urandom"}
+
+// childCfg 是父进程与隔离子进程之间的完整装配指令（临时文件 0600，一次性消费）。
+type childCfg struct {
+	Rootfs    string     `json:"rootfs"`
+	Workspace string     `json:"workspace"`
+	Mounts    []string   `json:"mounts"`
+	DevNodes  []string   `json:"dev_nodes"`
+	ProbeSrc  string     `json:"probe_src"`
+	Argv      []string   `json:"argv"`
+	Env       []string   `json:"env"`
+	UID       int        `json:"uid"`
+	GID       int        `json:"gid"`
+	Limits    ExecBudget `json:"limits"`
+}
+
+// ---- 内核能力探测 ----
+
+var isolationProbeOnce atomic.Value
+
+// platformIsolationAvailable 实测本机内核是否支持受控隔离原语
+// （非特权 user namespace + uid_map + tmpfs + chroot）。结论进程内缓存；
+// 不支持即 ErrUnsupportedPlatform（Fail-Closed，绝不降级明跑）。
+func platformIsolationAvailable() error {
+	if runtime.GOOS != "linux" {
+		return fmt.Errorf("%w: local backend requires linux", ErrUnsupportedPlatform)
+	}
+	if v := isolationProbeOnce.Load(); v != nil {
+		if err, ok := v.(error); ok {
+			return err
+		}
+		return nil
+	}
+	err := probeIsolationKernel()
+	isolationProbeOnce.Store(err)
+	return err
+}
+
+func probeIsolationKernel() error {
+	self, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("resolve executable: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.Command(self, "__sbx-child", "__probe__")
+	cmd.Env = []string{"PATH=/usr/bin:/bin"}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	res, err := RunCaptured(ctx, cmd, ExecBudget{WallClock: 10 * time.Second, OutputCapBytes: 16 * 1024})
+	if err != nil {
+		return fmt.Errorf("%w: probe exec: %v", ErrUnsupportedPlatform, err)
+	}
+	if res.ExitCode != 0 {
+		return fmt.Errorf("%w: probe exit=%d: %s",
+			ErrUnsupportedPlatform, res.ExitCode, sanitizeLine(strings.TrimSpace(string(res.Stderr))))
+	}
+	return nil
+}
+
+// ---- 父进程侧：驱动一次隔离区执行 ----
+
+func runSandboxChild(ctx context.Context, in *localInstance, argv []string, budget ExecBudget) (ExecResult, error) {
+	if budget.WallClock <= 0 {
+		budget = DefaultExecBudget()
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return ExecResult{}, err
+	}
+	env, err := BuildSandboxEnv("/tmp", in.env)
+	if err != nil {
+		return ExecResult{}, err
+	}
+	cfg := childCfg{
+		Rootfs:    in.rootfs,
+		Workspace: in.workspace,
+		Mounts:    append([]string{}, in.mounts...),
+		DevNodes:  defaultDevNodes,
+		ProbeSrc:  self,
+		Argv:      argv,
+		Env:       env,
+		UID:       sandboxUID,
+		GID:       sandboxGID,
+		Limits:    budget,
+	}
+	raw, err := encodeJSON(cfg)
+	if err != nil {
+		return ExecResult{}, err
+	}
+	cfgPath := filepath.Join(in.dir, fmt.Sprintf("child-%d.json", time.Now().UnixNano()))
+	if err := AtomicWriteFile(cfgPath, raw, 0o600); err != nil {
+		return ExecResult{}, err
+	}
+	defer os.Remove(cfgPath)
+
+	cmd := exec.Command(self, "__sbx-child", cfgPath)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
+	var hookErr error
+	var livePid int
+	res, rerr := RunCapturedWithStartHook(ctx, cmd, budget, func(pid int) {
+		livePid = pid
+		in.liveMu.Lock()
+		in.liveCmds[pid] = struct{}{}
+		in.liveMu.Unlock()
+		if werr := writeRunFile(in.dir, pid, argv[0]); werr != nil {
+			hookErr = werr
+		}
+	})
+	if livePid != 0 {
+		in.liveMu.Lock()
+		delete(in.liveCmds, livePid)
+		in.liveMu.Unlock()
+		_ = os.Remove(runFilePath(in.dir, livePid))
+	}
+	if hookErr != nil {
+		return res, hookErr
+	}
+	if rerr != nil {
+		return res, rerr
+	}
+	if res.ExitCode >= childExitUnshareFailed && res.ExitCode <= childExitExecFailed {
+		return res, fmt.Errorf("%w: %s", ErrIsolationSetup, lastSetupFailure(res.Stderr))
+	}
+	return res, nil
+}
+
+func runFilePath(dir string, pid int) string {
+	return filepath.Join(dir, fmt.Sprintf("run-%d.run", pid))
+}
+
+type runFile struct {
+	PID       int    `json:"pid"`
+	StartTime int64  `json:"start_time"`
+	Argv0     string `json:"argv0"`
+	CreatedAt string `json:"created_at"`
+}
+
+func writeRunFile(dir string, pid int, argv0 string) error {
+	st, err := readProcStartTime(pid)
+	if err != nil {
+		return err
+	}
+	raw, err := encodeJSON(runFile{
+		PID: pid, StartTime: st, Argv0: sanitizeLine(argv0),
+		CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
+	})
+	if err != nil {
+		return err
+	}
+	return AtomicWriteFile(runFilePath(dir, pid), raw, 0o600)
+}
+
+// reapRunFiles 依据心跳核杀崩溃遗留进程组：pid 存在且 starttime 匹配才动手
+// （防 PID 复用误伤）；runfile 无论进程是否存在一律清除。
+func reapRunFiles(dir string) []string {
+	var failures []string
+	matches, _ := filepath.Glob(filepath.Join(dir, "run-*.run"))
+	for _, m := range matches {
+		raw, err := os.ReadFile(m)
+		if err != nil {
+			failures = append(failures, "runfile read: "+err.Error())
+			continue
+		}
+		rf, derr := DecodeStrict[runFile](bytes.NewReader(raw), 4096, "runfile")
+		_ = os.Remove(m)
+		if derr != nil {
+			failures = append(failures, "runfile decode: "+sanitizeLine(m))
+			continue
+		}
+		st, serr := readProcStartTime(rf.PID)
+		if serr != nil {
+			continue // 进程已退出
+		}
+		if st != rf.StartTime {
+			continue // PID 复用，绝不误杀
+		}
+		if err := syscall.Kill(-rf.PID, syscall.SIGKILL); err != nil && err != syscall.ESRCH {
+			_ = syscall.Kill(rf.PID, syscall.SIGKILL)
+		}
+	}
+	return failures
+}
+
+// terminateProcessGroups TERM → 3s → KILL 终止登记在案的进程组并核验清零。
+func terminateProcessGroups(pids []int) int {
+	if len(pids) == 0 {
+		return 0
+	}
+	for _, p := range pids {
+		_ = syscall.Kill(-p, syscall.SIGTERM)
+		_ = syscall.Kill(p, syscall.SIGTERM)
+	}
+	gone := map[int]bool{}
+	waitFor := func(d time.Duration) {
+		end := time.Now().Add(d)
+		for time.Now().Before(end) {
+			alive := false
+			for _, p := range pids {
+				if gone[p] {
+					continue
+				}
+				if syscall.Kill(p, 0) == syscall.ESRCH {
+					gone[p] = true
+					continue
+				}
+				alive = true
+			}
+			if !alive {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	waitFor(3 * time.Second)
+	for _, p := range pids {
+		if !gone[p] {
+			_ = syscall.Kill(-p, syscall.SIGKILL)
+			_ = syscall.Kill(p, syscall.SIGKILL)
+		}
+	}
+	waitFor(2 * time.Second)
+	return len(pids)
+}
+
+func readProcStartTime(pid int) (int64, error) {
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return 0, err
+	}
+	s := string(raw)
+	i := strings.LastIndexByte(s, ')')
+	if i < 0 || i+2 >= len(s) {
+		return 0, fmt.Errorf("bad /proc/%d/stat", pid)
+	}
+	fields := strings.Fields(s[i+2:])
+	// 字段 22（starttime）：') 之后第 20 个空白分隔字段，0 起 index=19。
+	if len(fields) < 20 {
+		return 0, fmt.Errorf("short /proc/%d/stat", pid)
+	}
+	return strconv.ParseInt(fields[19], 10, 64)
+}
+
+func lastSetupFailure(stderr []byte) string {
+	lines := strings.Split(string(stderr), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.HasPrefix(lines[i], childSetupFailPrefix) {
+			return sanitizeLine(strings.TrimPrefix(lines[i], childSetupFailPrefix))
+		}
+	}
+	if len(lines) > 0 {
+		return sanitizeLine(lines[len(lines)-1])
+	}
+	return "unknown setup failure"
+}
+
+func childSetupFail(err error, code int) int {
+	fmt.Fprintf(os.Stderr, "%s code=%d: %v\n", childSetupFailPrefix, code, err)
+	return code
+}
+
+// RunChildMode 为 `buildexecd __sbx-child <cfg|__probe__>` 的进程体：
+// 锁定 OS 线程 → unshare(NEWUSER|NEWNS|NEWNET|NEWIPC|NEWUTS) → uid/gid 映射 →
+// 挂载装配 → chroot → rlimits → execve(目标)。
+// 任一环节失败向 stderr 打 SBXSETUPFAIL 并以 66..70 退出码返回。
+func RunChildMode(cfgPath string) int {
+	if cfgPath == "__probe__" {
+		return probeModeBody()
+	}
+	runtime.LockOSThread()
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return childSetupFail(err, childExitMapFailed)
+	}
+	cfg, derr := DecodeStrict[childCfg](bytes.NewReader(raw), 1<<20, "sbx-child-cfg")
+	if derr != nil {
+		return childSetupFail(derr, childExitMapFailed)
+	}
+	if err := establishIsolation(cfg); err != nil {
+		return childSetupFail(err, childExitUnshareFailed)
+	}
+	if err := applyChildLimits(cfg); err != nil {
+		return childSetupFail(err, childExitLimitFailed)
+	}
+	if err := execInRoot(cfg); err != nil {
+		return childSetupFail(err, childExitExecFailed)
+	}
+	return childExitExecFailed // execve 成功不会返回
+}
+
+// establishIsolation 完成命名空间与文件系统装配：uid/gid 10001、空网络命名空间、
+// 宿主 /proc 不可见（chroot 后无 /proc 挂载点）、只读系统挂载与最小设备集。
+func establishIsolation(cfg childCfg) error {
+	const nsFlags = syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS | syscall.CLONE_NEWNET |
+		syscall.CLONE_NEWIPC | syscall.CLONE_NEWUTS
+	if _, _, errno := syscall.Syscall(syscall.SYS_UNSHARE, uintptr(nsFlags), 0, 0); errno != 0 {
+		return fmt.Errorf("unshare: %w", errno)
+	}
+	outerUid := syscall.Getuid()
+	outerGid := syscall.Getgid()
+	if err := writeFilePrivate("/proc/self/setgroups", "deny"); err != nil {
+		return fmt.Errorf("setgroups deny: %w", err)
+	}
+	if err := writeFilePrivate("/proc/self/uid_map", fmt.Sprintf("%d %d 1", cfg.UID, outerUid)); err != nil {
+		return fmt.Errorf("uid_map: %w", err)
+	}
+	if err := writeFilePrivate("/proc/self/gid_map", fmt.Sprintf("%d %d 1", cfg.GID, outerGid)); err != nil {
+		return fmt.Errorf("gid_map: %w", err)
+	}
+	if err := syscall.Mount("", "/", "", syscall.MS_REC|syscall.MS_PRIVATE, ""); err != nil {
+		return fmt.Errorf("mount private: %w", err)
+	}
+	for _, d := range []string{
+		cfg.Rootfs + "/workspace",
+		cfg.Rootfs + "/tmp",
+		cfg.Rootfs + "/dev",
+		cfg.Rootfs + "/opt/buildexecd",
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return fmt.Errorf("mkdir %s: %w", d, err)
+		}
+	}
+	// 工作区可写挂载（隔离区内唯一可写域；对模型暴露为 /workspace）
+	if err := syscall.Mount(cfg.Workspace, cfg.Rootfs+"/workspace", "", syscall.MS_BIND, ""); err != nil {
+		return fmt.Errorf("bind workspace: %w", err)
+	}
+	if err := syscall.Mount("tmpfs", cfg.Rootfs+"/tmp", "tmpfs", 0, "size=536870912,mode=1777"); err != nil {
+		return fmt.Errorf("tmpfs /tmp: %w", err)
+	}
+	for _, src := range cfg.Mounts {
+		if src == "" {
+			continue
+		}
+		dst := cfg.Rootfs + src
+		if err := os.MkdirAll(dst, 0o755); err != nil {
+			return fmt.Errorf("mkdir %s: %w", dst, err)
+		}
+		if err := syscall.Mount(src, dst, "", syscall.MS_BIND, ""); err != nil {
+			return fmt.Errorf("bind %s: %w", src, err)
+		}
+		// 只读 + 去 SUID/设备位（多阶段构建工具在 /usr 内执行不受影响）
+		if err := syscall.Mount("", dst, "",
+			syscall.MS_BIND|syscall.MS_REMOUNT|syscall.MS_RDONLY|syscall.MS_NOSUID|syscall.MS_NODEV, ""); err != nil {
+			return fmt.Errorf("ro remount %s: %w", src, err)
+		}
+	}
+	for _, dev := range cfg.DevNodes {
+		if dev == "" {
+			continue
+		}
+		dst := cfg.Rootfs + dev
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return fmt.Errorf("mkdir %s: %w", dst, err)
+		}
+		if err := ensureCharNode(dev, dst); err != nil {
+			return fmt.Errorf("dev %s: %w", dev, err)
+		}
+	}
+	if cfg.ProbeSrc != "" {
+		probeDst := cfg.Rootfs + sandboxProbePath
+		if err := syscall.Mount(cfg.ProbeSrc, probeDst, "", syscall.MS_BIND, ""); err != nil {
+			return fmt.Errorf("bind probe: %w", err)
+		}
+		if err := syscall.Mount("", probeDst, "",
+			syscall.MS_BIND|syscall.MS_REMOUNT|syscall.MS_RDONLY, ""); err != nil {
+			return fmt.Errorf("ro probe: %w", err)
+		}
+	}
+	if err := syscall.Chroot(cfg.Rootfs); err != nil {
+		return fmt.Errorf("chroot: %w", err)
+	}
+	if err := syscall.Chdir("/workspace"); err != nil {
+		return fmt.Errorf("chdir workspace: %w", err)
+	}
+	syscall.Umask(0o022)
+	return nil
+}
+
+// ensureCharNode 将宿主字符设备节点 bind 进根内（userns 内 mknod 受内核白名单
+// 限制；bind 共享节点是唯一可靠路径；失败即 Fail-Closed）。
+func ensureCharNode(src, dst string) error {
+	fi, err := os.Lstat(src)
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeCharDevice == 0 {
+		return fmt.Errorf("source %s is not a char device", src)
+	}
+	if err := syscall.Mount(src, dst, "", syscall.MS_BIND, ""); err != nil {
+		return err
+	}
+	return syscall.Mount("", dst, "", syscall.MS_BIND|syscall.MS_REMOUNT|syscall.MS_RDONLY, "")
+}
+
+func writeFilePrivate(path, content string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.WriteString(content)
+	return err
+}
+
+// rlimitNproc 为 Linux 内核 ABI 固定资源 ID（RLIMIT_NPROC = 6；Go syscall 包未导出）。
+const rlimitNproc = 6
+
+func applyChildLimits(cfg childCfg) error {
+	type limit struct {
+		res int // syscall.RLIMIT_* 常量为非类型化整数，可直接传入 Setrlimit
+		val int64
+	}
+	var limits []limit
+	if cfg.Limits.CPUSeconds > 0 {
+		limits = append(limits, limit{syscall.RLIMIT_CPU, cfg.Limits.CPUSeconds})
+	}
+	if cfg.Limits.MemoryBytes > 0 {
+		limits = append(limits, limit{syscall.RLIMIT_AS, cfg.Limits.MemoryBytes})
+	}
+	if cfg.Limits.FileSizeBytes > 0 {
+		limits = append(limits, limit{syscall.RLIMIT_FSIZE, cfg.Limits.FileSizeBytes})
+	}
+	if cfg.Limits.OpenFiles > 0 {
+		limits = append(limits, limit{syscall.RLIMIT_NOFILE, cfg.Limits.OpenFiles})
+	}
+	if cfg.Limits.ProcessCount > 0 {
+		limits = append(limits, limit{rlimitNproc, cfg.Limits.ProcessCount})
+	}
+	for _, l := range limits {
+		rl := syscall.Rlimit{Cur: uint64(l.val), Max: uint64(l.val)}
+		if l.res == syscall.RLIMIT_NOFILE && rl.Cur < 64 {
+			rl.Cur, rl.Max = 64, 64 // 保底运行时呼吸空间
+		}
+		if err := syscall.Setrlimit(l.res, &rl); err != nil {
+			return fmt.Errorf("setrlimit %d: %w", l.res, err)
+		}
+	}
+	return nil
+}
+
+// execInRoot 在 chroot 内按 PATH 解析 argv[0] 并最终 execve（此后即为目标进程）。
+func execInRoot(cfg childCfg) error {
+	if len(cfg.Argv) == 0 || cfg.Argv[0] == "" {
+		return fmt.Errorf("empty argv")
+	}
+	var pathList []string
+	for _, kv := range cfg.Env {
+		if strings.HasPrefix(kv, "PATH=") {
+			pathList = strings.Split(kv[len("PATH="):], ":")
+		}
+	}
+	if len(pathList) == 0 {
+		pathList = []string{"/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"}
+	}
+	var candidates []string
+	if strings.ContainsRune(cfg.Argv[0], '/') {
+		candidates = append(candidates, filepath.Join("/", cfg.Argv[0]))
+	} else {
+		for _, d := range pathList {
+			if d == "" {
+				continue
+			}
+			candidates = append(candidates, filepath.Join(d, cfg.Argv[0]))
+		}
+	}
+	var target string
+	for _, c := range candidates {
+		if fi, err := os.Stat(c); err == nil && fi.Mode().IsRegular() && fi.Mode()&0o111 != 0 {
+			target = c
+			break
+		}
+	}
+	if target == "" {
+		return fmt.Errorf("argv[0] %q not found in isolated PATH", sanitizeLine(cfg.Argv[0]))
+	}
+	return syscall.Exec(target, cfg.Argv, cfg.Env)
+}
+
+// probeModeBody 为内核能力探测体：实测 unshare + uid_map + tmpfs + 映射生效。
+func probeModeBody() int {
+	runtime.LockOSThread()
+	const nsFlags = syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS | syscall.CLONE_NEWNET
+	if _, _, errno := syscall.Syscall(syscall.SYS_UNSHARE, uintptr(nsFlags), 0, 0); errno != 0 {
+		fmt.Fprintf(os.Stderr, "probe: unshare %v\n", errno)
+		return 3
+	}
+	if err := writeFilePrivate("/proc/self/setgroups", "deny"); err != nil {
+		fmt.Fprintf(os.Stderr, "probe: setgroups %v\n", err)
+		return 3
+	}
+	if err := writeFilePrivate("/proc/self/uid_map",
+		fmt.Sprintf("%d %d 1", sandboxUID, syscall.Getuid())); err != nil {
+		fmt.Fprintf(os.Stderr, "probe: uid_map %v\n", err)
+		return 3
+	}
+	tmp, err := os.MkdirTemp("", "sbxprobe")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "probe: mktemp %v\n", err)
+		return 3
+	}
+	defer os.RemoveAll(tmp)
+	if err := syscall.Mount("tmpfs", tmp, "tmpfs", 0, "size=1048576"); err != nil {
+		fmt.Fprintf(os.Stderr, "probe: tmpfs %v\n", err)
+		return 3
+	}
+	_ = syscall.Unmount(tmp, 0)
+	if syscall.Getuid() != sandboxUID {
+		fmt.Fprintf(os.Stderr, "probe: uid mapping unexpected %d\n", syscall.Getuid())
+		return 3
+	}
+	return 0
+}
