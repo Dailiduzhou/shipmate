@@ -23,7 +23,7 @@ REQUEST_KEYS = {
 }
 POLICY_KEYS = {
     "schema_version", "app_id", "environment", "app_repo_id", "ops_repo_id",
-    "release_workflow_id", "image_repository_prefix", "allowed_config_revisions",
+    "release_workflow_id", "image_registry_prefixes", "allowed_config_revisions",
     "ops_scripts_sha256",
 }
 HEX40 = re.compile(r"[0-9a-f]{40}")
@@ -60,9 +60,9 @@ def validate(req, policy):
         errs.append(f"host-policy.json 字段集违例：{sorted(set(policy) ^ POLICY_KEYS)}")
         return errs
 
-    prefix = policy["image_repository_prefix"]
-    if not isinstance(prefix, str) or not prefix:
-        errs.append("host-policy.image_repository_prefix 必须为非空字符串")
+    prefixes = policy["image_registry_prefixes"]
+    if not isinstance(prefixes, list) or not prefixes or not all(isinstance(x, str) and x for x in prefixes):
+        errs.append("host-policy.image_registry_prefixes 必须为非空字符串数组")
         return errs
 
     if req["schema_version"] != 1 or not _is_plain_int(req["schema_version"]):
@@ -80,8 +80,8 @@ def validate(req, policy):
     if not isinstance(img, str):
         errs.append("image 必须为字符串")
     else:
-        if not img.startswith(prefix):
-            errs.append(f"image 仓库前缀不符 host-policy（允许前缀 {prefix!r}）")
+        if not any(img.startswith(p) for p in prefixes):
+            errs.append(f"image 仓库前缀不符 host-policy（允许前缀 {prefixes!r}）")
         if not re.search(r"@sha256:[0-9a-f]{64}$", img):
             errs.append("image 必须以不可变 @sha256:<64 位小写摘要> 结尾")
 

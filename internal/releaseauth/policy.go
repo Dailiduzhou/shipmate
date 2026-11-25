@@ -1,28 +1,100 @@
 package releaseauth
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+
+	"github.com/Dailiduzhou/shipmate/internal/schema"
 )
 
 // HostPolicy 为宿主固定发布策略（student-ops/policies/host-policy.json，
 // 由基础设施管理员安装至 /etc/student-app/host-policy.json，只读）。
+// JSON 内所有数字 ID 以十进制字符串承载（对齐 internal/schema 的 uint_id 契约）。
 type HostPolicy struct {
-	SchemaVersion         int      `json:"schema_version"`
-	AppID                 string   `json:"app_id"`
-	OpsRepoID             int64    `json:"ops_repo_id"`
-	AppRepoID             int64    `json:"app_repo_id"`
-	ReleaseWorkflowID     int64    `json:"release_workflow_id"`
-	ApprovalJobName       string   `json:"approval_job_name"`
-	ImageRegistryPrefixes []string `json:"image_registry_prefixes"`
-	ConfigRevisions       []string `json:"config_revisions"`
-	BackupScriptPath      string   `json:"backup_script_path"`
-	BackupScriptSHA256    string   `json:"backup_script_sha256"`
+	SchemaVersion          int               `json:"schema_version"`
+	AppID                  string            `json:"app_id"`
+	Environment            string            `json:"environment"`
+	OpsRepoID              int64             `json:"-"`
+	AppRepoID              int64             `json:"-"`
+	ReleaseWorkflowID      int64             `json:"-"`
+	ImageRegistryPrefixes  []string          `json:"image_registry_prefixes"`
+	AllowedConfigRevisions []string          `json:"allowed_config_revisions"`
+	OpsScriptsSHA256       map[string]string `json:"ops_scripts_sha256"`
 }
+
+// hostPolicyJSON 是 host-policy.json 的线格式（ID 为十进制字符串）。
+type hostPolicyJSON struct {
+	SchemaVersion          int               `json:"schema_version"`
+	AppID                  string            `json:"app_id"`
+	Environment            string            `json:"environment"`
+	AppRepoID              string            `json:"app_repo_id"`
+	OpsRepoID              string            `json:"ops_repo_id"`
+	ReleaseWorkflowID      string            `json:"release_workflow_id"`
+	ImageRegistryPrefixes  []string          `json:"image_registry_prefixes"`
+	AllowedConfigRevisions []string          `json:"allowed_config_revisions"`
+	OpsScriptsSHA256       map[string]string `json:"ops_scripts_sha256"`
+}
+
+// HostPolicyMaxBytes 限制 host-policy.json 体积（宿主只读小文件）。
+const HostPolicyMaxBytes int64 = 64 * 1024
 
 // ApprovalJobNameFixed is the production approval job declared by student-ops.
 const ApprovalJobNameFixed = "approve-production"
+
+// LoadHostPolicy 严格解码宿主策略文件（重复键/未知字段/体积上限均拒绝）。
+// 结构合法但语义为 bootstrap 零值脚手架时返回错误：未固化策略一律 Fail-Closed。
+func LoadHostPolicy(path string) (*HostPolicy, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, NewVerifyError("host policy unreadable: " + err.Error())
+	}
+	wire, err := schema.DecodeStrict[hostPolicyJSON](bytes.NewReader(raw), HostPolicyMaxBytes, schema.NameHostPolicy)
+	if err != nil {
+		return nil, NewVerifyError("host policy rejected: " + err.Error())
+	}
+	p := &HostPolicy{
+		SchemaVersion:          wire.SchemaVersion,
+		AppID:                  wire.AppID,
+		Environment:            wire.Environment,
+		ImageRegistryPrefixes:  wire.ImageRegistryPrefixes,
+		AllowedConfigRevisions: wire.AllowedConfigRevisions,
+		OpsScriptsSHA256:       wire.OpsScriptsSHA256,
+	}
+	for _, f := range []struct {
+		name string
+		src  string
+		dst  *int64
+	}{
+		{"app_repo_id", wire.AppRepoID, &p.AppRepoID},
+		{"ops_repo_id", wire.OpsRepoID, &p.OpsRepoID},
+		{"release_workflow_id", wire.ReleaseWorkflowID, &p.ReleaseWorkflowID},
+	} {
+		v, err := strconv.ParseInt(f.src, 10, 64)
+		if err != nil || v <= 0 {
+			return nil, NewVerifyError("host policy " + f.name + " must be a positive decimal id, got " + strconv.Quote(f.src))
+		}
+		*f.dst = v
+	}
+	if len(p.ImageRegistryPrefixes) == 0 {
+		return nil, NewVerifyError("host policy image_registry_prefixes must not be empty")
+	}
+	if len(p.AllowedConfigRevisions) == 0 {
+		return nil, NewVerifyError("host policy allowed_config_revisions must not be empty")
+	}
+	if p.Environment != "production" {
+		return nil, NewVerifyError("host policy environment must be production")
+	}
+	return p, nil
+}
+
+// ScriptSHA 返回 host-policy 固化的运维脚本 SHA256（按仓库相对路径查表）。
+func (p *HostPolicy) ScriptSHA(name string) (string, bool) {
+	sum, ok := p.OpsScriptsSHA256[name]
+	return sum, ok && sum != ""
+}
 
 // CheckPolicyStatic 执行 §二.1/2 的本地静态核验（不触网）：
 // app_id、镜像仓库前缀、config_revision 白名单及宿主配置文件在位。
@@ -40,9 +112,6 @@ func (p *HostPolicy) CheckPolicyStatic(m *Manifest, configDir string) error {
 	if _, err := os.Stat(filepath.Join(configDir, m.ConfigRevision+".yaml")); err != nil {
 		return NewVerifyError("host config file for revision " + m.ConfigRevision + " missing: " + err.Error())
 	}
-	if p.ApprovalJobName != ApprovalJobNameFixed {
-		return NewVerifyError("host policy approval_job_name must be " + ApprovalJobNameFixed)
-	}
 	return nil
 }
 
@@ -56,7 +125,7 @@ func (p *HostPolicy) imageAllowed(image string) bool {
 }
 
 func (p *HostPolicy) configRevisionAllowed(rev string) bool {
-	for _, allowed := range p.ConfigRevisions {
+	for _, allowed := range p.AllowedConfigRevisions {
 		if rev == allowed {
 			return true
 		}

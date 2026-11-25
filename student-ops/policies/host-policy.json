@@ -5,7 +5,9 @@
   "app_repo_id": "881029384",
   "ops_repo_id": "881029385",
   "release_workflow_id": "104211893",
-  "image_repository_prefix": "ghcr.io/shipmate-demo/",
+  "image_registry_prefixes": ["ghcr.io/shipmate-demo/"],
   "allowed_config_revisions": ["prod-cfg-v1", "prod-cfg-v2"],
-  "ops_scripts_sha256": {}
+  "ops_scripts_sha256": {
+    "scripts/backup-db.sh": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  }
 }

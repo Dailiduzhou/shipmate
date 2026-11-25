@@ -9,6 +9,7 @@ var embeddedSchemas = map[string]string{
 	NameRequestsProd:    schemaRequestsProd,
 	NameJournal:         schemaJournal,
 	NameDeployerState:   schemaDeployerState,
+	NameHostPolicy:      schemaHostPolicy,
 	NameDeployEvent:     schemaDeployEvent,
 	NameMCPRepoRead:     schemaMCPRepoRead,
 	NameMCPSandboxBuild: schemaMCPSandboxBuild,
@@ -221,6 +222,43 @@ const schemaDeployerState = `{
     "manual_required": { "type": "boolean" },
     "manual_required_reason": { "type": "string" },
     "updated_at": { "type": "string", "minLength": 10 }
+  }
+}`
+
+// schemaHostPolicy 宿主固定发布策略 host-policy.json（student-ops/policies/host-policy.json，
+// 安装至 /etc/student-app/host-policy.json 只读）。bootstrap.sh 写入的零值脚手架
+// 能通过结构校验但会被 releaseauth 的语义检查（repo_id > 0、前缀/修订清单非空）拒绝。
+const schemaHostPolicy = `{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.shipmate.dev/v1/host-policy.json",
+  "title": "Host release policy (host-policy.json)",
+  "type": "object",
+   ` + defsCommon + `
+  "additionalProperties": false,
+  "required": [
+    "schema_version", "app_id", "environment", "app_repo_id", "ops_repo_id",
+    "release_workflow_id", "image_registry_prefixes", "allowed_config_revisions",
+    "ops_scripts_sha256"
+  ],
+  "properties": {
+    "schema_version": { "$ref": "#/$defs/schema_version" },
+    "app_id": { "$ref": "#/$defs/app_id" },
+    "environment": { "$ref": "#/$defs/environment" },
+    "app_repo_id": { "$ref": "#/$defs/uint_id" },
+    "ops_repo_id": { "$ref": "#/$defs/uint_id" },
+    "release_workflow_id": { "$ref": "#/$defs/uint_id" },
+    "image_registry_prefixes": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 4 }
+    },
+    "allowed_config_revisions": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/config_revision" }
+    },
+    "ops_scripts_sha256": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/sha256_hex" }
+    }
   }
 }`
 

@@ -36,6 +36,7 @@ const (
 	NameRequestsProd    = "requests.prod"       // 发布请求 requests/prod.json
 	NameJournal         = "journal"             // Deployer 预写日志 journal.json
 	NameDeployerState   = "deployer.state"      // Deployer 状态 state.json（active/previous 双版记账）
+	NameHostPolicy      = "host-policy"         // 宿主固定发布策略 host-policy.json
 	NameDeployEvent     = "deploy-event"        // deploy-events.jsonl 单行事件
 	NameMCPRepoRead     = "mcp.repo.read"       // MCP 动作 repo.read 入参
 	NameMCPSandboxBuild = "mcp.sandbox.build"   // MCP 动作 sandbox.build 入参

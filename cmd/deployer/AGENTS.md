@@ -17,7 +17,7 @@
 
 拉取候选 `manifest.json`（带抖动退避与 `ETag` 条件请求）后，在任何镜像拉取或数据库操作前，必须全部核验通过（任一不符返回 `ERR_MANIFEST_UNAUTHORIZED`）：
 
-1. **宿主策略匹配**：核对 `/etc/student-app/host-policy.json` 中固定的 `ops_repo_id`、`app_repo_id`、`release_workflow_id`、允许镜像仓库前缀与本地已存在的 `config_revision` 配置文件；
+1. **宿主策略匹配**：`releaseauth.LoadHostPolicy` 严格解码 `/etc/student-app/host-policy.json`（未知字段/重复键/体积超限拒绝；零值脚手架中的 `app_repo_id`/`ops_repo_id`/`release_workflow_id` 必须为 `> 0` 的十进制字符串，`image_registry_prefixes` 与 `allowed_config_revisions` 不得为空），核对 `ops_repo_id`、`app_repo_id`、`release_workflow_id`、镜像仓库前缀、本地已存在的 `config_revision` 配置文件，以及备份脚本 SHA256 与 `ops_scripts_sha256[scripts/backup-db.sh]` 一致；
 2. **严格 Schema 与时效**：通过 `internal/schema` 严格解码（`migration_mode` 仅限 `"none"` 或 `"expand"`，图像引用必须含 `@sha256:` 64 位摘要），且当前校准时钟 `< expires_at`；
 3. **审批链真实性**：调用 GitHub API 反查 `approval_run_id` 对应 Workflow Run 状态为 `completed/success`，且 `approve-production` 人工审批 Job 结论为 `success`；
 4. **不可变提交内容绑定**：按不可变 SHA `ops_commit` 拉取 `student-ops` 仓该提交下的 `requests/prod.json`，逐字段核对 `app_id`、`source_sha`、`build_run_id`、`image`、`config_revision`、`migration_mode`、`migration_target_version`、`migrations_sha256` 与 `manifest.json` 100% 一致（防 Release 资产被事后替换）；

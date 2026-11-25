@@ -487,13 +487,15 @@ step_dirs_secrets() {
     else
       cat > "$ETC_DIR/host-policy.json" <<'EOF'
 {
-  "_comment": "bootstrap 脚手架：全部为零值/空清单；Deployer 将拒绝任何 manifest 直至基础设施管理员按 student-ops/AGENTS.md 固化真实值。",
-  "app_repo_id": 0,
-  "ops_repo_id": 0,
-  "release_workflow_id": 0,
+  "schema_version": 1,
+  "app_id": "student-app",
+  "environment": "production",
+  "app_repo_id": "0",
+  "ops_repo_id": "0",
+  "release_workflow_id": "0",
   "image_registry_prefixes": [],
   "allowed_config_revisions": [],
-  "trusted_script_sha256": {}
+  "ops_scripts_sha256": {}
 }
 EOF
       chmod 0644 "$ETC_DIR/host-policy.json"

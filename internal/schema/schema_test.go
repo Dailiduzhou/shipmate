@@ -424,7 +424,7 @@ func TestValidateUnknownSchema(t *testing.T) {
 func TestNamesAndRaw(t *testing.T) {
 	names := Names()
 	want := []string{
-		NameCandidate, NameDeployEvent, NameDeployerState, NameJournal, NameManifest,
+		NameCandidate, NameDeployEvent, NameDeployerState, NameHostPolicy, NameJournal, NameManifest,
 		NameMCPCIRead, NameMCPProposalSub, NameMCPRepoRead, NameMCPSandboxBuild,
 		NameRequestsProd,
 	}

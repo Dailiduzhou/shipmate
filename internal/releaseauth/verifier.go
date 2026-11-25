@@ -216,9 +216,6 @@ func (v *Verifier) verifyApprovalChain(ctx context.Context, m *Manifest) (Workfl
 	if !found {
 		return WorkflowRun{}, NewVerifyError("approval job " + ApprovalJobNameFixed + " missing from run " + m.ApprovalRunID)
 	}
-	if v.Policy.ApprovalJobName != ApprovalJobNameFixed {
-		return WorkflowRun{}, NewVerifyError("host policy approval_job_name must equal " + ApprovalJobNameFixed)
-	}
 	return run, nil
 }
 

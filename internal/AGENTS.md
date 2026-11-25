@@ -29,7 +29,7 @@
 3. 第二遍校验通过 `santhosh-tekuri/jsonschema/v6`（所有 Schema 顶层与嵌套对象均声明 `"additionalProperties": false`）；
 4. 第三遍解码至目标强类型结构并开启 `DisallowUnknownFields()`，且校验解码后无尾随垃圾字节（Trailing Tokens）。
 
-已内嵌的 Schema 注册名：`manifest`、`candidate`、`requests.prod`、`journal`（Deployer WAL）、`deployer.state`（Deployer 双版本记账）、`deploy-event`、`mcp.repo.read`、`mcp.sandbox.build`、`mcp.proposal.submit`、`mcp.ci.read`。Deployer 的 `journal.json` / `state.json` 自身即跨重启边界文件，写入后再读取必须经此处严格解码（篡改或字段漂移返回 `ERR_STATE_DAMAGED`）。
+已内嵌的 Schema 注册名：`manifest`、`candidate`、`requests.prod`、`journal`（Deployer WAL）、`deployer.state`（Deployer 双版本记账）、`host-policy`（宿主固定发布策略）、`deploy-event`、`mcp.repo.read`、`mcp.sandbox.build`、`mcp.proposal.submit`、`mcp.ci.read`。Deployer 的 `journal.json` / `state.json` 自身即跨重启边界文件，写入后再读取必须经此处严格解码（篡改或字段漂移返回 `ERR_STATE_DAMAGED`）。
 
 ### 2. `internal/audit`：JCS 哈希链与 Fail-Closed
 - 单条记录结构：`seq`（单调递增 uint64）、`timestamp`（RFC3339Nano UTC）、`actor`、`session_id`、`action`、`phase`（`intent` | `result` | `rejected`）、`payload`、`prev_hash`（64 位小写 hex，首条为 64 个 `0`）、`hash`。

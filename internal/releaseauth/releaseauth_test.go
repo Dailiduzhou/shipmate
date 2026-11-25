@@ -138,16 +138,15 @@ func TestCanonicalManifestHashIsOrderInsensitive(t *testing.T) {
 
 func testPolicy() *HostPolicy {
 	return &HostPolicy{
-		SchemaVersion:         1,
-		AppID:                 "student-app",
-		OpsRepoID:             777,
-		AppRepoID:             881029384,
-		ReleaseWorkflowID:     55501,
-		ApprovalJobName:       ApprovalJobNameFixed,
-		ImageRegistryPrefixes: []string{"ghcr.io/shipmate-demo/"},
-		ConfigRevisions:       []string{"prod-cfg-v1", "prod-cfg-v2"},
-		BackupScriptPath:      "/opt/student-app/scripts/backup-db.sh",
-		BackupScriptSHA256:    strings.Repeat("0", 64),
+		SchemaVersion:          1,
+		AppID:                  "student-app",
+		Environment:            "production",
+		OpsRepoID:              777,
+		AppRepoID:              881029384,
+		ReleaseWorkflowID:      55501,
+		ImageRegistryPrefixes:  []string{"ghcr.io/shipmate-demo/"},
+		AllowedConfigRevisions: []string{"prod-cfg-v1", "prod-cfg-v2"},
+		OpsScriptsSHA256:       map[string]string{"scripts/backup-db.sh": strings.Repeat("0", 64)},
 	}
 }
 
@@ -531,5 +530,62 @@ func TestMigrationExitCodeMapping(t *testing.T) {
 	got, dict := MigrationExitCodeToErrCode(9)
 	if got != ErrCodeMigrationFailed || dict {
 		t.Fatalf("unknown exit must map to ERR_MIGRATION_FAILED, got %s", got)
+	}
+}
+
+// ---- 宿主策略文件严格加载 ----
+
+func TestLoadHostPolicyStrict(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "host-policy.json")
+	sha := strings.Repeat("a", 64)
+	good := `{
+  "schema_version": 1,
+  "app_id": "student-app",
+  "environment": "production",
+  "app_repo_id": "881029384",
+  "ops_repo_id": "881029385",
+  "release_workflow_id": "104211893",
+  "image_registry_prefixes": ["ghcr.io/shipmate-demo/"],
+  "allowed_config_revisions": ["prod-cfg-v1", "prod-cfg-v2"],
+  "ops_scripts_sha256": {"scripts/backup-db.sh": "` + sha + `"}
+}`
+	write := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(good)
+	pol, err := LoadHostPolicy(path)
+	if err != nil {
+		t.Fatalf("valid host policy must load: %v", err)
+	}
+	if pol.AppRepoID != 881029384 || pol.OpsRepoID != 881029385 || pol.ReleaseWorkflowID != 104211893 {
+		t.Fatalf("decimal ids not parsed: %+v", pol)
+	}
+	if sum, ok := pol.ScriptSHA("scripts/backup-db.sh"); !ok || sum != sha {
+		t.Fatalf("pinned script sha lost: %q %v", sum, ok)
+	}
+	if _, ok := pol.ScriptSHA("scripts/unknown.sh"); ok {
+		t.Fatal("unknown script must not resolve")
+	}
+
+	for _, bad := range []struct{ name, body string }{
+		{"unknown_field", strings.Replace(good, `"environment": "production",`, `"environment": "production", "extra": 1,`, 1)},
+		{"duplicate_key", strings.Replace(good, `"app_id": "student-app",`, `"app_id": "student-app", "app_id": "evil",`, 1)},
+		{"zero_scaffold", `{"schema_version":1,"app_id":"student-app","environment":"production","app_repo_id":"0","ops_repo_id":"0","release_workflow_id":"0","image_registry_prefixes":[],"allowed_config_revisions":[],"ops_scripts_sha256":{}}`},
+		{"empty_prefixes", strings.Replace(good, `["ghcr.io/shipmate-demo/"]`, `[]`, 1)},
+		{"non_production", strings.Replace(good, `"environment": "production"`, `"environment": "staging"`, 1)},
+		{"non_decimal_id", strings.Replace(good, `"881029384"`, `"88e384"`, 1)},
+		{"bad_script_sha", strings.Replace(good, sha, strings.Repeat("z", 64), 1)},
+	} {
+		write(bad.body)
+		if _, err := LoadHostPolicy(path); err == nil {
+			t.Fatalf("%s must be rejected", bad.name)
+		}
+	}
+	if _, err := LoadHostPolicy(filepath.Join(dir, "absent.json")); err == nil {
+		t.Fatal("missing host policy must fail closed")
 	}
 }

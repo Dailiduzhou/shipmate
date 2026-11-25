@@ -130,7 +130,7 @@ networks:
    - **`verify-candidate`**：通过 GitHub API 反查 `student-app` 的 `build_run_id` 对应可信构建产物 `candidate.json`，核对 `source_sha`、`image`（含 `@sha256:`）与 `migrations_sha256` 完全一致，生成包含源码 Diff 链接与 SQL 变更摘要的 Job Summary；
    - **`approve-production`**：绑定 `environment: production`（开启 Required Reviewers 且勾选 Prevent self-reviews），等待非提交者的另一位维护者人工审批；
    - **`publish-manifest`**：签发 `generation = github.run_number`、`ops_commit = github.sha`、默认有效期 `24h`（`expires_at`）的 `manifest.json`，上传为不可变 GitHub Release 资产。
-2. **`policies/host-policy.json`**：固化允许的 `app_repo_id`、`ops_repo_id`、`release_workflow_id`、镜像仓库前缀、允许的 `config_revision` 列表与关键运维脚本 SHA256。
+2. **`policies/host-policy.json`**（唯一形态，`additionalProperties: false`）：`schema_version`、`app_id`、`environment`（固定 `production`）、`app_repo_id`/`ops_repo_id`/`release_workflow_id`（十进制数字字符串）、`image_registry_prefixes`（数组）、`allowed_config_revisions`（数组）、`ops_scripts_sha256`（脚本相对路径 → 64 位 SHA256）。该文件由 `bootstrap.sh` 先落零值脚手架（`"0"`/空清单），基础设施管理员按本表固化后才允许 Deployer 放行发布；`policies/validate-prod-request.py` 与 Deployer 的 `releaseauth.LoadHostPolicy` 对同一形态各自严格校验。
 3. **`runbooks/`**：按全局统一错误码（见 [`implementation.md`](../implementation.md) 错误码字典）逐一建立 `<ERR_CODE>.md` 值守操作手册（含现象判定、只读诊断命令、恢复步骤与禁止操作）。
 
 ---

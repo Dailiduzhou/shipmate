@@ -355,6 +355,25 @@ flowchart LR
 - `failed_release_ids` 最多保留 256 条（超出淘汰最早条目），命中的 `release_id` 不再重试；`manual_required=true` 冻结自动轮询变更，仅 `deployer apply --force` 解除。
 - Schema 注册名分别为 `journal` 与 `deployer.state`，均 `additionalProperties: false`，写入与读取统一经 `internal/schema` 严格解码。
 
+### 8.6 宿主固定策略 `host-policy.json`（管理员安装至 `/etc/student-app/host-policy.json`）
+
+```json
+{
+  "schema_version": 1,
+  "app_id": "student-app",
+  "environment": "production",
+  "app_repo_id": "881029384",
+  "ops_repo_id": "881029385",
+  "release_workflow_id": "104211893",
+  "image_registry_prefixes": ["ghcr.io/shipmate-demo/"],
+  "allowed_config_revisions": ["prod-cfg-v1", "prod-cfg-v2"],
+  "ops_scripts_sha256": {"scripts/backup-db.sh": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}
+}
+```
+
+- 三个数字 ID 以十进制字符串承载（`uint_id`），`> 0` 由 Deployer 语义检查兜底；`bootstrap.sh` 先写 `"0"`/空清单的零值脚手架，管理员固化前所有发布被拒绝。
+- Schema 注册名 `host-policy`；`student-ops/policies/validate-prod-request.py`（审批侧）与 `internal/releaseauth.LoadHostPolicy`（主机侧）对同一形态分别严格校验，字段集不一致即拒绝。
+
 ### 8.4 分步事件流 `deploy-events.jsonl`
 
 ```json
