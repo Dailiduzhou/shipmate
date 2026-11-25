@@ -67,7 +67,7 @@ shipmate/                                  # 工作区根（对应控制面主�
 
 | 所属域 | 状态码 / 错误码（退出码） | 触发条件 | 系统标准处置 |
 | --- | --- | --- | --- |
-| **Broker** | `ERR_AUTH_INVALID` | 缺失/无效 mTLS 证书、过期或已吊销 `session_token`、跨会话资源引用 | HTTP 401/403 拒绝，写哈希链 `rejected` 审计 |
+| **Broker** | `ERR_AUTH_INVALID` | mTLS 握手通过后，缺失、无效、过期或已吊销 `session_token`，或跨会话资源引用 | HTTP 401/403 拒绝，写哈希链 `rejected` 审计；缺失/无效客户端证书在 TLS 握手阶段拒绝，不返回 HTTP 状态 |
 | **Broker** | `ERR_SCHEMA_STRICT` | 未知字段、重复 JSON 键、超 2MB 或不满足 JSON Schema | HTTP 400 拒绝 |
 | **Broker** | `ERR_POLICY_PROTECTED_PATH` | 触碰受保护控制路径、修改历史迁移或含破坏性 SQL | 写远端 Git 对象前拦截，提示改写至 `docs/proposals/*.md` |
 | **Broker** | `ERR_AUDIT_UNAVAILABLE` | 本地哈希链 `fsync` 失败或 Outbox 积压超限 | **Fail-Closed**（HTTP 503），拒绝外部调用 |
@@ -110,7 +110,7 @@ flowchart LR
 ### 2. 十道硬性工程门禁（F01 – F10）
 
 - **F01**：真实 GitHub 仓库未获独立审批人点击 Approve 前绝不产出 Release 清单；App Token 直推 `main` 实测被拒。
-- **F02**：无客户端 mTLS 证书、伪造 `session_id` 或已吊销 `session_token` 调用 Broker 100% 返回 401/403；上下文与 Trace 零认证材料。
+- **F02**：无效或缺失客户端证书在 mTLS 握手阶段拒绝；无效或已吊销 `session_token` 在 HTTP 鉴权层返回 401/403；请求体不得覆盖服务端 `session_id`，未知字段返回 400。上下文与 Trace 零认证材料。阶段一的本地传输验证见 [F02 本地用例](tests/acceptance/F02.md)。
 - **F03**：KCI 工具沙箱实测无法读取 Canary 凭据、无法连接生产网与 `169.254.169.254`（附正向可用对照）。
 - **F04**：`BuildExecutor` 无宿主 Docker Socket、无 `privileged` 完成多阶段构建与临时库契约测试，销毁后跨任务零残留。
 - **F05**：`image-publish` Job 不执行 `checkout` 完成镜像推送并产出精确 `@sha256:digest`。
