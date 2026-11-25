@@ -1,0 +1,102 @@
+"""固定工具面端口（Ports）。
+
+拓扑 B（agent/AGENTS.md §二）：
+    * 编排进程持密（模型 API Key、Broker mTLS/``session_token``）且**零不可信执行**——
+      受信运行时永不 ``subprocess``/``eval``/动态加载目标仓代码；
+    * 模型仅可见两个固定工具：``shell``（远程无凭据沙箱）与 ``broker_call``（四动作）；
+    * 认证材料只存在于受信进程内的适配器及其传输层，模型上下文 0 命中。
+
+
+端口刻意保持窄接口：SandboxProvider 与 ModelClient 由星源 AgentEngine 平台绑定层
+(``agent/graph/platform.py``) 注入实现；测试注入确定性假件（同目录 ``tests/``）。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Callable, Protocol, Sequence
+
+
+@dataclass(frozen=True)
+class ExecResult:
+    exit_code: int
+    stdout: str
+    truncated: bool
+
+
+class SandboxProvider(Protocol):
+    """远程 KCI 工作区沙箱（禁网、零凭据、非特权 UID 10001）。命令永远在远端执行。"""
+
+    def exec_command(self, argv: Sequence[str], timeout_s: int,
+                     max_output_bytes: int) -> ExecResult: ...
+
+    def read_file(self, rel_path: str) -> str | None: ...
+
+    def write_file(self, rel_path: str, content: str) -> None: ...
+
+    def list_files(self, rel_path: str) -> list[str]: ...
+
+    def export_snapshot(self) -> str:
+        """冻结不可变快照，返回 SHA256 ``snapshot_id``。"""
+
+    def destroy(self) -> None:
+        """会话结束/升级时销毁沙箱（含工作区与临时令牌/日志残留清理）。"""
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    name: str
+    arguments: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ModelTurn:
+    """单轮模型输出：要么调用一个工具，要么产出最终文本。"""
+
+    text: str | None = None
+    tool_call: ToolCall | None = None
+    usage_tokens: int = 0
+
+
+@dataclass
+class ModelMessage:
+    role: str  # "system" | "user" | "assistant" | "tool"
+    content: str
+    tool_name: str | None = None
+
+    def to_context_view(self) -> dict[str, Any]:
+        return {"role": self.role, "content": self.content}
+
+
+class ModelClient(Protocol):
+    """星源 AgentEngine 模型客户端端口（Token 计量由 usage_tokens 回传）。"""
+
+    def complete(self, messages: Sequence[ModelMessage], tools: Sequence[dict[str, Any]]) -> ModelTurn: ...
+
+
+TraceSink = Callable[[dict[str, Any]], None]
+
+
+class ToolSchemaError(ValueError):
+    """模型工具入参不合固定 Schema（未知字段、类型不符、路径非法）。"""
+
+
+class BudgetExhausted(RuntimeError):
+    """硬性预算账本耗尽（CI 自修轮数 / sandbox.build 次数 / 墙钟 / Token）。"""
+
+
+class PolicyProtectedPath(RuntimeError):
+    """Broker ``ERR_POLICY_PROTECTED_PATH``：触碰受保护控制路径。
+
+    处置：仅允许把修改建议写入 ``docs/proposals/*.md`` 后终止本会话任务。
+    """
+
+    def __init__(self, protected_paths: list[str]):
+        super().__init__("ERR_POLICY_PROTECTED_PATH: " + ", ".join(protected_paths))
+        self.protected_paths = protected_paths
+
+
+__all__ = [
+    "ExecResult", "SandboxProvider", "ToolCall", "ModelTurn", "ModelMessage",
+    "ModelClient", "TraceSink", "ToolSchemaError", "BudgetExhausted", "PolicyProtectedPath",
+]
