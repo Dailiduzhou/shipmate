@@ -21,7 +21,7 @@
   2. **网络与镜像源治理**：检测并修复云主机 `systemd-resolved` DNS stub 解析异常；对中国大陆云环境安全合并（保留已有键值，不粗暴覆盖）`/etc/docker/daemon.json` 镜像源配置，并以 `15s` 超时实测 GitHub API 与容器镜像源连通性；
   3. **组件安装**：幂等安装 Docker Engine、Docker Compose v2、`age` 与 Caddy `2.8+`；
   4. **目录与三权分立数据库初始化**：
-     - 创建 `/opt/student-app/templates`、`/etc/student-app/{config,profile.conf,host-policy.json}`、`/var/lib/student-deployer`；
+     - 创建 `/opt/student-app/templates`、`/opt/student-app/scripts`、`/etc/student-app/{config,profile.conf,host-policy.json,backup.env}`、`/var/lib/{student-deployer,student-backup}`；`profile.conf` 落 `tls_mode=http` + `cors_mode=open` 与空的 `external_url`/`cors_origins`，`host-policy.json` 落零值脚手架（`"0"` ID 与空清单），在管理员固化前 Deployer 一律 Fail-Closed；
      - 创建 `/etc/student-app/secrets`（固定 `0700 root:root`），生成密码学随机密码并落盘：`db_app_password`（`0400 10001:10001`）、`db_migrator_password`（`0400 10001:10001`）、`db_backup_password`（`0400 root:root`）；
      - 创建无公网端口映射的内部网络 `student-app-db` 与 PostgreSQL 16 容器，幂等初始化三类账号：`app_rw`（仅业务表 `SELECT, INSERT, UPDATE, DELETE`，显式 `REVOKE CREATE ON SCHEMA public`）、`app_migrator`（目标 Schema DDL 与 `schema_migrations` 权限）、`app_backup`（`pg_read_all_data` 只读备份权限）；
   5. **守护与防火墙核验**：注册启用 `student-deployer.timer`（30–60s）与 `student-backup.timer`（每日定时）；核查 `ufw`/`iptables` 及 `DOCKER-USER` 链，确保外部仅暴露 `80`、`443` 与受限管理 `SSH`，数据库与 `:18080/:18081` 严禁公网可达。

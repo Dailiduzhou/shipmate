@@ -473,9 +473,15 @@ step_dirs_secrets() {
 
   if [[ ! -f $ETC_DIR/profile.conf ]]; then
     if [[ $DRY_RUN == 1 ]]; then
-      plan "写入 $ETC_DIR/profile.conf（tls_mode=http, cors_mode=allowlist）"
+      plan "写入 $ETC_DIR/profile.conf（tls_mode=http, cors_mode=open, external_url/cors_origins 待管理员填写）"
     else
-      printf 'tls_mode=http\ncors_mode=allowlist\n' > "$ETC_DIR/profile.conf"
+      {
+        printf '# Caddy 档位与外部入口（caddyctl.LoadProfile 严格解析：未知键/重复键即拒绝）\n'
+        printf 'tls_mode=http\n'
+        printf 'cors_mode=open\n'
+        printf 'external_url=\n'
+        printf 'cors_origins=\n'
+      } > "$ETC_DIR/profile.conf"
       chmod 0644 "$ETC_DIR/profile.conf"
       mark_change "写入 $ETC_DIR/profile.conf"
     fi

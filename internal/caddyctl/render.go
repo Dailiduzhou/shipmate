@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"text/template"
 )
@@ -66,6 +68,9 @@ func Render(templatePath string, route Route) ([]byte, error) {
 	if err := tpl.Execute(&out, data); err != nil {
 		return nil, fmt.Errorf("render Caddy template: %w", err)
 	}
+	if err := checkRendered(out.Bytes(), route.ActivePort); err != nil {
+		return nil, err
+	}
 	return out.Bytes(), nil
 }
 
@@ -77,4 +82,54 @@ func validOrigin(value string) bool {
 	}
 	host := u.Hostname()
 	return dnsName.MatchString(host) || net.ParseIP(host) != nil
+}
+
+// 渲染产物不变量：内部探针硬封禁与单一回环上游一旦缺位即拒绝切流
+// （Fail-Closed：宁可不切流，不可漏封 /internal 或写入第二个上游）。
+var (
+	reverseProxyLine = regexp.MustCompile(`(?m)^\s*reverse_proxy\s+127\.0\.0\.1:(\d+)\s*$`)
+	internalMatcher  = regexp.MustCompile(`(?m)^\s*@internal\s+path\s+/internal\s+/internal/\*\s*$`)
+	internalDeny     = regexp.MustCompile(`(?m)^\s*respond\s+@internal\s+403\s*$`)
+)
+
+// checkRendered 校验渲染产物的三条硬不变量。
+func checkRendered(rendered []byte, activePort int) error {
+	matches := reverseProxyLine.FindAllStringSubmatch(string(rendered), -1)
+	if len(matches) != 1 {
+		return fmt.Errorf("rendered Caddyfile must contain exactly one reverse_proxy 127.0.0.1:<port> line, got %d", len(matches))
+	}
+	if matches[0][1] != strconv.Itoa(activePort) {
+		return fmt.Errorf("rendered upstream %s != active port %d", matches[0][1], activePort)
+	}
+	if !internalMatcher.MatchString(string(rendered)) {
+		return fmt.Errorf("rendered Caddyfile missing '@internal path /internal /internal/*' matcher")
+	}
+	if !internalDeny.MatchString(string(rendered)) {
+		return fmt.Errorf("rendered Caddyfile missing 'respond @internal 403'")
+	}
+	return nil
+}
+
+// upstreamPortRe 用于读取现有 Caddyfile 的实际上游端口。
+var upstreamPortRe = regexp.MustCompile(`(?m)^\s*reverse_proxy\s+127\.0\.0\.1:(\d+)\s*$`)
+
+// CurrentUpstream 返回现行 Caddyfile 的 reverse_proxy 本地上游端口。
+// 文件缺失或无 reverse_proxy 行 → (0,false,nil)（初始未部署状态）。
+func CurrentUpstream(caddyfilePath string) (int, bool, error) {
+	raw, err := os.ReadFile(caddyfilePath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, false, nil
+		}
+		return 0, false, fmt.Errorf("read caddyfile: %w", err)
+	}
+	m := upstreamPortRe.FindSubmatch(raw)
+	if m == nil {
+		return 0, false, nil
+	}
+	port, err := strconv.Atoi(string(m[1]))
+	if err != nil {
+		return 0, false, fmt.Errorf("parse upstream port: %w", err)
+	}
+	return port, true, nil
 }
