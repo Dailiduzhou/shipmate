@@ -1,0 +1,65 @@
+{
+  "webhook": {
+    "listen": "127.0.0.1:8082",
+    "path": "/webhook",
+    "secret": "${NOTIFIER_WEBHOOK_SECRET}",
+    "max_body_bytes": 1048576
+  },
+  "control": {
+    "listen": "127.0.0.1:18090",
+    "unix_socket": "/run/shipmate/notifier.sock"
+  },
+  "agent_engine": {
+    "endpoint": "http://127.0.0.1:9100",
+    "resume_path": "/v1/responses",
+    "auth_token": "${NOTIFIER_ENGINE_TOKEN}",
+    "timeout_seconds": 30,
+    "max_wake_retries": 3,
+    "retry_interval_seconds": 30
+  },
+  "state_dir": "/var/lib/shipmate-notifier",
+  "delivery": {
+    "attempts": 3,
+    "timeout_seconds": 10,
+    "backoff_seconds": [1, 3],
+    "max_spool_age_hours": 24,
+    "spool_interval_seconds": 30
+  },
+  "channels": {
+    "feishu": {
+      "enabled": false,
+      "webhook_url": "${NOTIFIER_FEISHU_WEBHOOK}",
+      "secret": "${NOTIFIER_FEISHU_SIGN_SECRET}"
+    },
+    "dingtalk": {
+      "enabled": false,
+      "webhook_url": "${NOTIFIER_DINGTALK_WEBHOOK}",
+      "secret": "${NOTIFIER_DINGTALK_SIGN_SECRET}",
+      "keyword": "同舟"
+    },
+    "wecom": {
+      "enabled": false,
+      "webhook_url": "${NOTIFIER_WECOM_WEBHOOK}"
+    },
+    "smtp": {
+      "enabled": false,
+      "host": "smtp.example.com",
+      "port": 587,
+      "username": "shipmate-alerts@example.com",
+      "password": "${NOTIFIER_SMTP_PASSWORD}",
+      "from": "shipmate-alerts@example.com",
+      "to": ["maintainer@example.com"],
+      "starttls": true
+    }
+  },
+  "probe": {
+    "app_id": "shipmate-core",
+    "environment": "production",
+    "disk_paths": ["/", "/var/lib/student-deployer"],
+    "disk_threshold_pct": 80,
+    "inode_threshold_pct": 80,
+    "tls_endpoints": ["student.example.com:443"],
+    "tls_cert_min_days": 14,
+    "probe_interval_seconds": 300
+  }
+}
