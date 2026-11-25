@@ -1,0 +1,35 @@
+{
+  "language_stack": [
+    "go"
+  ],
+  "framework": "net/http",
+  "build_command": "CGO_ENABLED=0 go build -o /app/app .",
+  "start_command": "/app/app",
+  "detected_port": 8091,
+  "existing_containers": {
+    "dockerfile": {
+      "present": true,
+      "path": "Dockerfile",
+      "keep": true,
+      "runs_as_root": true,
+      "hardening_findings": [
+        "unpinned_base_image",
+        "single_stage_build",
+        "runs_as_root",
+        "missing_healthcheck_instruction"
+      ]
+    },
+    "compose_files": []
+  },
+  "required_env_keys": [
+    "APP_ENV"
+  ],
+  "contract_gaps": [
+    "missing_livez",
+    "missing_readyz",
+    "missing_version_endpoint",
+    "missing_sigterm_handler",
+    "dockerfile_runs_as_root",
+    "missing_dockerignore"
+  ]
+}

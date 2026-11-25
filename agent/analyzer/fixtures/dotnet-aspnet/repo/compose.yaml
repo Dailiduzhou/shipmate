@@ -1,0 +1,8 @@
+services:
+  enrollment-api:
+    build: .
+    environment:
+      ASPNETCORE_URLS: http://+:8200
+      ENROLLMENT_DATABASE: ${ENROLLMENT_DATABASE}
+    ports:
+      - "8200:8200"

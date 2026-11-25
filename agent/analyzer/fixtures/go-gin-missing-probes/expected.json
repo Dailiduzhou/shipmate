@@ -1,0 +1,30 @@
+{
+  "language_stack": [
+    "go"
+  ],
+  "framework": "gin",
+  "build_command": "CGO_ENABLED=0 go build -o /app/app .",
+  "start_command": "/app/app",
+  "detected_port": 9090,
+  "existing_containers": {
+    "dockerfile": {
+      "present": false,
+      "path": null,
+      "keep": false,
+      "runs_as_root": false,
+      "hardening_findings": []
+    },
+    "compose_files": []
+  },
+  "required_env_keys": [
+    "GIN_MODE",
+    "TODO_DB_DSN"
+  ],
+  "contract_gaps": [
+    "missing_livez",
+    "missing_readyz",
+    "missing_version_endpoint",
+    "missing_sigterm_handler",
+    "missing_dockerignore"
+  ]
+}

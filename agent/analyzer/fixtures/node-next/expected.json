@@ -1,0 +1,28 @@
+{
+  "language_stack": [
+    "nodejs"
+  ],
+  "framework": "next",
+  "build_command": "npm run build",
+  "start_command": "next start",
+  "detected_port": 3000,
+  "existing_containers": {
+    "dockerfile": {
+      "present": false,
+      "path": null,
+      "keep": false,
+      "runs_as_root": false,
+      "hardening_findings": []
+    },
+    "compose_files": []
+  },
+  "required_env_keys": [
+    "DATABASE_URL"
+  ],
+  "contract_gaps": [
+    "missing_livez",
+    "missing_version_endpoint",
+    "missing_sigterm_handler",
+    "missing_dockerignore"
+  ]
+}

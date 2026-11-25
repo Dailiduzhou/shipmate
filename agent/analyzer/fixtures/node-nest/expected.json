@@ -1,0 +1,27 @@
+{
+  "language_stack": [
+    "nodejs"
+  ],
+  "framework": "nest",
+  "build_command": "npm run build",
+  "start_command": "node dist/main.js",
+  "detected_port": 3000,
+  "existing_containers": {
+    "dockerfile": {
+      "present": false,
+      "path": null,
+      "keep": false,
+      "runs_as_root": false,
+      "hardening_findings": []
+    },
+    "compose_files": []
+  },
+  "required_env_keys": [
+    "PORT"
+  ],
+  "contract_gaps": [
+    "missing_version_endpoint",
+    "missing_sigterm_handler",
+    "missing_dockerignore"
+  ]
+}

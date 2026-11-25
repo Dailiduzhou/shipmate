@@ -1,0 +1,36 @@
+{
+  "language_stack": [
+    "nodejs"
+  ],
+  "framework": "express",
+  "build_command": "npm run build",
+  "start_command": "node server.js",
+  "detected_port": 8080,
+  "existing_containers": {
+    "dockerfile": {
+      "present": false,
+      "path": null,
+      "keep": false,
+      "runs_as_root": false,
+      "hardening_findings": []
+    },
+    "compose_files": [
+      "compose.dev.yaml"
+    ]
+  },
+  "required_env_keys": [
+    "APP_ID",
+    "BUILD_ID",
+    "DEV_PORT",
+    "DEV_POSTGRES_DSN",
+    "PORT",
+    "POSTGRES_DSN",
+    "POSTGRES_PASSWORD",
+    "POSTGRES_USER",
+    "SESSION_SECRET",
+    "SOURCE_SHA"
+  ],
+  "contract_gaps": [
+    "missing_dockerignore"
+  ]
+}

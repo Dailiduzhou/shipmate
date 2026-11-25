@@ -1,0 +1,14 @@
+{
+  "name": "todo-web",
+  "version": "1.0.0",
+  "scripts": {
+    "build": "node build.mjs",
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2"
+  },
+  "devDependencies": {
+    "vite": "^5.2.0"
+  }
+}

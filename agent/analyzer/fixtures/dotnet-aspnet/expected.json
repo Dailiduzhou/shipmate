@@ -1,0 +1,28 @@
+{
+  "language_stack": [
+    "dotnet"
+  ],
+  "framework": "aspnet-core",
+  "build_command": "dotnet publish -c Release -o out",
+  "start_command": "dotnet out/enrollment-api.dll",
+  "detected_port": 8200,
+  "existing_containers": {
+    "dockerfile": {
+      "present": false,
+      "path": null,
+      "keep": false,
+      "runs_as_root": false,
+      "hardening_findings": []
+    },
+    "compose_files": [
+      "compose.yaml"
+    ]
+  },
+  "required_env_keys": [
+    "ASPNETCORE_URLS",
+    "ENROLLMENT_DATABASE"
+  ],
+  "contract_gaps": [
+    "missing_dockerignore"
+  ]
+}

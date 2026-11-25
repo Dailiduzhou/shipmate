@@ -1,0 +1,31 @@
+{
+  "language_stack": [
+    "python"
+  ],
+  "framework": "django",
+  "build_command": "pip install -r requirements.txt",
+  "start_command": "python manage.py runserver 0.0.0.0:8000",
+  "detected_port": 8000,
+  "existing_containers": {
+    "dockerfile": {
+      "present": false,
+      "path": null,
+      "keep": false,
+      "runs_as_root": false,
+      "hardening_findings": []
+    },
+    "compose_files": []
+  },
+  "required_env_keys": [
+    "DJANGO_ALLOWED_HOSTS",
+    "DJANGO_DB_NAME",
+    "DJANGO_DB_PASSWORD",
+    "DJANGO_DB_USER",
+    "DJANGO_DEBUG"
+  ],
+  "contract_gaps": [
+    "missing_readyz",
+    "missing_sigterm_handler",
+    "missing_dockerignore"
+  ]
+}

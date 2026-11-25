@@ -1,0 +1,25 @@
+{
+  "language_stack": [
+    "rust"
+  ],
+  "framework": "axum",
+  "build_command": "cargo build --release",
+  "start_command": "./target/release/grades-api",
+  "detected_port": 8081,
+  "existing_containers": {
+    "dockerfile": {
+      "present": false,
+      "path": null,
+      "keep": false,
+      "runs_as_root": false,
+      "hardening_findings": []
+    },
+    "compose_files": []
+  },
+  "required_env_keys": [
+    "GRADES_DATABASE_URL"
+  ],
+  "contract_gaps": [
+    "missing_dockerignore"
+  ]
+}

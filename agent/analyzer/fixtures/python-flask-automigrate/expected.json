@@ -1,0 +1,30 @@
+{
+  "language_stack": [
+    "python"
+  ],
+  "framework": "flask",
+  "build_command": "pip install -r requirements.txt",
+  "start_command": "gunicorn app:app --bind 0.0.0.0:5000",
+  "detected_port": 5000,
+  "existing_containers": {
+    "dockerfile": {
+      "present": false,
+      "path": null,
+      "keep": false,
+      "runs_as_root": false,
+      "hardening_findings": []
+    },
+    "compose_files": []
+  },
+  "required_env_keys": [
+    "FLASK_DEBUG",
+    "SQLALCHEMY_DATABASE_URI"
+  ],
+  "contract_gaps": [
+    "missing_readyz",
+    "missing_version_endpoint",
+    "missing_sigterm_handler",
+    "missing_dockerignore",
+    "auto_ddl_in_serve"
+  ]
+}

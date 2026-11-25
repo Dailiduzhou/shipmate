@@ -1,0 +1,12 @@
+services:
+  app:
+    build: .
+    environment:
+      PORT: ${DEV_PORT:-8080}
+      SESSION_SECRET: dev-only
+      POSTGRES_DSN: ${DEV_POSTGRES_DSN}
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_PASSWORD: devpassword
+      POSTGRES_USER: todo

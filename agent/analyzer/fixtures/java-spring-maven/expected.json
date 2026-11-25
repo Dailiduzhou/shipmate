@@ -1,0 +1,31 @@
+{
+  "language_stack": [
+    "java"
+  ],
+  "framework": "spring-boot",
+  "build_command": "mvn -B -DskipTests clean package",
+  "start_command": "java -jar target/*.jar",
+  "detected_port": 8090,
+  "existing_containers": {
+    "dockerfile": {
+      "present": true,
+      "path": "Dockerfile",
+      "keep": true,
+      "runs_as_root": true,
+      "hardening_findings": [
+        "unpinned_base_image",
+        "runs_as_root",
+        "missing_healthcheck_instruction"
+      ]
+    },
+    "compose_files": []
+  },
+  "required_env_keys": [
+    "APP_VERSION"
+  ],
+  "contract_gaps": [
+    "dockerfile_runs_as_root",
+    "missing_dockerignore",
+    "auto_ddl_in_serve"
+  ]
+}

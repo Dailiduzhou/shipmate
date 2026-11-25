@@ -1,0 +1,28 @@
+{
+  "language_stack": [
+    "python"
+  ],
+  "framework": "fastapi",
+  "build_command": "pip install -r requirements.txt",
+  "start_command": "uvicorn main:app --host 0.0.0.0 --port 8080",
+  "detected_port": 8080,
+  "existing_containers": {
+    "dockerfile": {
+      "present": false,
+      "path": null,
+      "keep": false,
+      "runs_as_root": false,
+      "hardening_findings": []
+    },
+    "compose_files": []
+  },
+  "required_env_keys": [
+    "APP_ID",
+    "BUILD_ID",
+    "SOURCE_SHA",
+    "TASKS_DATABASE_URL"
+  ],
+  "contract_gaps": [
+    "missing_dockerignore"
+  ]
+}
