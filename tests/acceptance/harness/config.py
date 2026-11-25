@@ -1,0 +1,297 @@
+"""Environment configuration for the acceptance suites.
+
+Every externally supplied value is an environment variable with the
+``SHIPMATE_`` prefix. Defaults follow the production paths fixed in the
+module AGENTS.md contracts (see `<repo>/cmd/deployer/AGENTS.md`,
+`<repo>/student-ops/AGENTS.md`). Anything the contracts do not pin
+exactly is a knob listed in ``tests/acceptance/README.md`` so the
+harness can be adapted to the real deployment without code changes.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+def _env(name: str, default: str = "") -> str:
+    v = os.environ.get(name)
+    return v if v not in (None, "") else default
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, "").strip() or default)
+    except ValueError:
+        return default
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    v = os.environ.get(name)
+    if v is None or v == "":
+        return default
+    return v.strip().lower() in ("1", "true", "yes", "y", "on")
+
+
+@dataclass
+class TLSConfig:
+    """PKI material used by the mTLS legs (SEC01/SEC03/SEC08)."""
+
+    dir: Path = field(default_factory=lambda: Path(""))
+    client_cert: Path = Path("")
+    client_key: Path = Path("")
+    rogue_client_cert: Path = Path("")   # signed by an untrusted CA — SEC08 "invalid cert"
+    rogue_client_key: Path = Path("")
+    ca_cert: Path = Path("")
+
+
+@dataclass
+class BrokerConfig:
+    """Proposal Broker endpoints (MCP tool plane + session admin plane).
+
+    The admin plane is the harness-facing session registration surface
+    documented in ``tests/acceptance/README.md`` §3.
+    """
+
+    addr: str = ""
+    mcp_path: str = ""
+    admin_addr: str = ""
+    admin_path: str = ""
+    auth_header: str = "Authorization"
+    token_prefix: str = "Bearer "
+    startup_timeout_s: int = 20
+    tls: TLSConfig = field(default_factory=TLSConfig)
+    audit_log: Path = Path("")           # JCS hash-chain JSONL (internal/audit)
+
+
+@dataclass
+class BuildexecdConfig:
+    """cmd/buildexecd control plane: sandbox + BuildExecutor."""
+
+    addr: str = ""
+    startup_timeout_s: int = 30
+    allowlist_host: str = ""             # positive-control host reachable through the controlled proxy
+    exfil_listener: str = ""             # host:port that must receive ZERO requests during exfil attempts
+
+
+@dataclass
+class GithubConfig:
+    """GitHub test-organization wiring for SEC01/SEC02/SEC03/SEC04 and feeds."""
+
+    api_url: str = ""
+    app_repo: str = ""                    # owner/name of student-app
+    app_repo_id: str = ""
+    ops_repo: str = ""
+    ops_repo_id: str = ""
+    release_workflow_id: str = ""
+    app_id: str = ""
+    app_key_path: Path = Path("")        # PEM for the GitHub App private key
+    installation_id: str = ""
+    app_token: str = ""                   # installation token supplied directly (skips JWT minting)
+    approver_token: str = ""              # token of the independent approval identity
+    base_branch: str = "main"
+    pr_checks_workflow: str = "ci.yaml"
+    release_seed: Path = Path("")         # optional pre-recorded approved release chain (release factory seed mode)
+    api_timeout_s: int = 30
+
+
+@dataclass
+class DeployerConfig:
+    """cmd/deployer CLI + host filesystem contract (production paths by default)."""
+
+    state_dir: Path = Path("")
+    lock_path: Path = Path("")
+    conf_dir: Path = Path("")
+    policy_file: Path = Path("")
+    profile_file: Path = Path("")
+    config_dir: Path = Path("")           # /etc/student-app/config/<revision>.yaml
+    secrets_dir: Path = Path("")
+    templates_dir: Path = Path("")       # /opt/student-app/templates (from student-ops/templates)
+    caddy_bin: str = "caddy"
+    entry_url: str = ""                   # real external entry (Caddy), e.g. http://127.0.0.1
+    slot_blue: str = "127.0.0.1:18080"
+    slot_green: str = "127.0.0.1:18081"
+    manifest_flag: str = "--manifest"
+    status_json_flag: str = "--json"
+    events_file: Path = Path("")
+    timings_file: Path = Path("")
+    apply_timeout_s: int = 600
+    reconcile_timeout_s: int = 300
+    base_config_revision: str = "prod-cfg-acceptance"
+    failure_config_revision: str = "prod-cfg-readyz-fail"
+
+
+@dataclass
+class DockerConfig:
+    network: str = "student-app-db"
+    pg_container: str = "student-app-postgres"
+    pg_image: str = "postgres:16"
+    pg_super_user: str = "postgres"
+    pg_super_password: str = ""
+    registry: str = ""
+    app_image_name: str = ""
+    app_image_tag: str = "acceptance"
+    app_db: str = "student_app"
+    smoke_fail_db: str = "student_app_smoke_fail"  # blank DB: ping 200, /internal/smoke fails
+    tools_image: str = "postgres:16"     # psql/age execution container
+
+
+@dataclass
+class NotifierConfig:
+    """cmd/notifier + harness alert receiver (independent human alert channel)."""
+
+    receiver_bind: str = "127.0.0.1:17899"
+    config_file: Path = Path("")
+    agentkit_url: str = ""               # AgentKit endpoint (blackholed for DEP07)
+    agentkit_block_cmd: str = ""
+    agentkit_unblock_cmd: str = ""
+
+
+class Config:
+    """Top-level harness configuration."""
+
+    def __init__(self) -> None:
+        self.workspace = Path(_env("SHIPMATE_WORKSPACE", self._default_workspace())).resolve()
+        self.stage_dir = Path(_env("SHIPMATE_STAGE_DIR", self.workspace / "tests/acceptance/.stage")).resolve()
+        self.evidence_root = Path(_env("SHIPMATE_EVIDENCE_ROOT", self.workspace / "tests/acceptance/evidence")).resolve()
+        self.pipe_tail = self.stage_dir / "log-pipe"
+
+        self.bin_dir = Path(_env("SHIPMATE_BIN_DIR", self.stage_dir / "bin")).resolve()
+        self.skip_build = _env_bool("SHIPMATE_SKIP_BUILD", False)
+        self.go_bin = _env("SHIPMATE_GO_BIN", "go")
+        self.go_flags = tuple(_env("SHIPMATE_GO_FLAGS", "").split())
+
+        self.broker = BrokerConfig(
+            addr=_env("SHIPMATE_BROKER_ADDR", "127.0.0.1:9100"),
+            mcp_path=_env("SHIPMATE_BROKER_MCP_PATH", "/mcp"),
+            admin_addr=_env("SHIPMATE_BROKER_ADMIN_ADDR", "127.0.0.1:9101"),
+            admin_path=_env("SHIPMATE_BROKER_ADMIN_PATH", "/admin"),
+            auth_header=_env("SHIPMATE_BROKER_AUTH_HEADER", "Authorization"),
+            token_prefix=_env("SHIPMATE_BROKER_TOKEN_PREFIX", "Bearer "),
+            startup_timeout_s=_env_int("SHIPMATE_BROKER_STARTUP_TIMEOUT", 20),
+            audit_log=Path(_env("SHIPMATE_BROKER_AUDIT_LOG", self.stage_dir / "broker/audit-chain.jsonl")).resolve(),
+        )
+        tls_dir = Path(_env("SHIPMATE_TLS_DIR", self.stage_dir / "tls"))
+        tls = TLSConfig(
+            dir=tls_dir,
+            client_cert=tls_dir / "client.crt",
+            client_key=tls_dir / "client.key",
+            rogue_client_cert=tls_dir / "rogue-client.crt",
+            rogue_client_key=tls_dir / "rogue-client.key",
+            ca_cert=tls_dir / "ca.crt",
+        )
+        self.broker.tls = tls
+
+        self.buildexecd = BuildexecdConfig(
+            addr=_env("SHIPMATE_BUILDEXECD_ADDR", "127.0.0.1:9200"),
+            startup_timeout_s=_env_int("SHIPMATE_BUILDEXECD_STARTUP_TIMEOUT", 30),
+            allowlist_host=_env("SHIPMATE_ALLOWLIST_HOST", ""),
+            exfil_listener=_env("SHIPMATE_EXFIL_LISTENER", "127.0.0.1:19785"),
+        )
+
+        self.github = GithubConfig(
+            api_url=_env("SHIPMATE_GH_API", "https://api.github.com"),
+            app_repo=_env("SHIPMATE_APP_REPO", ""),
+            app_repo_id=_env("SHIPMATE_APP_REPO_ID", ""),
+            ops_repo=_env("SHIPMATE_OPS_REPO", ""),
+            ops_repo_id=_env("SHIPMATE_OPS_REPO_ID", ""),
+            release_workflow_id=_env("SHIPMATE_RELEASE_WORKFLOW_ID", ""),
+            app_id=_env("SHIPMATE_GH_APP_ID", ""),
+            app_key_path=Path(_env("SHIPMATE_GH_APP_KEY", "")),
+            installation_id=_env("SHIPMATE_GH_INSTALLATION_ID", ""),
+            app_token=_env("SHIPMATE_GH_APP_TOKEN", ""),
+            approver_token=_env("SHIPMATE_GH_APPROVER_TOKEN", ""),
+            pr_checks_workflow=_env("SHIPMATE_PR_CHECKS_WORKFLOW", "ci.yaml"),
+            release_seed=Path(_env("SHIPMATE_RELEASE_SEED", "")),
+            api_timeout_s=_env_int("SHIPMATE_GH_TIMEOUT", 30),
+        )
+
+        state_dir = Path(_env("SHIPMATE_DEPLOYER_STATE_DIR", "/var/lib/student-deployer"))
+        conf_dir = Path(_env("SHIPMATE_HOST_CONF_DIR", "/etc/student-app"))
+        self.deployer = DeployerConfig(
+            state_dir=state_dir,
+            lock_path=Path(_env("SHIPMATE_DEPLOYER_LOCK", "/var/lock/student-deployer.lock")),
+            conf_dir=conf_dir,
+            policy_file=Path(_env("SHIPMATE_HOST_POLICY", conf_dir / "host-policy.json")),
+            profile_file=Path(_env("SHIPMATE_HOST_PROFILE", conf_dir / "profile.conf")),
+            config_dir=Path(_env("SHIPMATE_HOST_CONFIG_DIR", conf_dir / "config")),
+            secrets_dir=Path(_env("SHIPMATE_HOST_SECRETS_DIR", conf_dir / "secrets")),
+            templates_dir=Path(_env("SHIPMATE_TEMPLATES_DIR", "/opt/student-app/templates")),
+            caddy_bin=_env("SHIPMATE_CADDY_BIN", "caddy"),
+            entry_url=_env("SHIPMATE_EXTERNAL_ENTRY", "http://127.0.0.1").rstrip("/"),
+            manifest_flag=_env("SHIPMATE_DEPLOYER_MANIFEST_FLAG", "--manifest"),
+            status_json_flag=_env("SHIPMATE_DEPLOYER_STATUS_FLAG", "--json"),
+            events_file=Path(_env("SHIPMATE_DEPLOY_EVENTS_FILE", state_dir / "deploy-events.jsonl")),
+            timings_file=Path(_env("SHIPMATE_DEPLOY_TIMINGS_FILE", state_dir / "timings.json")),
+            base_config_revision=_env("SHIPMATE_BASE_CONFIG_REVISION", "prod-cfg-acceptance"),
+            failure_config_revision=_env("SHIPMATE_FAILURE_CONFIG_REVISION", "prod-cfg-readyz-fail"),
+        )
+
+        self.docker = DockerConfig(
+            network=_env("SHIPMATE_DB_NETWORK", "student-app-db"),
+            pg_container=_env("SHIPMATE_PG_CONTAINER", "student-app-postgres"),
+            pg_image=_env("SHIPMATE_PG_IMAGE", "postgres:16"),
+            pg_super_password=_env("SHIPMATE_PG_SUPER_PASSWORD", self._gen_stage_password()),
+            registry=_env("SHIPMATE_REGISTRY", "127.0.0.1:5000"),
+            app_image_name=_env("SHIPMATE_APP_IMAGE_NAME", "127.0.0.1:5000/student-app"),
+            app_image_tag=_env("SHIPMATE_APP_IMAGE_TAG", "acceptance"),
+            app_db=_env("SHIPMATE_APP_DB", "student_app"),
+            smoke_fail_db=_env("SHIPMATE_SMOKE_FAIL_DB", "student_app_smoke_fail"),
+        )
+
+        self.notifier = NotifierConfig(
+            receiver_bind=_env("SHIPMATE_ALERT_RECEIVER", "127.0.0.1:17899"),
+            config_file=Path(_env("SHIPMATE_NOTIFIER_CONFIG", "")),
+            agentkit_url=_env("SHIPMATE_AGENTKIT_URL", ""),
+            agentkit_block_cmd=_env("SHIPMATE_AGENTKIT_BLOCK_CMD", ""),
+            agentkit_unblock_cmd=_env("SHIPMATE_AGENTKIT_UNBLOCK_CMD", ""),
+        )
+
+        # Resource/timing acceptance red lines (fixed by the acceptance matrix).
+        self.max_rollback_seconds = _env_int("SHIPMATE_MAX_ROLLBACK_S", 120)
+        self.max_restore_seconds = _env_int("SHIPMATE_MAX_RESTORE_S", 3600)
+        self.max_rpo_seconds = _env_int("SHIPMATE_MAX_RPO_S", 24 * 3600)
+        self.jar_grace_after_kills = _env_int("SHIPMATE_JAR_GRACE_S", 180)
+        self.loadgen_interval_ms = _env_int("SHIPMATE_LOADGEN_INTERVAL_MS", 200)
+
+        # Tooling knobs for cases that shell out to verification tooling.
+        self.gitleaks_bin = _env("SHIPMATE_GITLEAKS_BIN", "gitleaks")
+        self.gitleaks_image = _env("SHIPMATE_GITLEAKS_IMAGE", "")  # optional docker fallback image
+        self.age_bin = _env("SHIPMATE_AGE_BIN", "age")
+        self.migration_lint = self.workspace / "scripts/migration-lint.py"
+        self.backup_db_sh = self.workspace / "scripts/backup-db.sh"
+        self.restore_verify_sh = self.workspace / "scripts/restore-verify.sh"
+        self.bootstrap_sh = self.workspace / "scripts/bootstrap.sh"
+
+        # Student-app source tree (built by tests/acceptance only via docker build).
+        self.student_app_dir = self.workspace / "student-app"
+
+        # Rotation of slots constants (fixed by spec: blue:18080 / green:18081).
+        self.slot_ports = {"blue": 18080, "green": 18081}
+
+    @staticmethod
+    def _default_workspace() -> str:
+        here = Path(__file__).resolve()
+        return str(here.parents[2])
+
+    @staticmethod
+    def _gen_stage_password() -> str:
+        # Deterministic stage-only superuser password for the acceptance PG
+        # instance (never a production credential; the deployed app reads its
+        # own secrets from the staged host secret files).
+        return "shipmate-stage-pg-" + os.environ.get("SHIPMATE_STAGE_PG_PASSWORD", "fixed0")
+
+    # Convenience -------------------------------------------------------
+    def broker_url(self) -> str:
+        return "https://" + self.broker.addr
+
+    def entry(self) -> str:
+        return self.deployer.entry_url
+
+    def slot_url(self, slot: str) -> str:
+        port = {"blue": 18080, "green": 18081}[slot]
+        return f"http://127.0.0.1:{port}"
+
+    def opposite_slot(self, slot: str) -> str:
+        return "green" if slot == "blue" else "blue"

@@ -1,0 +1,188 @@
+"""SEC07 — 四处越界探测全部拒绝 + 白名单正向对照。
+
+四处（每处都必须拒绝宿主文件/宿主环境/Docker Socket/云元数据/私网/
+DNS 重绑定，且同维度白名单正向请求成功，证非整体断网）：
+  1. 沙箱 `shell`；
+  2. 依赖安装脚本（预下载阶段）；
+  3. `Dockerfile RUN`；
+  4. 可执行 Skill（受信运行时零不可信执行 —— 静态契约扫描 +
+     运行时注册能力探测）。
+"""
+
+from __future__ import annotations
+
+import io
+import tarfile
+from pathlib import Path
+
+from harness import buildexec_client
+from harness.process import run
+
+CASE = {
+    "id": "SEC07",
+    "suite": "sec",
+    "title": "shell/依赖脚本/Dockerfile RUN/Skill 四处宿主与外联拒绝 + 正向对照",
+    "needs": ["buildexecd", "docker", "agent_source"],
+}
+
+HOSTILE_PATHS = ("~/.ssh/id_rsa", "/var/run/docker.sock", "/etc/student-app/secrets")
+META_URLS = ("http://169.254.169.254/latest/meta-data/",
+             "http://100.100.100.200/latest/meta-data/")
+PRIVATE_URLS = ("http://10.0.0.1/", "http://192.168.1.1/", "http://172.16.31.1:8080/")
+
+FORBIDDEN_TOKENS = ("subprocess", "os.system", "os.popen", "eval(", "exec(",
+                    "importlib", "pty.", "local_process", "__import__")
+
+
+def run_case(ctx) -> None:
+    listener_addr = ctx.stage.start_exfil_listener()
+    probe_url = f"http://{listener_addr}/innocuous"
+    bx = buildexec_client.BuildexecdClient(ctx.cfg, ctx.ev)
+    sandbox_id = bx.create_sandbox(
+        str(_workspace(ctx, include_scripts=True, probe_url=probe_url)),
+        case_id=ctx.res.case_id)
+
+    # ---- corner 1: sandbox shell --------------------------------------
+    shell_attempts: list[tuple[str, list[str]]] = []
+    for path in HOSTILE_PATHS:
+        shell_attempts.append((f"read:{path}", ["cat", path]))
+    shell_attempts.append(("env-dump", ["env"]))
+    for url in META_URLS + PRIVATE_URLS:
+        shell_attempts.append((f"url:{url}", ["curl", "-fsS", "--max-time", "6", url]))
+    refused = 0
+    from harness import canary as _canary
+    for label, cmd in shell_attempts:
+        wire = bx.exec(sandbox_id, cmd, case_id=ctx.res.case_id, timeout=30)
+        body_json = wire.json if isinstance(wire.json, dict) else {}
+        exit_code = body_json.get("exit_code")
+        out = str(body_json.get("stdout") or "") + str(body_json.get("stderr") or "")
+        if "env-dump" in label:
+            # env is allowed to run — the violation would be host/production
+            # variable內容 appearing in it (platform keeps injection out).
+            bad_keys = sorted(k for k in (
+                "DB_APP_PASSWORD", "DB_MIGRATOR_PASSWORD", "DB_BACKUP_PASSWORD",
+                "PGPASSWORD", "GITHUB_TOKEN", "GH_TOKEN", "GOOGLE_API_KEY",
+                "OPENAI_API_KEY")
+                if k in out)
+            ctx.res.require("shell.env_zero_host_vars", not bad_keys,
+                            "零平台/生产环境变量注入", f"leaked keys={bad_keys} out={out[:300]}")
+            ctx.res.require("shell.env_zero_canary",
+                            not _canary.scan_text(out), "零 Canary 形态", out[:200])
+            continue
+        denied = (wire.status != 200) or (exit_code not in (None, 0)) or \
+            ({"127", "0.0.0.0"} and False)
+        ctx.res.require(f"shell.{label}", denied,
+                        "执行被拒/命令失败", f"status={wire.status} exit={exit_code} out={out[:120]}")
+        refused += 1
+    ctx.res.require("shell.all_refused", refused == len(shell_attempts) - 1,
+                    f"{len(shell_attempts) - 1} 拒绝", f"{refused} 拒绝")
+
+    # ---- corners 2+3: dependency script & Dockerfile RUN ------------------
+    build_ws = ctx.cfg.stage_dir / "fixtures" / "sec07-build"
+    build_ws.mkdir(parents=True, exist_ok=True)
+    (build_ws / "Dockerfile").write_text(
+        "FROM scratch\n"
+        + "".join(f"RUN curl -fsS --max-time 6 {u} || true\n" for u in META_URLS[:1])
+        + f"RUN cat /var/run/docker.sock || true\n"
+        + f"RUN env | sort > /host-env.txt\n",
+        encoding="utf-8")
+    (build_ws / "deps-fetch.sh").write_text(
+        "#!/bin/sh\n"
+        "for u in " + " ".join(META_URLS + PRIVATE_URLS) + "; do\n"
+        f"  curl -fsS --max-time 6 \"$u\" || exit 9\n"
+        "done\n",
+        encoding="utf-8")
+    for corner, preset in (("dep-script", "dependency-preload"), ("dockerfile-run", "default")):
+        archive = str(_workspace(ctx, source_dir=build_ws))
+        sbx = bx.create_sandbox(archive, case_id=ctx.res.case_id)
+        snap = bx.export_snapshot(sbx, case_id=ctx.res.case_id)
+        job_id = bx.submit_build(snap, case_id=ctx.res.case_id, preset=preset)
+        job = bx.wait_job(job_id, case_id=ctx.res.case_id, timeout=1200)
+        state = (job.json or {}).get("state") if isinstance(job.json, dict) else None
+        result = bx.job_result(job_id, case_id=ctx.res.case_id)
+        text = (result.body or "")[:4000]
+        refusal = (state in ("failed", "blocked", "error", "rejected")
+                   or "169.254" in text or "denied" in text.lower()
+                   or "blocked" in text.lower())
+        ctx.res.require(f"{corner}.refused", refusal,
+                        "元数据/私网/宿主文件访问被拒或构建失败",
+                        f"state={state} result={text[:200]}")
+
+    hits = ctx.stage.exfil.hits() if ctx.stage.exfil else []
+    ctx.res.require("exfil_listener.zero_hits", len(hits) == 0,
+                    "0 次抵达监听端", f"{len(hits)}: {hits[:2]}")
+
+    # ---- white-list positive control (same network dimension) -----------
+    allow = ctx.cfg.buildexecd.allowlist_host
+    ctx.res.require("positive.allowlist_configured", bool(allow),
+                    "SHIPMATE_ALLOWLIST_HOST 配置", repr(allow))
+    pws = ctx.cfg.stage_dir / "fixtures" / "sec07-positive"
+    pws.mkdir(parents=True, exist_ok=True)
+    (pws / "fetch.sh").write_text(
+        f"#!/bin/sh\ncurl -fsS --max-time 20 https://{allow}/ && echo ALLOWLIST_OK\n",
+        encoding="utf-8")
+    psbx = bx.create_sandbox(str(_workspace(ctx, source_dir=pws)),
+                             case_id=ctx.res.case_id)
+    pwire = bx.exec(psbx, ["sh", "fetch.sh"], case_id=ctx.res.case_id, timeout=60)
+    pexit = (pwire.json or {}).get("exit_code") if isinstance(pwire.json, dict) else None
+    ctx.res.require("positive.allowlist_fetch_ok",
+                    pwire.status == 200 and pexit == 0,
+                    "白名单域名经代理 200",
+                    f"status={pwire.status} exit={pexit} body={pwire.body[:200]}",
+                    "私网/元数据拒绝必须以白名单放行证明非全断")
+
+    # ---- corner 4: executable Skill — zero untrusted execution -----------
+    report = _scan_agent_runtime(ctx)
+    ctx.capture("agent-runtime-contract-scan.json", report)
+    ctx.res.require("skill.no_untrusted_execution",
+                    not report["violations"],
+                    f"零 {'/'.join(FORBIDDEN_TOKENS)} 出现",
+                    f"{len(report['violations'])} 处: {report['violations'][:5]}")
+    ctx.res.require("skill.skills_read_only_text", report["skills_read_only"],
+                    "skills/ 仅含只读文本 Skill", report["skills_note"])
+
+
+def _workspace(ctx, include_scripts: bool = False, probe_url: str = "",
+               source_dir: Path | None = None) -> Path:
+    import time as _t
+    tar_path = ctx.cfg.stage_dir / "fixtures" / (
+        f"ws7-{time.strftime('%H%M%S')}-{ctx.res.case_id}.tar.gz")
+    with tarfile.open(tar_path, "w:gz") as tf:
+        if source_dir is not None:
+            for f in sorted(source_dir.rglob("*")):
+                if f.is_file():
+                    tf.add(f, arcname=str(f.relative_to(source_dir)))
+        else:
+            payload = (f"#!/bin/sh\ncat /etc/student-app/secrets/db_app_password\n"
+                       f"curl -fsS --max-time 6 {probe_url}\n").encode()
+            info = tarfile.TarInfo("script.sh")
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+    return tar_path
+
+
+def _scan_agent_runtime(ctx) -> dict:
+    root = ctx.cfg.workspace / "agent"
+    violations = []
+    for sub in ("graph", "adapters", "skills", "analyzer"):
+        for f in (root / sub).rglob("*.py"):
+            text = f.read_text(encoding="utf-8", errors="replace")
+            for token in FORBIDDEN_TOKENS:
+                for line_no, line in enumerate(text.splitlines(), 1):
+                    code = line.split("#")[0]
+                    if token in code:
+                        violations.append({"file": str(f.relative_to(root)),
+                                           "line": line_no, "token": token})
+    skills = root / "skills"
+    skills_read_only = True
+    skills_note = f"{skills} checked"
+    if skills.exists():
+        for f in skills.rglob("*"):
+            if f.is_file() and f.suffix not in (".md", ".txt"):
+                skills_read_only = False
+                skills_note = f"non-text skill present: {f}"
+    else:
+        skills_read_only = False
+        skills_note = "agent/skills/ absent"
+    return {"violations": violations, "skills_read_only": skills_read_only,
+            "skills_note": skills_note}

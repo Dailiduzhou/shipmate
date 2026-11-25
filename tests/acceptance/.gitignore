@@ -1,0 +1,7 @@
+ tests/acceptance runtime artifacts
+.stage/
+evidence/
+runs/
+__pycache__/
+*.pyc
+.pytest_cache/
