@@ -1,0 +1,8 @@
+# 构建上下文白名单：仅放行镜像真正需要的源码与迁移目录。
+# 生产秘密（.env、secrets/、*.key、*.age、备份文件、构建产物、CI 配置）一律不得进入镜像层。
+*
+!cmd
+!internal
+!migrations
+!go.mod
+!go.sum

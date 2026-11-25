@@ -1,0 +1,17 @@
+# student-app 非敏感配置样例（供 compose.dev.yaml 本地栈使用，严禁写入任何秘密）。
+# 生产宿主等价文件由基础设施管理员维护于 /etc/student-app/config/<config_revision>.yaml，
+# 并以只读方式绑定挂载到容器 /run/config/app.yaml（APP_CONFIG_FILE 指向）。
+#
+# 字段解析为严格模式：出现未知字段立即失败（Fail-Closed），禁止静默忽略。
+db:
+  # compose.dev.yaml 内 PostgreSQL 服务名；生产为内部网络 student-app-db。
+  host: db
+  port: 5432
+  name: student_app
+  # 内部 Docker 网络明文传输；生产如需 TLS 可调整为 require/verify-full。
+  sslmode: disable
+  # serve 子命令使用 serve_user（对应 /run/secrets/db_app_password）。
+  serve_user: app_rw
+  # migrate 子命令使用 migrate_user（对应 /run/secrets/db_migrator_password）。
+  # 同一配置文件服务两个身份，秘密按 compose 模板注入路径隔离。
+  migrate_user: app_migrator

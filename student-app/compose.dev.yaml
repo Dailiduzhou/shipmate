@@ -1,0 +1,129 @@
+# 本地开发栈：PostgreSQL 16（固定 digest）→ 一次性 migrate → 非 root 只读 serve。
+# 依赖关系完全复刻生产姿态（compose.slot.yaml / compose.migrate.yaml），
+# 唯一差异：无秘密（secrets/ 由 make dev-up 生成本地占位文件，数据库 trust 认证）。
+#
+# 使用方式：make dev-up（注入 MIGRATIONS_SHA256 / MIGRATION_TARGET_VERSION）。
+name: student-app-dev
+
+services:
+  db:
+    image: postgres:16@sha256:07abc3f43c9395b0bdbbab36bc25ddb0e8d83cd4fcafb5fb7d6abe14ff156dd8
+    environment:
+      POSTGRES_DB: student_app
+      POSTGRES_USER: postgres
+      # 仅本地/CI：entrypoint 允许 trust 认证（角色由 db-init 脚本创建且不含秘密）。
+      POSTGRES_HOST_AUTH_METHOD: trust
+    volumes:
+      - dbdata:/var/lib/postgresql/data
+      - ./docker/db-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d student_app"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+    restart: unless-stopped
+    networks: [appdb]
+
+  # 一次性迁移容器：跑完即退出（compose up 语义等价 run --rm 的受控迁移）。
+  migrate:
+    image: student-app:dev
+    build:
+      context: .
+      args:
+        APP_ID: student-app
+        SOURCE_SHA: dev-local
+        BUILD_ID: make-dev
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777,noexec,nosuid,nodev
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    restart: "no"
+    command:
+      - "/app/app"
+      - "migrate"
+      - "--migrations-dir=/app/migrations"
+      - "--target-version=${MIGRATION_TARGET_VERSION:?run via make dev-up}"
+      - "--expected-tree-sha256=${MIGRATIONS_SHA256:?run via make dev-up}"
+      - "--release-id=local-dev"
+    environment:
+      APP_CONFIG_FILE: /run/config/app.yaml
+      DB_PASSWORD_FILE: /run/secrets/db_migrator_password
+    volumes:
+      - type: bind
+        source: ./config/example.yaml
+        target: /run/config/app.yaml
+        read_only: true
+    secrets:
+      - db_migrator_password
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [appdb]
+
+  app:
+    image: student-app:dev
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777,noexec,nosuid,nodev
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    cpus: "1.0"
+    mem_limit: 512m
+    pids_limit: 128
+    command:
+      - "/app/app"
+      - "serve"
+    environment:
+      APP_CONFIG_FILE: /run/config/app.yaml
+      DB_PASSWORD_FILE: /run/secrets/db_app_password
+    volumes:
+      - type: bind
+        source: ./config/example.yaml
+        target: /run/config/app.yaml
+        read_only: true
+    secrets:
+      - db_app_password
+    ports:
+      - "127.0.0.1:${APP_PORT:-18080}:8080"
+    healthcheck:
+      test: ["CMD", "/app/app", "healthcheck"]
+      interval: 5s
+      timeout: 2s
+      retries: 6
+      start_period: 15s
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks: [appdb]
+
+secrets:
+  db_app_password:
+    file: ./secrets/db_app_password
+  db_migrator_password:
+    file: ./secrets/db_migrator_password
+
+volumes:
+  dbdata:
+
+networks:
+  appdb:
+    name: student-app-db
+    # 与生产宿主同名外部网络等价（本地由 compose 自建；生产由 bootstrap 预建外部网络）。
+    driver: bridge
