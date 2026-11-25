@@ -3,6 +3,7 @@ package audit
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -153,7 +154,7 @@ func loadPendingAfterBoot(path string, headSeq uint64) ([]OutboxEntry, error) {
 		}
 		var entry OutboxEntry
 		if err := json.Unmarshal(line, &entry); err != nil {
-			return nil, fmt.Errorf("audit: corrupt outbox line: %.96q: %w", line, err)
+			return nil, errors.New("audit: corrupt outbox line")
 		}
 		if entry.Seq == 0 || entry.Seq > headSeq {
 			continue

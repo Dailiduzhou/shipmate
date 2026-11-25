@@ -8,7 +8,7 @@ student-app 仓 PR CI（pr-checks）的强阻断件，与控制面 scripts/migra
   2. 序号连续：新增文件必须匹配 ^\\d{4}_[a-z0-9_]+\\.up\\.sql$，且版本号
      紧接基准最高版本逐个 +1 递增；
   3. 破坏性 SQL 拦截（状态机先剥 -- 行注释与 /* .. */ 块注释并折叠空白）：
-       DROP ( TABLE | COLUMN | INDEX | SCHEMA | CONSTRAINT )
+       DROP 语句与 ALTER TABLE 的 DROP 子动作（COLUMN 可省略）
        TRUNCATE
        ALTER TABLE <t> RENAME
        ALTER [TABLE <t>] ALTER COLUMN <c> [SET DATA] TYPE
@@ -33,10 +33,17 @@ from pathlib import Path
 NAME_RE = re.compile(r"^(\d{4})_([a-z0-9_]+)\.up\.sql$")
 VERSION_NONE = 0
 
-# —— 破坏性语句规则（对"剥注释+折叠空白"后的单条语句匹配；IGNORECASE） ——
+# —— 破坏性语句规则（对屏蔽注释、字面量后的单条语句匹配） ——
 
+IDENTIFIER = r"(?:U& X(?: UESCAPE '')?|[^ .;,()*]+)"
+RELATION = rf"{IDENTIFIER}(?: *\. *{IDENTIFIER})*"
+ALTER_TABLE_HEAD_RE = re.compile(
+    rf"^ALTER TABLE (?:IF EXISTS )?(?:ONLY )?(?:{RELATION}(?: *\* *| +)|\( *{RELATION} *\) *(?:\* *)?)",
+    re.I,
+)
+DROP_ACTION_RE = re.compile(r"^DROP(?: |$)", re.I)
+DOLLAR_TAG_RE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)?\$")
 DESTRUCTIVE_RULES: list[tuple[str, re.Pattern[str]]] = [
-    ("ERR_SQL_DROP", re.compile(r"\bDROP\s+(TABLE|COLUMN|INDEX|SCHEMA|CONSTRAINT)\b", re.I)),
     ("ERR_SQL_TRUNCATE", re.compile(r"\bTRUNCATE\b", re.I)),
     ("ERR_SQL_TABLE_RENAME", re.compile(r"\bALTER\s+TABLE\s+\S+\s+RENAME\b", re.I)),
     (
@@ -80,54 +87,91 @@ def list_migration_files(d: Path) -> dict[str, bytes]:
     return out
 
 
-def strip_comments(sql: str) -> str:
-    """状态机剥离 -- 行注释与 /* */ 块注释；字符串字面量中的形态原样保留。"""
+def statements_of(sql: str) -> list[str]:
+    """屏蔽 PostgreSQL 注释、字符串和带引号标识符后，按分号切分。"""
     out: list[str] = []
     i, n = 0, len(sql)
     while i < n:
         c = sql[i]
-        nxt = sql[i + 1] if i + 1 < n else ""
-        if c == "-" and nxt == "-":
-            i += 2
-            while i < n and sql[i] != "\n":
-                i += 1
+        if sql.startswith("--", i):
+            end = sql.find("\n", i + 2)
+            i = n if end < 0 else end
+            out.append(" ")
             continue
-        if c == "/" and nxt == "*":
+        if sql.startswith("/*", i):
             i += 2
-            while i + 1 < n and not (sql[i] == "*" and sql[i + 1] == "/"):
-                i += 1
-            i = min(i + 2, n)
+            depth = 1
+            while i < n and depth:
+                if sql.startswith("/*", i):
+                    depth += 1
+                    i += 2
+                elif sql.startswith("*/", i):
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            if depth:
+                raise ValueError("unterminated block comment")
+            out.append(" ")
             continue
-        if c == "'":  # SQL 单引号字符串：'' 转义，其余原样保留
-            out.append(c)
+        if c in ("'", '"'):
+            escaped = c == "'" and i > 0 and sql[i - 1] in "eE" and (
+                i < 2 or not (sql[i - 2].isalnum() or sql[i - 2] in "_$")
+            )
             i += 1
             while i < n:
-                out.append(sql[i])
-                if sql[i] == "'":
-                    if i + 1 < n and sql[i + 1] == "'":
-                        out.append("'")
-                        i += 2
-                        continue
+                if escaped and sql[i] == "\\":
+                    i += 2
+                elif sql[i:i + 2] == c * 2:
+                    i += 2
+                elif sql[i] == c:
                     i += 1
                     break
-                i += 1
+                else:
+                    i += 1
+            else:
+                raise ValueError("unterminated quoted token")
+            out.append(" x " if c == '"' else "''")
+            continue
+        if c == "$" and (m := DOLLAR_TAG_RE.match(sql, i)):
+            tag = m.group(0)
+            end = sql.find(tag, m.end())
+            if end < 0:
+                raise ValueError("unterminated dollar-quoted string")
+            i = end + len(tag)
+            out.append("''")
             continue
         out.append(c)
         i += 1
-    return "".join(out)
+    return [" ".join(p.split()) for p in "".join(out).split(";") if p.strip()]
 
 
-def statements_of(sql: str) -> list[str]:
-    """按分号切分（字符串字面量已由 strip_comments 状态机保护）。"""
-    body = strip_comments(sql)
-    parts = [p.strip() for p in body.split(";")]
-    return [re.sub(r"\s+", " ", p) for p in parts if p]
+def top_level_segments(text: str) -> list[str]:
+    segments = []
+    depth = start = 0
+    for i, ch in enumerate(text):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            segments.append(text[start:i].strip())
+            start = i + 1
+    return [*segments, text[start:].strip()]
 
 
 def lint_sql(name: str, content: bytes) -> list[Violation]:
-    sql = content.decode("utf-8", errors="replace")
+    try:
+        statements = statements_of(content.decode("utf-8"))
+    except ValueError:
+        return [Violation(name, "ERR_SQL_LEX", "invalid UTF-8 or unterminated SQL token")]
     found: list[Violation] = []
-    for stmt in statements_of(sql):
+    for stmt in statements:
+        table = ALTER_TABLE_HEAD_RE.match(stmt)
+        if DROP_ACTION_RE.match(stmt) or (
+            table and any(DROP_ACTION_RE.match(action) for action in top_level_segments(stmt[table.end():]))
+        ):
+            found.append(Violation(name, "ERR_SQL_DROP", "DROP statement or ALTER TABLE DROP action"))
         for rule, pat in DESTRUCTIVE_RULES:
             m = pat.search(stmt)
             if m:

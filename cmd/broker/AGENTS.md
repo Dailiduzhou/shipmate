@@ -26,7 +26,7 @@
 4. **四动作白名单与策略检查（`internal/policy`）**：仅暴露以下 4 个 MCP 工具动作，无合并、推 Tag、触发 Workflow、本地 Shell 或通用 HTTP 代理能力。
 5. **意图审计落盘（`internal/audit`）**：按 JCS 哈希链先写入 `intent` 并 `fsync`；审计落盘失败或 Outbox 超限立即返回 `ERR_AUDIT_UNAVAILABLE`（HTTP 503，Fail-Closed）。
 6. **外部无副作用/受控 API 执行**。
-7. **响应脱敏与结果审计**：经 `internal/redact` 过滤后写入 `result` 审计并返回。
+7. **响应脱敏与结果审计**：响应经 `internal/redact` 过滤后返回；`intent`、`result` 和 `rejected` 只记录按动作声明的元数据，不记录认证材料、请求/响应正文或原始错误。外部日志端由受信配置指定，必须使用验证证书的 HTTPS。
 
 ---
 
@@ -47,7 +47,7 @@
 3. **数据库迁移追加只读校验**：
    - 触碰 `migrations/**` 时，对比 `base_sha` 基准树：严禁修改、重命名或删除任何已存在的迁移文件；
    - 新增文件必须匹配 `^\d{4}_[a-z0-9_]+\.up\.sql$` 且版本号连续递增；
-   - 内置与 `scripts/migration-lint.py` 一致的 SQL 词法剥离注释检查，阻断 `DROP`、`TRUNCATE`、`RENAME`、改列类型及无 `DEFAULT` 的 `ADD COLUMN ... NOT NULL`。
+   - 内置与 `scripts/migration-lint.py` 一致的 SQL 词法剥离注释检查，阻断 `DROP`、`ALTER TABLE` 中的 `DROP` 子动作（含省略 `COLUMN`）、`TRUNCATE`、`RENAME`、改列类型及无 `DEFAULT` 的 `ADD COLUMN ... NOT NULL`。
 4. **纯 API 构造与二次 Tree 复验**：
    - **严禁在 Broker 进程调用本地 `git` CLI 或检出工作目录**（彻底免疫恶意仓库 Git Hook / `.gitattributes` Filter）；
    - 通过 GitHub Git Data API（`google/go-github/v66`）读取 `base_sha` 完整 Tree，在内存中应用补丁生成候选新 Tree，**二次全量对比新旧 Tree 的所有变更路径与 mode 位**确认 100% 合规后，再创建远程 `Blob -> Tree -> Commit`；

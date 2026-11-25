@@ -13,11 +13,13 @@
 package audit
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -77,6 +79,8 @@ type Options struct {
 	ChainPath string
 	// OutboxPath 为持久 Outbox 路径；为零时取 ChainPath + ".outbox.jsonl"。
 	OutboxPath string
+	// PayloadSchema 为受信启动配置；Open 后不得修改。
+	PayloadSchema PayloadSchema
 	// BacklogLimit 为 Outbox 未投递条目上限，默认 512；超过即 Fail-Closed。
 	BacklogLimit int
 	// Sink 为外部只读日志端客户端；nil 时 Outbox 整体停用（仅本地哈希链）。
@@ -110,6 +114,7 @@ func (o *Options) fill() {
 
 // Ledger 是进程内哈希链账本：串行化追加、链头缓存、Outbox 投递与崩溃自愈。
 type Ledger struct {
+	flushMu sync.Mutex
 	mu      sync.Mutex
 	opts    Options
 	chain   recordStore
@@ -176,6 +181,10 @@ func Open(opts Options) (*Ledger, error) {
 			chain.Close()
 			return nil, err
 		}
+		if err := validatePending(pending, data, opts.PayloadSchema); err != nil {
+			chain.Close()
+			return nil, err
+		}
 		l.pending = pending
 		outboxStore, err := openFileStore(opts.OutboxPath, 0o600)
 		if err != nil {
@@ -217,6 +226,10 @@ func (l *Ledger) append(phase, actor, sessionID, action string, payload map[stri
 	if action == "" {
 		return Record{}, errors.New("audit: action must not be empty")
 	}
+	payload, err := l.opts.PayloadSchema.project(action, payload)
+	if err != nil {
+		return Record{}, err
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -242,9 +255,6 @@ func (l *Ledger) append(phase, actor, sessionID, action string, payload map[stri
 	}
 	if rec.Seq >= maxSeqBound {
 		return Record{}, &UnavailableError{Op: "append", Detail: "sequence counter beyond I-JSON interop bound"}
-	}
-	if rec.Payload == nil {
-		rec.Payload = map[string]any{}
 	}
 	canonicalNoHash, err := canonicalRecord(recordMap(rec, false))
 	if err != nil {
@@ -277,9 +287,31 @@ func (l *Ledger) append(phase, actor, sessionID, action string, payload map[stri
 	l.headSeq = rec.Seq
 	l.headHash = rec.Hash
 	if l.outbox != nil {
-		l.pending = append(l.pending, OutboxEntry{Seq: rec.Seq, Record: rec})
+		l.pending = append(l.pending, newOutboxEntry(rec))
+		rec.Payload = maps.Clone(rec.Payload)
 	}
 	return rec, nil
+}
+
+// Never externalize a legacy payload or an Outbox record that differs from the
+// already-verified chain. The on-disk chain itself is not rewritten.
+func validatePending(entries []OutboxEntry, chain []byte, allowed PayloadSchema) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	lines := bytes.Split(chain, []byte{'\n'})
+	for _, entry := range entries {
+		rec := entry.Record
+		if _, err := allowed.project(rec.Action, rec.Payload); err != nil {
+			return &UnavailableError{Op: "outbox_verify", Detail: "pending record violates metadata policy"}
+		}
+		committed, _ := parseRecord(lines[entry.Seq-1])
+		canonical, err := canonicalRecord(recordMap(rec, false))
+		if err != nil || rec.Seq != entry.Seq || rec.Hash != committed.Hash || computeHash(rec.PrevHash, canonical) != committed.Hash {
+			return &UnavailableError{Op: "outbox_verify", Detail: "pending record differs from verified chain"}
+		}
+	}
+	return nil
 }
 
 // Head 返回当前链头。

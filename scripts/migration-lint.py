@@ -40,7 +40,13 @@ from typing import Dict, List, Optional, Set, Tuple
 MIGRATION_NAME_RE = re.compile(r"^\d{4}_[a-z0-9_]+\.up\.sql$")
 MIGRATION_VERSION_RE = re.compile(r"^(\d{4})_")
 
-DROP_RE = re.compile(r"\bDROP\s+(?:TABLE|COLUMN|INDEX|SCHEMA|CONSTRAINT)\b", re.IGNORECASE)
+IDENTIFIER = r"(?:U& X(?: UESCAPE '')?|[^ .;,()*]+)"
+RELATION = rf"{IDENTIFIER}(?: *\. *{IDENTIFIER})*"
+ALTER_TABLE_HEAD_RE = re.compile(
+    rf"^ALTER TABLE (?:IF EXISTS )?(?:ONLY )?(?:{RELATION}(?: *\* *| +)|\( *{RELATION} *\) *(?:\* *)?)",
+    re.IGNORECASE,
+)
+DROP_ACTION_RE = re.compile(r"^DROP(?: |$)", re.IGNORECASE)
 TRUNCATE_RE = re.compile(r"\bTRUNCATE\b", re.IGNORECASE)
 RENAME_RE = re.compile(r"\bALTER\s+TABLE\s+\S+\s+RENAME\b", re.IGNORECASE)
 ALTER_COLUMN_TYPE_RE = re.compile(
@@ -147,6 +153,8 @@ def lex_sql(text: str) -> Tuple[List[Stmt], List[str]]:
                 problems.append("unterminated quoted identifier")
                 break
             i = j + 1
+            push(" ")
+            push("x")
             push(" ")
             continue
 
@@ -344,9 +352,11 @@ def lint(base_dir: Path, head_dir: Path) -> List[Dict]:
         for st in stmts:
             s = st.text
             hits: List[Tuple[str, str]] = []
-            drop_m = DROP_RE.search(s)
-            if drop_m:
-                hits.append(("sql_destructive:drop", f"DROP {drop_m.group(0).split()[1]}"))
+            table = ALTER_TABLE_HEAD_RE.match(s)
+            if DROP_ACTION_RE.match(s) or (
+                table and any(DROP_ACTION_RE.match(action) for action in _top_level_segments(s[table.end():]))
+            ):
+                hits.append(("sql_destructive:drop", "DROP statement or ALTER TABLE DROP action"))
             if TRUNCATE_RE.search(s):
                 hits.append(("sql_destructive:truncate", "TRUNCATE"))
             if RENAME_RE.search(s):

@@ -34,7 +34,7 @@
 - 输入基准分支 `migrations/` 目录与候选分支 `migrations/` 目录，退出码 `0` 为合规，非零退出输出结构化违例定位：
   1. **历史不可变**：基准分支已存在的任何 `.up.sql` 文件被删除、重命名或字节内容发生改变，立即阻断；
   2. **序号连续与命名规范**：新增文件必须匹配 `^\d{4}_[a-z0-9_]+\.up\.sql$`，且版本号紧接基准最高版本连续递增；
-  3. **破坏性 SQL 拦截**：状态机剥离 `--` 单行注释与 `/* ... */` 块注释、折叠空白后，硬阻断：`DROP\s+(TABLE|COLUMN|INDEX|SCHEMA|CONSTRAINT)`、`TRUNCATE\b`、`ALTER\s+TABLE\s+\S+\s+RENAME`、`ALTER\s+(TABLE\s+\S+\s+)?ALTER\s+COLUMN\s+\S+\s+(SET\s+DATA\s+)?TYPE`、以及同一列定义内含 `ADD\s+COLUMN` + `NOT\s+NULL` 但无 `DEFAULT` 的语句。
+  3. **破坏性 SQL 拦截**：屏蔽注释与字面量后，阻断独立 `DROP` 语句、`ALTER TABLE` 的顶层 `DROP` 子动作（含省略 `COLUMN`）、`TRUNCATE`、`ALTER TABLE ... RENAME`、改列类型，以及同一列定义中含 `ADD COLUMN` + `NOT NULL` 但无 `DEFAULT` 的语句。
 
 ### 4. `scripts/backup-db.sh` & `scripts/restore-verify.sh`（加密备份与空白恢复计时）
 - **`backup-db.sh`**：使用 `app_backup` 只读账号运行 `pg_dump --format=custom --no-owner --no-acl`，流式经 `age` 公钥加密生成 `.dump.age`，校验非空后上传至异地对象存储（保留 7–14 天），并在本地 `/var/lib/student-deployer/last-backup.json` 原子更新备份成功时间戳与 SHA256（供 Deployer 发布前 `expand` 门禁核验）；失败立即调用 `cmd/notifier` 发送独立告警。

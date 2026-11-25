@@ -15,14 +15,19 @@ const migrationsDir = "migrations/"
 
 var migrationNameRe = regexp.MustCompile(`^[0-9]{4}_[a-z0-9_]+\.up\.sql$`)
 
+// Masked SQL identifiers can be qualified, including Unicode quoted names.
+const sqlIdentifier = `(?:u& x(?: uescape x)?|[^ .;,()*]+)`
+const sqlRelation = sqlIdentifier + `(?: *\. *` + sqlIdentifier + `)*`
+
 var (
-	sqlDropRe      = regexp.MustCompile(`\bdrop\s+(?:table|column|index|schema|constraint)\b`)
-	sqlTruncateRe  = regexp.MustCompile(`\btruncate\b`)
-	sqlRenameRe    = regexp.MustCompile(`\balter\s+table\s+\S+\s+rename\b`)
-	sqlTypeRe      = regexp.MustCompile(`\balter\s+(?:table\s+\S+\s+)?alter\s+column\s+\S+\s+(?:set\s+data\s+)?type\b`)
-	sqlAddColumnRe = regexp.MustCompile(`\badd\s+column\b`)
-	sqlNotNullRe   = regexp.MustCompile(`\bnot\s+null\b`)
-	sqlDefaultRe   = regexp.MustCompile(`\bdefault\b`)
+	sqlAlterTableHeadRe = regexp.MustCompile(`^alter table (?:if exists )?(?:only )?(?:` + sqlRelation + `(?: *\* *| +)|\( *` + sqlRelation + ` *\) *(?:\* *)?)`)
+	sqlDropActionRe     = regexp.MustCompile(`^drop(?: |$)`)
+	sqlTruncateRe       = regexp.MustCompile(`\btruncate\b`)
+	sqlRenameRe         = regexp.MustCompile(`\balter\s+table\s+\S+\s+rename\b`)
+	sqlTypeRe           = regexp.MustCompile(`\balter\s+(?:table\s+\S+\s+)?alter\s+column\s+\S+\s+(?:set\s+data\s+)?type\b`)
+	sqlAddColumnRe      = regexp.MustCompile(`\badd\s+column\b`)
+	sqlNotNullRe        = regexp.MustCompile(`\bnot\s+null\b`)
+	sqlDefaultRe        = regexp.MustCompile(`\bdefault\b`)
 )
 
 // migrationVersion 从 migrations/ 文件路径解析版本号（与命名规范无关的
@@ -103,11 +108,23 @@ func lintMigrationSQL(content []byte) *Error {
 		return protectedf("迁移 SQL 词法解析失败: %v", err)
 	}
 	low := strings.ToLower(collapsed)
+	for _, stmt := range strings.Split(low, ";") {
+		stmt = strings.TrimSpace(stmt)
+		if sqlDropActionRe.MatchString(stmt) {
+			return protectedf("迁移含 DROP 破坏性语句")
+		}
+		if head := sqlAlterTableHeadRe.FindStringIndex(stmt); head != nil {
+			for _, action := range splitSQLSegments(stmt[head[1]:]) {
+				if sqlDropActionRe.MatchString(action) {
+					return protectedf("迁移含 ALTER TABLE DROP 破坏性语句")
+				}
+			}
+		}
+	}
 	for _, rule := range []struct {
 		re   *regexp.Regexp
 		desc string
 	}{
-		{sqlDropRe, "DROP 破坏性语句"},
 		{sqlTruncateRe, "TRUNCATE 破坏性语句"},
 		{sqlRenameRe, "ALTER TABLE ... RENAME"},
 		{sqlTypeRe, "改列类型"},
@@ -181,26 +198,31 @@ func splitColumnDefs(seg string) []string {
 		if strings.HasSuffix(seg, ")") {
 			seg = strings.TrimSuffix(seg, ")")
 		}
-		var out []string
-		depth := 0
-		start := 0
-		for j, r := range seg {
-			switch r {
-			case '(':
-				depth++
-			case ')':
-				depth--
-			case ',':
-				if depth == 0 {
-					out = append(out, strings.TrimSpace(seg[start:j]))
-					start = j + 1
-				}
-			}
-		}
-		out = append(out, strings.TrimSpace(seg[start:]))
-		return out
+		return splitSQLSegments(seg)
 	}
 	return []string{seg}
+}
+
+// splitSQLSegments 按顶层逗号分割，保留函数参数和括号内的列定义。
+func splitSQLSegments(text string) []string {
+	var out []string
+	depth, start := 0, 0
+	for j, r := range text {
+		switch r {
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 0 {
+				out = append(out, strings.TrimSpace(text[start:j]))
+				start = j + 1
+			}
+		}
+	}
+	return append(out, strings.TrimSpace(text[start:]))
 }
 
 func min(a, b int) int {
@@ -240,14 +262,23 @@ func stripSQLComments(sql string) (string, error) {
 			}
 			pendingSpace = true
 		case c == '/' && i+1 < n && sql[i+1] == '*':
-			j := i + 2
-			for j+1 < n && !(sql[j] == '*' && sql[j+1] == '/') {
-				j++
+			i += 2
+			depth := 1
+			for i+1 < n && depth > 0 {
+				switch sql[i : i+2] {
+				case "/*":
+					depth++
+					i += 2
+				case "*/":
+					depth--
+					i += 2
+				default:
+					i++
+				}
 			}
-			if j+1 >= n {
+			if depth != 0 {
 				return "", fmt.Errorf("块注释未闭合")
 			}
-			i = j + 2
 			pendingSpace = true
 		case c == '\'' || c == '"':
 			quote := c
@@ -266,7 +297,9 @@ func stripSQLComments(sql string) (string, error) {
 				return "", fmt.Errorf("字符串字面量未闭合")
 			}
 			i = j + 1
+			pendingSpace = true
 			writeByte('x')
+			pendingSpace = true
 		case c == '$':
 			end, ok := matchDollarQuote(sql, i)
 			if !ok {

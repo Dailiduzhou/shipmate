@@ -33,7 +33,7 @@ type Instance interface {
 ```
 
 - **环境隔离**：专用非特权 UID（`10001`），不挂载宿主 `HOME`、`~/.ssh`、云配置、`/var/run/docker.sock` 或 `SSH_AUTH_SOCK`，不注入平台/模型/GitHub/Broker/生产环境变量，**默认禁止一切公网与内网出站连接**。
-- **`ExportSnapshot()` 一致性冻结**：先冻结工作区写入，遍历校验并剔除路径逃逸（`..`）、符号链接（symlink）、子模块（gitlink）、块/字符特殊设备文件及超限单文件/总体积，打包为确定性归档（规范化文件序与时间戳），输出内容 SHA256 `snapshot_id` 与会话归属元数据。
+- **`ExportSnapshot()` 一致性冻结**：先冻结工作区写入，遍历校验并剔除路径逃逸（`..`）、符号链接（symlink）、子模块（gitlink）、块/字符特殊设备文件及超限单文件/总体积，打包为确定性归档（规范化文件序与时间戳），输出内容 SHA256 `snapshot_id` 与会话归属元数据。本地打包与 KCI tar 清洗均剔除任意层级的 `.git` 文件及目录；导入只在宿主持有的私有父目录下创建全新 `0700` 目录，不复用已有目录。
 
 ### 2. `internal/builder` & `cmd/buildexecd`（`BuildExecutor`）
 负责消费不可变 `snapshot_id` 执行无特权多阶段镜像试构建与契约黑盒测试：

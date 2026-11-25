@@ -522,6 +522,8 @@ func TestMigrationSQLLint(t *testing.T) {
 	block("DROP TABLE t;")
 	block("drop table if exists t;")
 	block("ALTER TABLE t DROP COLUMN c;")
+	block("ALTER TABLE t DROP c;")
+	block(`ALTER TABLE IF EXISTS ONLY "public"."t" ADD COLUMN opt int, DROP c;`)
 	block("DROP INDEX ix_c;")
 	block("DROP SCHEMA public CASCADE;")
 	block("alter table t drop constraint pk_t;")
@@ -548,6 +550,7 @@ func TestMigrationSQLLint(t *testing.T) {
 	pass("ALTER TABLE t ADD COLUMN c int;\nALTER TABLE t ALTER COLUMN c SET NOT NULL;") // 先补默认后置非空的 expand 模式
 	pass("-- DROP TABLE 只是注释\nSELECT 1;")
 	pass("INSERT INTO docs VALUES ('how to DROP TABLE safely');")
+	pass(`ALTER TABLE "t" ADD COLUMN note text DEFAULT 'DROP COLUMN c';`)
 	pass("SELECT 'NOT NULL' AS demo;")
 	pass("CREATE TABLE r (note $$x$$, v int NOT NULL);")
 }

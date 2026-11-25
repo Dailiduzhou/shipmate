@@ -72,6 +72,16 @@ func newTestLedger(t *testing.T, sink Sink, backlog int) *Ledger {
 		ChainPath:    filepath.Join(dir, "audit.jsonl"),
 		BacklogLimit: backlog,
 		Sink:         sink,
+		PayloadSchema: PayloadSchema{
+			"proposal.submit": {
+				"action": {Kind: FieldEnum, Values: []string{"proposal"}},
+				"files":  {Kind: FieldCount},
+				"pr":     {Kind: FieldCount},
+				"reason": {Kind: FieldEnum, Values: []string{"ERR_POLICY_PROTECTED_PATH"}},
+			},
+			"step": {"i": {Kind: FieldCount}},
+			"act":  {"x": {Kind: FieldCount}},
+		},
 	})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -139,7 +149,7 @@ func TestAppendHashChainAndVerify(t *testing.T) {
 func TestVerifyChainPinpointsTamperedSeq(t *testing.T) {
 	l := newTestLedger(t, nil, 0)
 	for i := 0; i < 4; i++ {
-		if _, err := l.AppendResult("actor", "sess", fmt.Sprintf("step_%d", i), map[string]any{"i": i}); err != nil {
+		if _, err := l.AppendResult("actor", "sess", "step", map[string]any{"i": i}); err != nil {
 			t.Fatalf("append %d: %v", i, err)
 		}
 	}
@@ -304,6 +314,9 @@ func TestAppendFailClosedOnSyncFailure(t *testing.T) {
 		ChainPath:  filepath.Join(dir, "audit.jsonl"),
 		OutboxPath: outbox,
 		Sink:       sink,
+		PayloadSchema: PayloadSchema{
+			"external_call": {"target": {Kind: FieldEnum, Values: []string{"github"}}},
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -495,7 +508,7 @@ func TestOutboxBootReconcileDropsPhantom(t *testing.T) {
 func TestHTTPSinkDelivery(t *testing.T) {
 	var mu sync.Mutex
 	var bodies []string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		mu.Lock()
 		bodies = append(bodies, string(b))
@@ -504,7 +517,10 @@ func TestHTTPSinkDelivery(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	sink := NewHTTPSink(srv.URL, srv.Client())
+	sink, err := NewHTTPSink(srv.URL, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
 	entry := OutboxEntry{Seq: 1, Record: Record{Seq: 1, Action: "x", Hash: "aa"}}
 	if err := sink.Sync(context.Background(), []OutboxEntry{entry}, Head{Seq: 1, Hash: "aa"}); err != nil {
 		t.Fatalf("sync: %v", err)
@@ -519,13 +535,96 @@ func TestHTTPSinkDelivery(t *testing.T) {
 	}
 
 	// HTTP 500 → Sync 必须返回错误。
-	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	failing := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer failing.Close()
-	bad := NewHTTPSink(failing.URL, srv.Client())
+	bad, err := NewHTTPSink(failing.URL, failing.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := bad.Sync(context.Background(), []OutboxEntry{entry}, Head{}); err == nil {
 		t.Fatalf("HTTP 500 must surface sync error")
+	}
+}
+
+func TestHTTPSinkRejectsPlaintextAndRedirects(t *testing.T) {
+	if _, err := NewHTTPSink("http://localhost", nil); err == nil {
+		t.Fatal("plaintext endpoint must be rejected")
+	}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/anchor" {
+			http.Redirect(w, r, "/other", http.StatusTemporaryRedirect)
+			return
+		}
+		t.Error("anchor client followed a redirect")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	sink, err := NewHTTPSink(srv.URL+"/anchor", srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.Sync(context.Background(), nil, Head{}); err == nil {
+		t.Fatal("redirect response must fail delivery")
+	}
+}
+
+func TestOutboxRetainsOnlyApprovedMetadata(t *testing.T) {
+	var delivered []OutboxEntry
+	l := newTestLedger(t, SinkFunc(func(_ context.Context, batch []OutboxEntry, _ Head) error {
+		delivered = batch
+		return nil
+	}), 0)
+	for _, disallowed := range []map[string]any{
+		{"request": "fixture"},
+		{"reason": "fixture"},
+		{"pr": map[string]any{"request": "fixture"}},
+	} {
+		if _, err := l.AppendResult("agent", "session", "proposal.submit", disallowed); !errors.Is(err, errPayloadPolicy) {
+			t.Fatalf("unexpected payload result: %v", err)
+		}
+	}
+	input := map[string]any{"pr": 42}
+	rec, err := l.AppendResult("agent", "session", "proposal.submit", input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input["pr"] = 7
+	rec.Payload["pr"] = 8
+	if err := l.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(delivered) != 1 || delivered[0].Record.Payload["pr"] != 42 {
+		t.Fatal("Outbox must deliver the original approved metadata")
+	}
+}
+
+func TestOpenBlocksPendingPayloadOutsideCurrentPolicy(t *testing.T) {
+	opts := Options{
+		ChainPath: filepath.Join(t.TempDir(), "audit.jsonl"),
+		Sink: SinkFunc(func(context.Context, []OutboxEntry, Head) error {
+			t.Error("unapproved historical records must never reach the sink")
+			return nil
+		}),
+		PayloadSchema: PayloadSchema{"action": {"count": {Kind: FieldCount}}},
+	}
+	ledger, err := Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ledger.AppendIntent("agent", "session", "action", map[string]any{"count": 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ledger.Close(); err != nil {
+		t.Fatal(err)
+	}
+	opts.PayloadSchema = nil
+	if reopened, err := Open(opts); err == nil {
+		reopened.Close()
+		t.Fatal("Open accepted a pending record outside the current policy")
+	} else if !IsUnavailable(err) {
+		t.Fatalf("Open returned %v, want audit unavailable", err)
 	}
 }
 

@@ -28,26 +28,22 @@ type Pinger interface {
 
 // readinessCache 实现 /readyz 的 1s 结果缓存，防止高频探活打爆数据库。
 type readinessCache struct {
-	mu   sync.Mutex
-	at   time.Time
-	ok   bool
-	text string
-	ttl  time.Duration
+	mu  sync.Mutex
+	at  time.Time
+	ok  bool
+	ttl time.Duration
 }
 
-func (c *readinessCache) get(now time.Time) (ok bool, text string, fresh bool) {
+func (c *readinessCache) get(now time.Time) (ok bool, fresh bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if now.Sub(c.at) < c.ttl {
-		return c.ok, c.text, true
-	}
-	return false, "", false
+	return c.ok, now.Sub(c.at) < c.ttl
 }
 
-func (c *readinessCache) set(now time.Time, ok bool, text string) {
+func (c *readinessCache) set(now time.Time, ok bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.at, c.ok, c.text = now, ok, text
+	c.at, c.ok = now, ok
 }
 
 // Server 承载全部路由与运行态。
@@ -120,24 +116,20 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now()
-	if ok, text, fresh := s.ready.get(now); fresh {
-		if ok {
-			writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
-		} else {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable", "detail": text})
+	ok, fresh := s.ready.get(now)
+	if !fresh {
+		ctx, cancel := context.WithTimeout(r.Context(), s.pingTO)
+		ok = s.pinger.Ping(ctx) == nil
+		cancel()
+		s.ready.set(time.Now(), ok)
+		if !ok {
+			s.log.Warn("readyz ping failed", "event", "db_ping_failed")
 		}
-		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), s.pingTO)
-	err := s.pinger.Ping(ctx)
-	cancel()
-	if err != nil {
-		s.ready.set(now, false, errText(err))
-		s.log.Warn("readyz ping failed", "error_text", errText(err))
+	if !ok {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable"})
 		return
 	}
-	s.ready.set(now, true, "")
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
@@ -148,12 +140,12 @@ func (s *Server) handleVersion(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) handleInternalSmoke(w http.ResponseWriter, r *http.Request) {
 	probeID, err := newProbeID()
 	if err != nil {
-		s.log.Error("probe id generation failed", "error_text", errText(err))
+		s.log.Error("probe id generation failed", "event", "probe_id_failed")
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal"})
 		return
 	}
 	if err := s.store.SmokeProbe(r.Context(), probeID); err != nil {
-		s.log.Error("smoke probe failed", "error_text", errText(err))
+		s.log.Error("smoke probe failed", "event", "smoke_probe_failed")
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "smoke_probe_failed"})
 		return
 	}
@@ -165,17 +157,6 @@ func (s *Server) handleInternalSmoke(w http.ResponseWriter, r *http.Request) {
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
-}
-
-func errText(err error) string {
-	if err == nil {
-		return ""
-	}
-	msg := err.Error()
-	if len(msg) > 300 {
-		msg = msg[:300] + "...(truncated)"
-	}
-	return msg
 }
 
 // GracefulShutdown 实现 SIGTERM 契约：

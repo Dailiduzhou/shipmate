@@ -160,7 +160,7 @@ flowchart LR
      - 在无本地 Git Hook 的纯数据树上应用补丁并复核最终 Git Tree Diff 后，使用仅安装于 `app` 仓的 GitHub App 身份创建或更新 `agent/<session_id>` 分支与 PR。Broker **无任何合并主干、推送标签或审批接口**。
    - `ci.read`：仅读取当前会话受管 PR 最新 `head_sha` 关联的 CI workflow 日志，经凭据脱敏、控制字符清洗和截断后返回。
 3. **规范化哈希链审计**：
-   - 所有跨边界动作按“先写意图、后写结果”落盘，经 RFC 8785 (JCS) 规范化后计算 `sha256(prev_hash + canonical_json)` 哈希链，通过持久 Outbox 同步至独立只读日志端并定期锚定；本地审计写入失败或积压超限时 **Fail-Closed** 拒绝新写请求。
+   - 所有跨边界动作按“先写意图、后写结果”落盘，载荷只记录对应动作允许的计数、布尔值、摘要和固定枚举，不记录认证材料、正文或原始错误。经 RFC 8785 (JCS) 规范化后计算 `sha256(prev_hash + canonical_json)` 哈希链，通过持久 Outbox 同步至验证证书、不跟随重定向的独立 HTTPS 日志端并定期锚定；本地审计写入失败或积压超限时 **Fail-Closed** 拒绝新写请求。
 
 ### FR-04：隔离执行底座 —— `SandboxProvider` 与 `BuildExecutor` 分离（P0）
 

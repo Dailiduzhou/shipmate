@@ -32,7 +32,9 @@
 ### 2. `internal/audit`：JCS 哈希链与 Fail-Closed
 - 单条记录结构：`seq`（单调递增 uint64）、`timestamp`（RFC3339Nano UTC）、`actor`、`session_id`、`action`、`phase`（`intent` | `result` | `rejected`）、`payload`、`prev_hash`（64 位小写 hex，首条为 64 个 `0`）、`hash`。
 - 计算公式：将除 `hash` 外的字段按 **RFC 8785 (JCS)** 序列化为规范字节流 `canonical_bytes`，计算 `hash = hex(sha256(ascii(prev_hash) + canonical_bytes))`。
+- `payload` 只接受启动时按动作声明的元数据：计数、布尔值、SHA 或固定枚举。没有声明的动作只能写空载荷；未声明字段、请求体、认证头、自由文本和原始错误不得入链。`actor`、`session_id` 与 `action` 由已验证的服务端会话和固定路由提供。
 - **先写意图后调外部**：外部动作执行前必须完成 `intent` 记录写入并 `file.Sync()`；若磁盘写失败或 Outbox 未同步积压超过配置上限，直接返回 `ERR_AUDIT_UNAVAILABLE`，调用方必须立即拒绝请求（HTTP 503 / 非零退出）。
+- 外发只使用受信配置中的 HTTPS 端点并验证证书，不跟随重定向。启动时超出元数据许可或与本地链不一致的待投递记录拒绝外发。
 
 ### 3. `internal/redact`：脱敏与防注入清洗
 - 清洗模式覆盖：GitHub Token（`ghp_`、`ghs_`、`github_pat_`）、Bearer/Basic 头、PEM 私钥块、PostgreSQL DSN 密码段、云厂商 AK/SK 形态及显式注册的 Canary 样本；

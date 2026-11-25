@@ -1,8 +1,37 @@
 # 构建上下文白名单：仅放行镜像真正需要的源码与迁移目录。
 # 生产秘密（.env、secrets/、*.key、*.age、备份文件、构建产物、CI 配置）一律不得进入镜像层。
 *
-!cmd
-!internal
-!migrations
+!cmd/**/*.go
+!internal/**/*.go
+!migrations/*.up.sql
 !go.mod
 !go.sum
+
+# 放在目录白名单之后，覆盖目录内任意层级的秘密及备份。
+**/*_test.go
+**/.git
+**/.git/**
+**/.git-credentials
+**/.ssh
+**/.ssh/**
+**/.aws
+**/.aws/**
+**/.env*
+**/.env*/**
+**/*.env
+**/*.env.*
+**/secrets
+**/secrets/**
+**/*.key
+**/*.pem
+**/*.pfx
+**/*.p12
+**/*.age
+**/id_rsa
+**/id_ed25519
+**/backups
+**/backups/**
+**/*.bak
+**/*.dump
+**/*.dump.*
+**/*.sql.gz

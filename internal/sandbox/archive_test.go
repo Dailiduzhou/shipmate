@@ -218,13 +218,20 @@ func TestArchiveExtractRoundTrip(t *testing.T) {
 	if err := os.WriteFile(src, raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	dst := t.TempDir()
+	parent := t.TempDir()
+	if _, err := ExtractSanitizedArchive(parent, src, DefaultArchiveLimits()); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("existing destination must be refused: %v", err)
+	}
+	dst := filepath.Join(parent, "extracted")
 	stats, err := ExtractSanitizedArchive(dst, src, DefaultArchiveLimits())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if stats.FileCount != 4 {
 		t.Fatalf("extract file count %d, want 4", stats.FileCount)
+	}
+	if dir, err := os.Stat(dst); err != nil || dir.Mode().Perm() != 0o700 {
+		t.Fatalf("destination must be private: %v %v", dir, err)
 	}
 	if b, err := os.ReadFile(filepath.Join(dst, "go.mod")); err != nil || string(b) != "module app\n" {
 		t.Fatalf("round trip content mismatch: %v %q", err, b)
@@ -243,6 +250,19 @@ func TestArchiveExtractRoundTrip(t *testing.T) {
 
 func cmdServerMain() string { return filepath.FromSlash("cmd/server/main.go") }
 
+func TestArchiveExcludesGitPointer(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{".git", "source.txt"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte("fixture"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw, stats := packToBytes(t, root, DefaultArchiveLimits())
+	if stats.FileCount != 1 || stats.SkippedAgg["vcs-internal"] != 1 || bytes.Contains(raw, []byte(".git")) {
+		t.Fatal("archive must contain only the source file")
+	}
+}
+
 func TestSanitizeTarStreamUnknownHost(t *testing.T) {
 	// 构造一份“来自不可信 KCI”的原始 tar：包含正常文件、逃逸路径、symlink 与硬链接。
 	var malicious bytes.Buffer
@@ -259,6 +279,8 @@ func TestSanitizeTarStreamUnknownHost(t *testing.T) {
 	}
 	now := time.Now()
 	mk(&tar.Header{Name: "ok.txt", Mode: 0o644, Size: 5, ModTime: now, Typeflag: tar.TypeReg}, "hello")
+	mk(&tar.Header{Name: ".git", Mode: 0o644, Size: 3, Typeflag: tar.TypeReg}, "ref")
+	mk(&tar.Header{Name: "dir/.git/config", Mode: 0o644, Size: 3, Typeflag: tar.TypeReg}, "cfg")
 	mk(&tar.Header{Name: "../escape.txt", Mode: 0o644, Size: 3, ModTime: now, Typeflag: tar.TypeReg}, "bad")
 	_ = tw.WriteHeader(&tar.Header{Name: "lnk", Mode: 0o777, Typeflag: tar.TypeSymlink, ModTime: now, Linkname: "/etc/passwd"})
 	_ = tw.WriteHeader(&tar.Header{Name: "hard", Mode: 0o644, Typeflag: tar.TypeLink, ModTime: now, Linkname: "ok.txt"})
@@ -311,8 +333,8 @@ func TestSanitizeTarStreamUnknownHost(t *testing.T) {
 			t.Fatalf("illegal output type for %s", hdr.Name)
 		}
 	}
-	if !sawOK || count == 0 {
-		t.Fatal("legitimate content was dropped")
+	if !sawOK || count != 1 || stats.SkippedAgg["vcs-internal"] != 2 {
+		t.Fatal("sanitized archive must contain only the source file")
 	}
 	// 同输入再过一遍：完全一致的确定性输出
 	var out2 bytes.Buffer

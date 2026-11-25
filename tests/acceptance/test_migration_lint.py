@@ -8,7 +8,9 @@ from tempfile import TemporaryDirectory
 import unittest
 
 
-LINT = Path(__file__).resolve().parents[2] / "scripts" / "migration-lint.py"
+ROOT = Path(__file__).resolve().parents[2]
+LINT = ROOT / "scripts" / "migration-lint.py"
+APP_LINT = ROOT / "student-app" / "scripts" / "migration-lint.py"
 INIT = "CREATE TABLE tasks (id bigint PRIMARY KEY);\n"
 
 
@@ -22,9 +24,9 @@ class MigrationLintAcceptance(unittest.TestCase):
             directory.mkdir()
             (directory / "0001_init.up.sql").write_text(INIT, encoding="utf-8")
 
-    def run_gate(self, *args):
+    def run_gate(self, *args, script=LINT):
         return subprocess.run(
-            [sys.executable, "-B", str(LINT), *map(str, args)],
+            [sys.executable, "-B", str(script), *map(str, args)],
             capture_output=True, text=True, timeout=10, check=False,
         )
 
@@ -45,6 +47,22 @@ class MigrationLintAcceptance(unittest.TestCase):
         evidence = json.loads(result.stdout)
         self.assertIs(evidence["ok"], False)
         self.assertIn("sql_destructive:drop", {row["rule"] for row in evidence["violations"]})
+
+    def test_drop_action_agrees_across_repositories(self):
+        new_migration = self.candidate / "0002_expand.up.sql"
+        for sql, code in (
+            ('ALTER TABLE IF EXISTS ONLY "public"."tasks" ADD COLUMN note text, DROP id;', 1),
+            ('ALTER TABLE tasks ADD COLUMN note text DEFAULT \'DROP COLUMN id\';', 0),
+        ):
+            with self.subTest(sql=sql):
+                new_migration.write_text(sql, encoding="utf-8")
+                core = self.run_gate(self.base, self.candidate)
+                app = self.run_gate("--baseline", self.base, "--candidate", self.candidate, script=APP_LINT)
+                self.assertEqual(core.returncode, code, core.stdout + core.stderr)
+                self.assertEqual(app.returncode, code, app.stdout + app.stderr)
+                if code:
+                    self.assertIn("sql_destructive:drop", core.stdout)
+                    self.assertIn("ERR_SQL_DROP", app.stderr)
 
     def test_changed_history_rejected(self):
         (self.candidate / "0001_init.up.sql").write_text(INIT + "-- Changed\n", encoding="utf-8")

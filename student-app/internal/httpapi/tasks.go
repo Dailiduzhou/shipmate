@@ -172,7 +172,7 @@ func (s *Server) storeError(w http.ResponseWriter, err error, op string) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
 		return
 	}
-	s.log.Error("store operation failed", "op", op, "error_text", errText(err))
+	s.log.Error("store operation failed", "event", "store_failed", "op", op)
 	writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal"})
 }
 

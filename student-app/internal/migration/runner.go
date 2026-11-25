@@ -45,16 +45,16 @@ func Run(ctx context.Context, opts Options) int {
 	// -- 步骤 1：树哈希校验（纯文件系统，不触及数据库） --
 	files, err := LoadFiles(opts.MigrationsDir)
 	if err != nil {
-		log.Error("migration bundle mismatch", "err_code", "ERR_MIGRATION_BUNDLE_MISMATCH", "error_text", redactErr(err))
-		fmt.Fprintf(os.Stderr, "ERR_MIGRATION_BUNDLE_MISMATCH: %v\n", redactErr(err))
+		log.Error("migration bundle unreadable or invalid", "err_code", "ERR_MIGRATION_BUNDLE_MISMATCH")
+		fmt.Fprintln(os.Stderr, "ERR_MIGRATION_BUNDLE_MISMATCH: invalid bundle")
 		return ExitBundleMismatch
 	}
 	expected := strings.ToLower(strings.TrimSpace(opts.ExpectedTreeSHA256))
 	tree := TreeSHA256(files)
 	if !strings.EqualFold(expected, tree) {
 		log.Error("migration bundle mismatch",
-			"err_code", "ERR_MIGRATION_BUNDLE_MISMATCH", "expected", expected, "actual", tree)
-		fmt.Fprintf(os.Stderr, "ERR_MIGRATION_BUNDLE_MISMATCH: expected tree %s but got %s\n", expected, tree)
+			"err_code", "ERR_MIGRATION_BUNDLE_MISMATCH", "actual", tree)
+		fmt.Fprintln(os.Stderr, "ERR_MIGRATION_BUNDLE_MISMATCH: bundle hash mismatch")
 		return ExitBundleMismatch
 	}
 	if len(files) > 0 && opts.TargetVersion > files[len(files)-1].Version {
@@ -73,17 +73,16 @@ func Run(ctx context.Context, opts Options) int {
 	}
 	conn, err := opts.Connect(ctx)
 	if err != nil {
-		log.Error("migrator db connect failed", "err_code", "ERR_MIGRATION_DB_UNAVAILABLE", "error_text", redactErr(err))
-		fmt.Fprintf(os.Stderr, "ERR_MIGRATION_DB_UNAVAILABLE: %v\n", redactErr(err))
+		log.Error("migrator db connect failed", "err_code", "ERR_MIGRATION_DB_UNAVAILABLE")
+		fmt.Fprintln(os.Stderr, "ERR_MIGRATION_DB_UNAVAILABLE: connect failed")
 		return ExitDBUnavailable
 	}
 	defer conn.Close(context.Background()) //nolint:errcheck // 进程退出前尽力关闭
 
 	sessSQL := "SET lock_timeout = '5s'; SET statement_timeout = '30s'; SET idle_in_transaction_session_timeout = '15s';"
 	if _, err := conn.Exec(ctx, sessSQL); err != nil {
-		log.Error("migrator session timeout setup failed",
-			"err_code", "ERR_MIGRATION_DB_UNAVAILABLE", "error_text", redactErr(err))
-		fmt.Fprintf(os.Stderr, "ERR_MIGRATION_DB_UNAVAILABLE: set session timeouts: %v\n", redactErr(err))
+		log.Error("migrator session timeout setup failed", "err_code", "ERR_MIGRATION_DB_UNAVAILABLE")
+		fmt.Fprintln(os.Stderr, "ERR_MIGRATION_DB_UNAVAILABLE: set session timeouts failed")
 		return ExitDBUnavailable
 	}
 
@@ -99,9 +98,8 @@ func Run(ctx context.Context, opts Options) int {
 	// -- 步骤 4：历史核验（漂移 / 篡改 / 目标倒退 / 断号） --
 	current, err := verifyHistory(ctx, conn, files, opts.TargetVersion)
 	if err != nil {
-		log.Error("migration drift or tamper detected",
-			"err_code", "ERR_MIGRATION_DRIFT_OR_TAMPER", "error_text", redactErr(err))
-		fmt.Fprintf(os.Stderr, "ERR_MIGRATION_DRIFT_OR_TAMPER: %v\n", redactErr(err))
+		log.Error("migration history check failed", "err_code", "ERR_MIGRATION_DRIFT_OR_TAMPER")
+		fmt.Fprintln(os.Stderr, "ERR_MIGRATION_DRIFT_OR_TAMPER: history check failed")
 		return ExitDriftOrTamper
 	}
 	log.Info("migration history verified", "current_version", current, "target_version", opts.TargetVersion)
@@ -114,10 +112,8 @@ func Run(ctx context.Context, opts Options) int {
 		}
 		start := time.Now()
 		if err := applyFile(ctx, conn, f, opts.ReleaseID); err != nil {
-			log.Error("migration sql failed",
-				"err_code", "ERR_MIGRATION_SQL_FAILED",
-				"migration_name", f.NameWithoutExt(), "error_text", redactErr(err))
-			fmt.Fprintf(os.Stderr, "ERR_MIGRATION_SQL_FAILED: %s: %v\n", f.Name, redactErr(err))
+			log.Error("migration sql failed", "err_code", "ERR_MIGRATION_SQL_FAILED", "version", f.Version)
+			fmt.Fprintf(os.Stderr, "ERR_MIGRATION_SQL_FAILED: version %d\n", f.Version)
 			return ExitSQLFailed
 		}
 		applied++
@@ -157,7 +153,7 @@ func acquireAdvisoryLock(ctx context.Context, conn *pgx.Conn) bool {
 func releaseAdvisoryLock(ctx context.Context, conn *pgx.Conn) {
 	if _, err := conn.Exec(ctx, fmt.Sprintf("SELECT pg_advisory_unlock(%d)", advisoryLockKey)); err != nil {
 		// 释放失败仅留痕：进程退出断开会话，PostgreSQL 自动回收该会话级咨询锁。
-		fmt.Fprintf(os.Stderr, "WARN: pg_advisory_unlock: %v\n", err)
+		fmt.Fprintln(os.Stderr, "WARN: pg_advisory_unlock failed")
 	}
 }
 
@@ -247,21 +243,6 @@ func applyFile(ctx context.Context, conn *pgx.Conn, f File, releaseID string) er
 		return fmt.Errorf("commit %s: %w", f.NameWithoutExt(), err)
 	}
 	return nil
-}
-
-// redactErr 清洗错误文本中的密码形态并截断超长输出（严禁秘密原文进入日志）。
-func redactErr(err error) string {
-	if err == nil {
-		return ""
-	}
-	msg := err.Error()
-	if i := strings.Index(msg, "password="); i >= 0 {
-		msg = msg[:i] + "password=[REDACTED]"
-	}
-	if len(msg) > 400 {
-		msg = msg[:400] + "...(truncated)"
-	}
-	return msg
 }
 
 // ParseTargetVersion 解析 --target-version（必须为非负十进制整数）。

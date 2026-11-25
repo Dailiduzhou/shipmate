@@ -191,10 +191,19 @@ func TestReadyzDrainingBeatsEverything(t *testing.T) {
 
 func TestReadyzDBDown503(t *testing.T) {
 	p := &stubPinger{fail: true}
-	s, _ := newTestServer(p)
-	rec := doReq(t, s, http.MethodGet, "/readyz", nil)
-	if rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("readyz with db down = %d, want 503", rec.Code)
+	var logs bytes.Buffer
+	s := New(p, &stubStore{}, slog.New(slog.NewJSONHandler(&logs, nil)))
+	for i := 0; i < 2; i++ {
+		rec := doReq(t, s, http.MethodGet, "/readyz", nil)
+		if rec.Code != http.StatusServiceUnavailable || rec.Body.String() != "{\"status\":\"unavailable\"}\n" {
+			t.Fatalf("readyz #%d = %d %q", i, rec.Code, rec.Body.String())
+		}
+	}
+	if _, calls := p.stats(); calls != 1 {
+		t.Fatalf("ping calls = %d, want 1", calls)
+	}
+	if strings.Contains(logs.String(), "db down") || !strings.Contains(logs.String(), "db_ping_failed") {
+		t.Fatal("readiness log must include the event without the database error")
 	}
 }
 

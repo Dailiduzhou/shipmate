@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
+	"net/url"
 	"time"
 )
 
@@ -56,16 +59,36 @@ type httpEnvelope struct {
 
 // HTTPSink 将 Outbox 批量 POST 至外部只读日志端（须按 (seq, hash) 幂等去重）。
 type HTTPSink struct {
-	URL    string
-	Client *http.Client
+	endpoint string
+	client   *http.Client
 }
 
-// NewHTTPSink 创建外部锚定客户端；client 为空时使用 10s 超时的独立客户端。
-func NewHTTPSink(url string, client *http.Client) *HTTPSink {
-	if client == nil {
-		client = &http.Client{Timeout: 10 * time.Second}
+// NewHTTPSink 创建外部锚定客户端。端点来自受信配置；只使用验证证书的
+// 标准 HTTPS 传输，不跟随重定向。可通过 client 配置 CA 或客户端证书。
+func NewHTTPSink(endpoint string, client *http.Client) (*HTTPSink, error) {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return nil, errors.New("audit: anchor endpoint must be an absolute HTTPS URL without credentials, query or fragment")
 	}
-	return &HTTPSink{URL: url, Client: client}
+	c := http.Client{Timeout: 10 * time.Second}
+	if client != nil {
+		c = *client
+	}
+	transport := c.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	t, ok := transport.(*http.Transport)
+	if !ok || (t.TLSClientConfig != nil && t.TLSClientConfig.InsecureSkipVerify) || t.DialTLSContext != nil || t.DialTLS != nil {
+		return nil, errors.New("audit: anchor transport must verify TLS certificates")
+	}
+	c.Transport = t.Clone()
+	c.Jar = nil
+	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	if c.Timeout <= 0 {
+		c.Timeout = 10 * time.Second
+	}
+	return &HTTPSink{endpoint: u.String(), client: &c}, nil
 }
 
 func (s *HTTPSink) Sync(ctx context.Context, batch []OutboxEntry, head Head) error {
@@ -73,19 +96,19 @@ func (s *HTTPSink) Sync(ctx context.Context, batch []OutboxEntry, head Head) err
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.URL, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.endpoint, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := s.Client.Do(req)
+	resp, err := s.client.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 	io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("anchor endpoint returned %s", resp.Status)
+		return fmt.Errorf("anchor endpoint returned HTTP %d", resp.StatusCode)
 	}
 	return nil
 }
@@ -115,6 +138,8 @@ func (l *Ledger) StartSyncer(ctx context.Context) {
 // Flush 执行一轮投递：仅上浮已确认落链（seq <= headSeq）的条目，
 // 防止链写失败产生的幻影条目到达外部日志。全部投递成功后原子压缩 Outbox 文件。
 func (l *Ledger) Flush(ctx context.Context) error {
+	l.flushMu.Lock()
+	defer l.flushMu.Unlock()
 	l.mu.Lock()
 	if l.opts.Sink == nil {
 		l.mu.Unlock()
@@ -136,18 +161,19 @@ func (l *Ledger) Flush(ctx context.Context) error {
 		deliverable = deliverable[:l.opts.MaxBatch]
 	}
 	head := Head{Seq: l.headSeq, Hash: l.headHash}
+	batch := append([]OutboxEntry(nil), deliverable...)
+	for i := range batch {
+		batch[i].Record.Payload = maps.Clone(batch[i].Record.Payload)
+	}
 	l.mu.Unlock()
 
-	if err := l.opts.Sink.Sync(ctx, deliverable, head); err != nil {
+	if err := l.opts.Sink.Sync(ctx, batch, head); err != nil {
 		return err
 	}
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	// 投递期间仅可能发生追加（前缀不变），移除已投递前缀即可。
-	if len(l.pending) < len(deliverable) {
-		return nil
-	}
 	l.pending = append([]OutboxEntry(nil), l.pending[len(deliverable):]...)
 	if err := l.persistOutboxLocked(); err != nil {
 		l.poisoned = true

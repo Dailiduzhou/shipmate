@@ -89,6 +89,15 @@ func normalizedHeader(name string, size int64, typeflag byte) *tar.Header {
 	}
 }
 
+func isGitMetadata(rel string) bool {
+	for _, component := range strings.Split(filepath.ToSlash(rel), "/") {
+		if strings.EqualFold(component, ".git") {
+			return true
+		}
+	}
+	return false
+}
+
 // WriteDirArchive 遍历 root 工作区并写入确定性归档（流式写入 w）。
 // 打包必须与该工作区的写路径互斥（由调用方 Instance 锁保证冻结窗口）；
 // 若读取期间文件内容长度发生变化立即中止（ErrWorkspaceMutated）。
@@ -143,7 +152,7 @@ func planDirTree(root string, limits ArchiveLimits, stats *ArchiveStats) ([]plan
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 	var plan []plannedEntry
 	for _, e := range entries {
-		kept, err := planDirEntry(root, filepath.ToSlash(e.Name()), limits, stats, true)
+		kept, err := planDirEntry(root, filepath.ToSlash(e.Name()), limits, stats)
 		if err != nil {
 			return nil, err
 		}
@@ -152,12 +161,14 @@ func planDirTree(root string, limits ArchiveLimits, stats *ArchiveStats) ([]plan
 	return plan, nil
 }
 
-// planDirEntry 按剔除规则决策单个入口；top 为真表示该入口位于工作区根。
-// 返回值为该入口保留下来的条目列表（目录条目自带头部在前，子项在后），
-// 被剔除/剔除整棵子树时返回切片为空。
-func planDirEntry(root, rel string, limits ArchiveLimits, stats *ArchiveStats, top bool) ([]plannedEntry, error) {
+// planDirEntry 按剔除规则决策单个入口；目录条目在子项前。
+func planDirEntry(root, rel string, limits ArchiveLimits, stats *ArchiveStats) ([]plannedEntry, error) {
 	if _, err := ValidateRelPath(rel); err != nil {
 		stats.skip(rel, "path-escape")
+		return nil, nil
+	}
+	if isGitMetadata(rel) {
+		stats.skip(rel, "vcs-internal")
 		return nil, nil
 	}
 	full := filepath.Join(root, filepath.FromSlash(rel))
@@ -199,20 +210,14 @@ func planDirEntry(root, rel string, limits ArchiveLimits, stats *ArchiveStats, t
 		stats.TotalBytes += size
 		return []plannedEntry{{rel: rel, size: size}}, nil
 	}
-	if filepath.Base(rel) == ".git" {
-		stats.skip(rel, "vcs-internal")
-		return nil, nil
+	embedded, err := hasEmbeddedGit(full)
+	if err != nil {
+		return nil, err
 	}
-	if !top {
-		embedded, err := hasEmbeddedGit(full)
-		if err != nil {
-			return nil, err
-		}
-		if embedded {
-			// gitlink/子模块语义：整棵子树（含空壳容器）不进入归档。
-			stats.skip(rel, "gitlink-embedded")
-			return nil, nil
-		}
+	if embedded {
+		// 工作区根本身不经过 planDirEntry；其它内嵌仓目录整树排除。
+		stats.skip(rel, "gitlink-embedded")
+		return nil, nil
 	}
 	children, err := os.ReadDir(full)
 	if err != nil {
@@ -221,7 +226,7 @@ func planDirEntry(root, rel string, limits ArchiveLimits, stats *ArchiveStats, t
 	sort.Slice(children, func(i, j int) bool { return children[i].Name() < children[j].Name() })
 	var kept []plannedEntry
 	for _, c := range children {
-		childKept, err := planDirEntry(root, rel+"/"+filepath.ToSlash(c.Name()), limits, stats, false)
+		childKept, err := planDirEntry(root, rel+"/"+filepath.ToSlash(c.Name()), limits, stats)
 		if err != nil {
 			return nil, err
 		}
@@ -270,7 +275,7 @@ func copyPlannedFile(tw *tar.Writer, full, rel string, size int64) error {
 
 // SanitizeTarStream 消费来自不可信工作区后端（KCI export）的 tar 流：
 // 逐条校验并只放行普通文件与目录，重写为确定性归档。
-// 拒绝：绝对路径 / `..` / 符号链接 / 硬链接 / 设备节点等；超限项确定性剔除。
+// 拒绝：绝对路径 / `..` / Git 元数据 / 符号链接 / 硬链接 / 设备节点等；超限项确定性剔除。
 func SanitizeTarStream(dst io.Writer, src io.Reader, limits ArchiveLimits) (ArchiveStats, error) {
 	var stats ArchiveStats
 	if limits.MaxTotalBytes <= 0 {
@@ -303,6 +308,10 @@ func SanitizeTarStream(dst io.Writer, src io.Reader, limits ArchiveLimits) (Arch
 			continue
 		}
 		name = clean
+		if isGitMetadata(name) {
+			stats.skip(name, "vcs-internal")
+			continue
+		}
 
 		switch hdr.Typeflag {
 		case tar.TypeReg:
@@ -389,10 +398,9 @@ func ensureDirEntries(tw *tar.Writer, stats *ArchiveStats, emitted map[string]st
 	return nil
 }
 
-// ExtractSanitizedArchive 将自产确定性归档解包到 dstDir。
-// 归档生成侧已拒绝符号链接/设备/逃逸；此处仍以安全 join 落盘并拒绝非法条目，
-// 缺失父目录自动补建（0755），普通文件以 0644 原子写入。
-func ExtractSanitizedArchive(dstDir, archivePath string, limits ArchiveLimits) (ArchiveStats, error) {
+// ExtractSanitizedArchive 在调用方持有的私有宿主父目录下创建全新的 0700 dstDir。
+// 不复用既有目录；仅物化普通文件和目录，失败时清理本次创建的目录。
+func ExtractSanitizedArchive(dstDir, archivePath string, limits ArchiveLimits) (_ ArchiveStats, retErr error) {
 	var stats ArchiveStats
 	if limits.MaxTotalBytes <= 0 {
 		limits = DefaultArchiveLimits()
@@ -402,6 +410,14 @@ func ExtractSanitizedArchive(dstDir, archivePath string, limits ArchiveLimits) (
 		return stats, err
 	}
 	defer f.Close()
+	if err := os.Mkdir(dstDir, 0o700); err != nil {
+		return stats, fmt.Errorf("extract: create private destination: %w", err)
+	}
+	defer func() {
+		if retErr != nil {
+			retErr = errors.Join(retErr, os.RemoveAll(dstDir))
+		}
+	}()
 	tr := tar.NewReader(f)
 	for {
 		hdr, err := tr.Next()
@@ -415,6 +431,10 @@ func ExtractSanitizedArchive(dstDir, archivePath string, limits ArchiveLimits) (
 		clean, perr := ValidateRelPath(name)
 		if perr != nil {
 			stats.skip(name, "path-escape")
+			continue
+		}
+		if isGitMetadata(clean) {
+			stats.skip(name, "vcs-internal")
 			continue
 		}
 		target := SafeJoin(dstDir, clean)

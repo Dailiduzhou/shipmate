@@ -17,11 +17,11 @@
 业务运行、容器自检与数据库迁移统一编译进同一静态二进制 `/app/app`，绑定同一镜像 `@sha256:digest`：
 
 ### 1. `/app/app serve`
-- 固定监听 `0.0.0.0:8080`；从 `APP_CONFIG_FILE`（默认 `/run/config/app.yaml`）读取非敏感配置，从 `DB_PASSWORD_FILE`（`/run/secrets/db_app_password`）读取 `app_rw` 密码；缺失必要配置直接非零退出，日志严禁输出密码原文或完整连接串。
+- 固定监听 `0.0.0.0:8080`；从 `APP_CONFIG_FILE`（默认 `/run/config/app.yaml`）读取非敏感配置，从 `DB_PASSWORD_FILE`（`/run/secrets/db_app_password`）读取 `app_rw` 密码；缺失必要配置直接非零退出。配置、连接、探活和存储错误只记录固定事件或错误码及允许字段，不输出配置值、原始错误或完整连接串。
 - **严禁在 `serve` 启动或运行期自动执行任何 DDL 迁移**。
 - **路由契约**：
   - `GET /livez`：纯内存返回 `200 OK`（不查数据库，防抖动引发重启风暴）；
-  - `GET /readyz`：核验原子状态 `draining == false` 且 `db.PingContext`（`1s` 超时，带 `1s` 结果缓存）通过，否则返回 `503`（严禁用 `/` 返回 200 替代就绪检查）；
+  - `GET /readyz`：核验原子状态 `draining == false` 且 `db.PingContext`（`1s` 超时，带 `1s` 结果缓存）通过，否则返回 `503`；数据库失败首次及缓存命中均只返回 `{"status":"unavailable"}`（严禁用 `/` 返回 200 替代就绪检查）；
   - `GET /version`：返回编译期 `-ldflags` 注入的 `app_id`、`source_sha`、`build_id`（不回显环境变量）；
   - 公开业务读写 API（如 `/api/v1/tasks` 增查接口）：供真实业务与 Deployer 切流后外部入口探活验证；
   - `POST /internal/smoke`：在 `smoke_probes` 表单事务内执行带唯一 `probe_id` 的 `INSERT -> SELECT -> DELETE` 闭环（供宿主本地槽位探活使用；公网入口由宿主 Caddy 硬拦截返回 `403`）。
@@ -43,6 +43,7 @@
       applied_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );
   ```
+- 参数不合规退出 `2`（预期树哈希必须是 64 位十六进制）。运行错误的 stdout/stderr 只输出固定阶段、错误码与非敏感元数据，不透传 YAML 或数据库错误。
 - **执行步骤与精确退出码**：
   1. 按文件名升序计算 `*.up.sql` 树 SHA256，与 `--expected-tree-sha256` 不符立即退出 `41`（`ERR_MIGRATION_BUNDLE_MISMATCH`）；
   2. 用 `/run/secrets/db_migrator_password` 连接 PostgreSQL，执行会话级硬超时：`SET lock_timeout = '5s'; SET statement_timeout = '30s'; SET idle_in_transaction_session_timeout = '15s';`；
@@ -56,10 +57,12 @@
 
 1. **`Dockerfile` 与 `compose.dev.yaml`**：
    - 首行 `# syntax=docker/dockerfile:1`，多阶段构建，基础镜像固定 `@sha256:digest`，编译阶段使用 `--mount=type=cache` 与可选国内源 `ARG`；
+   - `.dockerignore` 仅放行构建所需 Go 源码、模块清单和 `.up.sql`；剔除测试及嵌套 Git/秘密/备份路径。
    - 运行阶段剔除编译器、缓存与 `.git`，指定 `USER 10001:10001`；`compose.dev.yaml` 仅依赖无秘密 `config/example.yaml` 跑通本地 PostgreSQL 16 + `migrate` + `serve`。
 2. **受保护验收测试 `tests/smoke/**`**：由 `CODEOWNERS` 保护，覆盖 HTTP 契约、业务读写与双版本迁移兼容断言。
 3. **`.github/workflows/ci.yaml`（Action 固定 40 位 SHA，默认 `permissions: { contents: read }`）**：
    - **`pr-checks`**（`pull_request`，**严禁 `pull_request_target`**）：Go 单测、`hadolint`、`gitleaks`、`migration-lint.py`、镜像试构建，以及 **N / N−1 双版本数据库迁移兼容集成测试**（临时 PG 跑 `main` 迁移与 `main` 容器 `N-1` 读写 → 在线执行当前 PR `migrate` → 复测 `N-1` 读写正常 → 并行启动候选容器 `N` 验证双版本并发读写全绿）；
+   - SQL 门禁拒绝独立 `DROP` 语句与 `ALTER TABLE` 的顶层 `DROP` 子动作（含省略 `COLUMN`）；非法 UTF-8 或未闭合词法结构以 `ERR_SQL_LEX` 拒绝。
    - **`main-verify-build`**（`push main`，只读权限）：按精确 `github.sha` 构建导出 `image-oci.tar`，执行 `trivy` 高危/严重漏洞阻断扫描，生成 SBOM 与 `migrations_sha256` 并上传 Artifact；
    - **`image-publish`**（独立受限 Job，仅授予 `packages: write`，**严禁执行 `actions/checkout` 或任何仓库脚本**）：按精确 `artifact_id` 下载校验 `image-oci.tar`，经 `crane`/`skopeo` 推送至 GHCR，生成绑定 `@sha256:digest` 的 `candidate.json`。
 

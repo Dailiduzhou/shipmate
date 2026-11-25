@@ -9,14 +9,15 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 
@@ -49,7 +50,7 @@ func main() {
 		usage(os.Args[0])
 		return
 	default:
-		fmt.Fprintf(os.Stderr, "unknown subcommand %q\n\n", os.Args[1])
+		fmt.Fprintln(os.Stderr, "unknown subcommand")
 		usage(os.Args[0])
 		code = 2
 	}
@@ -69,16 +70,12 @@ func newLogger() *slog.Logger {
 }
 
 // loadConfig 加载服务配置；任何缺失/非法都被视为硬失败。
-func loadConfig() (*config.Config, string, error) {
+func loadConfig() (*config.Config, error) {
 	cfgPath, err := config.EnvConfigFile()
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	cfg, err := config.Load(cfgPath)
-	if err != nil {
-		return nil, cfgPath, err
-	}
-	return cfg, cfgPath, nil
+	return config.Load(cfgPath)
 }
 
 // readDBPassword 读取 DB_PASSWORD_FILE（缺省回退 /run/secrets/db_app_password；
@@ -96,19 +93,20 @@ func readDBPassword() (string, error) {
 func runServe(args []string) int {
 	log := newLogger()
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
-	fs.Usage = func() { fmt.Fprintln(os.Stderr, "usage: app serve (no flags)") }
+	fs.SetOutput(io.Discard)
 	if err := fs.Parse(args); err != nil {
+		fmt.Fprintln(os.Stderr, "usage: app serve (no flags)")
 		return 2
 	}
 
-	cfg, cfgPath, err := loadConfig()
+	cfg, err := loadConfig()
 	if err != nil {
-		log.Error("config error", "event", "config_error", "error_text", err.Error())
+		log.Error("config error", "event", "config_error")
 		return 1
 	}
 	password, err := readDBPassword()
 	if err != nil {
-		log.Error("config error", "event", "secret_error", "error_text", err.Error())
+		log.Error("config error", "event", "secret_error")
 		return 1
 	}
 
@@ -117,9 +115,7 @@ func runServe(args []string) int {
 	defer cancelBoot()
 	pool, err := dbpool.NewServePool(bootCtx, cfg, password)
 	if err != nil {
-		log.Error("database connect failed", "event", "db_connect_error",
-			"host", cfg.DB.Host, "port", cfg.DB.Port, "dbname", cfg.DB.Name,
-			"user", cfg.DB.ServeUser, "error_text", sanitize(err))
+		log.Error("database connect failed", "event", "db_connect_error")
 		return 1
 	}
 	defer pool.Close()
@@ -136,15 +132,12 @@ func runServe(args []string) int {
 
 	ln, err := net.Listen("tcp", srv.Addr)
 	if err != nil {
-		log.Error("listen failed", "event", "listen_error", "addr", srv.Addr, "error_text", err.Error())
+		log.Error("listen failed", "event", "listen_error", "addr", srv.Addr)
 		return 1
 	}
 
 	log.Info("serve started", "event", "serve_start",
-		"app_id", version.Current().AppID,
-		"addr", srv.Addr,
-		"config_file", cfgPath,
-		"db_host", cfg.DB.Host, "db_port", cfg.DB.Port, "db_name", cfg.DB.Name, "db_user", cfg.DB.ServeUser)
+		"app_id", version.Current().AppID, "addr", srv.Addr)
 
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(ln) }()
@@ -153,14 +146,14 @@ func runServe(args []string) int {
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
 
 	select {
-	case err := <-serveErr:
+	case <-serveErr:
 		// 非信号导致的监听失败（端口被占/监听器异常）。
-		log.Error("http serve error", "event", "serve_error", "error_text", err.Error())
+		log.Error("http serve error", "event", "serve_error")
 		return 1
 	case <-sigCh:
 		// GracefulShutdown 阻塞至在途请求排空完成后才返回，随后的 pool.Close 不会击穿在途请求。
 		if err := api.GracefulShutdown(context.Background(), srv, 3*time.Second); err != nil {
-			log.Error("graceful shutdown error", "event", "shutdown_error", "error_text", err.Error())
+			log.Error("graceful shutdown error", "event", "shutdown_error")
 			return 1
 		}
 	}
@@ -173,7 +166,7 @@ func runHealthcheck() int {
 	client := &http.Client{Timeout: 1500 * time.Millisecond}
 	resp, err := client.Get("http://127.0.0.1:8080/readyz")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "healthcheck error: %v\n", err)
+		fmt.Fprintln(os.Stderr, "healthcheck error: probe request failed")
 		return 1
 	}
 	defer resp.Body.Close()
@@ -187,12 +180,17 @@ func runHealthcheck() int {
 
 // runMigrate 解析参数并驱动迁移流水线，返回契约退出码（41/42/43/44/0/2）。
 func runMigrate(args []string) int {
-	fs := flag.NewFlagSet("migrate", flag.ExitOnError)
+	fs := flag.NewFlagSet("migrate", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
 	migrationsDir := fs.String("migrations-dir", "", "migration directory (default /app/migrations)")
 	targetVersion := fs.String("target-version", "", "target schema version")
 	expectedTree := fs.String("expected-tree-sha256", "", "expected sha256 of the migration bundle tree")
 	releaseID := fs.String("release-id", "", "release id recorded into schema_migrations")
 	if err := fs.Parse(args); err != nil {
+		fmt.Fprintln(os.Stderr, "usage: app migrate --migrations-dir DIR --target-version N --expected-tree-sha256 HEX --release-id ID")
+		if err == flag.ErrHelp {
+			return 0
+		}
 		return 2
 	}
 	log := newLogger()
@@ -210,24 +208,24 @@ func runMigrate(args []string) int {
 	}
 	target, err := migration.ParseTargetVersion(*targetVersion)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%v\n", err)
+		fmt.Fprintln(os.Stderr, "--target-version must be a nonnegative decimal integer")
 		return 2
 	}
-	if len(*expectedTree) != 64 {
+	if digest, err := hex.DecodeString(*expectedTree); err != nil || len(digest) != 32 {
 		fmt.Fprintln(os.Stderr, "--expected-tree-sha256 must be a 64-hex sha256")
 		return 2
 	}
 
-	cfg, _, err := loadConfig()
+	cfg, err := loadConfig()
 	if err != nil {
-		log.Error("config error", "event", "config_error", "error_text", err.Error())
-		fmt.Fprintf(os.Stderr, "ERR_MIGRATION_DB_UNAVAILABLE: %v\n", err)
+		log.Error("config error", "event", "config_error")
+		fmt.Fprintln(os.Stderr, "ERR_MIGRATION_DB_UNAVAILABLE: config load failed")
 		return migration.ExitDBUnavailable
 	}
 	password, err := readDBPassword()
 	if err != nil {
-		log.Error("config error", "event", "secret_error", "error_text", err.Error())
-		fmt.Fprintf(os.Stderr, "ERR_MIGRATION_DB_UNAVAILABLE: %v\n", err)
+		log.Error("config error", "event", "secret_error")
+		fmt.Fprintln(os.Stderr, "ERR_MIGRATION_DB_UNAVAILABLE: secret load failed")
 		return migration.ExitDBUnavailable
 	}
 
@@ -244,20 +242,4 @@ func runMigrate(args []string) int {
 		},
 		Log: log,
 	})
-}
-
-// sanitize 清洗错误文本中的秘密形态（密码绝不经日志边界外泄）。
-// pgx 在构建配置阶段不接触密码（见 internal/dbpool 无密码 DSN 策略），此处为纵深红线。
-func sanitize(err error) string {
-	if err == nil {
-		return ""
-	}
-	msg := err.Error()
-	if i := strings.Index(msg, "password="); i >= 0 {
-		msg = msg[:i] + "password=[REDACTED]"
-	}
-	if len(msg) > 300 {
-		msg = msg[:300] + "...(truncated)"
-	}
-	return msg
 }
