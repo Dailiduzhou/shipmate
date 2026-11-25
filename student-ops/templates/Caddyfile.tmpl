@@ -1,0 +1,59 @@
+# Caddyfile.tmpl — 生产主机固定 Caddy 切流模板（Go text/template）
+#
+# 渲染方：cmd/deployer 的 internal/caddyctl，仅在 `Switching` 阶段读取宿主受信
+# /etc/student-app/profile.conf 后渲染，随后 `caddy validate` → 原子替换 /etc/caddy/Caddyfile
+# → `caddy reload`。渲染输出不落任何非模板结构。
+#
+# 模板数据契约（caddyctl 逐一提供，缺失或非法值立即中止渲染、输出空文件）：
+#   .TLSMode              — profile.conf 的 tls_mode，枚举 {http, internal, auto}；
+#   .CorsMode             — profile.conf 的 cors_mode，枚举 {open, allowlist}；
+#   .ServerName           — tls_mode=auto 时的公网域名（auto 之外模式不使用）；
+#   .AllowedOriginPattern — 渲染器由受信 HTTP(S) Origin 列表生成的锚定正则；
+#   .ActivePort           — Deployer 已核验候选健康的活跃槽位回环端口（18080 或 18081）。
+#
+# 硬约束：@internal 探针封禁必须存在且位于 reverse_proxy 之前 —— 本模板以固定文本顺序
+# 用 route 固定执行顺序，使 OPTIONS /internal 也先返回 403。
+{
+	admin localhost:2019
+	{{if eq .TLSMode "http"}}
+	auto_https off
+	{{end}}
+}
+
+(site_body) {
+	route {
+		@internal path /internal /internal/*
+		respond @internal 403
+
+		{{if eq .CorsMode "open"}}
+		header Access-Control-Allow-Origin *
+		{{else}}
+		@allowed_origin header_regexp Origin "{{.AllowedOriginPattern}}"
+		header @allowed_origin Access-Control-Allow-Origin "{http.request.header.Origin}"
+		header +Vary Origin
+		{{end}}
+
+		@cors_preflight method OPTIONS
+		header @cors_preflight Access-Control-Allow-Methods "GET, POST, PUT, PATCH, DELETE, OPTIONS"
+		header @cors_preflight Access-Control-Allow-Headers "Content-Type, Authorization"
+		header @cors_preflight Access-Control-Max-Age "86400"
+		respond @cors_preflight 204
+
+		reverse_proxy 127.0.0.1:{{.ActivePort}}
+	}
+}
+
+{{if eq .TLSMode "auto"}}
+{{.ServerName}} {
+	import site_body
+}
+{{else if eq .TLSMode "internal"}}
+https://:443 {
+	tls internal
+	import site_body
+}
+{{else if eq .TLSMode "http"}}
+:80 {
+	import site_body
+}
+{{end}}

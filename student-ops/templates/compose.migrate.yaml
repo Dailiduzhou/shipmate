@@ -1,0 +1,42 @@
+services:
+  migrator:
+    image: ${APP_IMAGE:?digest image required}
+    command:
+      - "/app/app"
+      - "migrate"
+      - "--migrations-dir=/app/migrations"
+      - "--target-version=${MIGRATION_TARGET_VERSION:?target version required}"
+      - "--expected-tree-sha256=${MIGRATIONS_SHA256:?migrations sha256 required}"
+      - "--release-id=${RELEASE_ID:?release id required}"
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777,noexec,nosuid,nodev
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    restart: "no"
+    cpus: "0.5"
+    mem_limit: 256m
+    pids_limit: 64
+    environment:
+      APP_CONFIG_FILE: /run/config/app.yaml
+      DB_PASSWORD_FILE: /run/secrets/db_migrator_password
+    volumes:
+      - type: bind
+        source: /etc/student-app/config/${CONFIG_REVISION:?config revision required}.yaml
+        target: /run/config/app.yaml
+        read_only: true
+    secrets:
+      - db_migrator_password
+    networks: [app_db]
+
+secrets:
+  db_migrator_password:
+    file: /etc/student-app/secrets/db_migrator_password
+
+networks:
+  app_db:
+    external: true
+    name: student-app-db

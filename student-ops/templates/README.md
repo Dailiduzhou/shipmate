@@ -1,0 +1,32 @@
+# templates/ — 宿主安装固定模板
+
+本目录模板由基础设施管理员安装至生产主机 `/opt/student-app/templates/`（`0444 root:root`，
+随目录 `0555`）。Deployer 按槽位场景引用，**远端 `manifest.json` 严禁内联覆盖任一模板结构**
+——该约束由三处共同成立：`manifest` 严格 Schema `additionalProperties: false`（无 `command`
+/`volumes` /`secret_path` 等执行字段）、Deployer 至 `internal/schema` 单点严格解码、以及
+`cmd/deployer` 只按固定文件名读取本目录。
+
+## 一、模板清单与输入变量
+
+| 模板 | 消费方 | 必填变量（缺失即中止） |
+| --- | --- | --- |
+| `compose.slot.yaml` | Deployer 拉起蓝/绿槽位（`docker compose -f compose.slot.yaml up -d`） | `APP_IMAGE`（含 `@sha256:` 摘要）、`SLOT_PORT`（`18080` 或 `18081`）、`CONFIG_REVISION`（host-policy 允许且 `/etc/student-app/config/` 下已存在） |
+| `compose.migrate.yaml` | Deployer 仅 `migration_mode == "expand"` 时 `docker compose run --rm migrator` 一次性执行并即毁 | `APP_IMAGE`、`MIGRATION_TARGET_VERSION`、`MIGRATIONS_SHA256`、`RELEASE_ID`、`CONFIG_REVISION` |
+| `Caddyfile.tmpl` | Deployer `Switching` 阶段由 `internal/caddyctl` 渲染（Go text/template，数据契约见文件头） | `TLSMode`、`CorsMode`、`ActivePort`、`AllowedOriginPattern`（仅 `allowlist` 档，由渲染器生成）、`ServerName`（仅 `auto` 档） |
+
+## 二、宿主前置事实（由 `bootstrap.sh` 产出，模板直接依赖）
+
+- `/etc/student-app/secrets/` 目录 `0700 root:root`；`db_app_password` 与
+  `db_migrator_password` 为 `0400 10001:10001`，`db_backup_password` 为 `0400 root:root`；
+- `/etc/student-app/config/${CONFIG_REVISION}.yaml` 只读挂载为 `/run/config/app.yaml`；
+- Docker 外部网络 `student-app-db` 已存在，仅容纳应用容器与 PostgreSQL；
+- 槽位回环端口固定 `127.0.0.1:18080`（blue）/ `127.0.0.1:18081`（green），公网不可达。
+
+## 三、变更纪律
+
+- 模板属受保护运维契约：任何变更走 PR + 独立维护者评审，与
+  [`cmd/deployer/AGENTS.md`](../../cmd/deployer/AGENTS.md)、[`student-ops/AGENTS.md`](../AGENTS.md)
+  的模板块同步更新，禁止在主机上直接修改 `/opt/student-app/templates/` 内容绕过评审。
+- 安装/更新动作：管理员在本仓评审合入后，于主机执行原子拷贝（临时文件 → `sync` → `rename`），
+  权限固定 `0444 root:root`。
+- 秘密文件路径、UID（`10001:10001`）、端口与网络名均为固化契约，模板内不提供任何可覆盖入口。

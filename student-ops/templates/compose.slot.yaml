@@ -1,0 +1,50 @@
+services:
+  app:
+    image: ${APP_IMAGE:?digest image required}
+    command: ["/app/app", "serve"]
+    user: "10001:10001"
+    ports:
+      - "127.0.0.1:${SLOT_PORT:?slot port required}:8080"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777,noexec,nosuid,nodev
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    cpus: "1.0"
+    mem_limit: 512m
+    pids_limit: 128
+    environment:
+      APP_CONFIG_FILE: /run/config/app.yaml
+      DB_PASSWORD_FILE: /run/secrets/db_app_password
+    volumes:
+      - type: bind
+        source: /etc/student-app/config/${CONFIG_REVISION:?config revision required}.yaml
+        target: /run/config/app.yaml
+        read_only: true
+    secrets:
+      - db_app_password
+    healthcheck:
+      test: ["CMD", "/app/app", "healthcheck"]
+      interval: 5s
+      timeout: 2s
+      retries: 6
+      start_period: 15s
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks: [app_db]
+
+secrets:
+  db_app_password:
+    file: /etc/student-app/secrets/db_app_password
+
+networks:
+  app_db:
+    external: true
+    name: student-app-db
