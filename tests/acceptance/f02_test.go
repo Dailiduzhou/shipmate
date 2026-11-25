@@ -26,7 +26,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Dailiduzhou/shipmate/cmd/broker/readpoc"
+	"github.com/Dailiduzhou/shipmate/cmd/broker/mcp"
 	"github.com/Dailiduzhou/shipmate/internal/audit"
 	"github.com/Dailiduzhou/shipmate/internal/auth"
 )
@@ -38,12 +38,12 @@ type f02Reader struct {
 	calls atomic.Int32
 }
 
-func (f *f02Reader) ReadText(_ context.Context, repo, base, path string) ([]byte, error) {
+func (f *f02Reader) ReadText(_ context.Context, base string, paths []string) ([][]byte, error) {
 	f.calls.Add(1)
-	if repo != "student-app" || base != f.base || path != "README.md" {
-		return nil, fmt.Errorf("reader received an unbound repo, commit or path")
+	if base != f.base || len(paths) != 1 || paths[0] != "README.md" {
+		return nil, fmt.Errorf("reader received an unbound commit or path")
 	}
-	return []byte("fixture source\n" + f02Canary + "\n"), nil
+	return [][]byte{[]byte("fixture source\n" + f02Canary + "\n")}, nil
 }
 
 type keypair struct{ cert, key []byte }
@@ -116,7 +116,7 @@ func TestF02Local(t *testing.T) {
 		put(name+".key", leaves[name].key)
 	}
 	base := strings.Repeat("a", 40)
-	sessions := auth.NewRegistry(auth.Defaults{})
+	sessions := auth.NewRegistry(auth.Defaults{RateBurst: 32})
 	now := time.Now()
 	sessions.SetClock(func() time.Time { return now })
 	tokens := map[string]string{}
@@ -150,7 +150,7 @@ func TestF02Local(t *testing.T) {
 		}
 	}()
 	reader := &f02Reader{base: base}
-	server := httptest.NewUnstartedServer(readpoc.NewHandler(sessions, ledger, reader))
+	server := httptest.NewUnstartedServer(mcp.NewHandler(sessions, ledger, reader))
 	server.Config.ErrorLog = log.New(io.Discard, "", 0)
 	server.TLS, err = auth.NewServerTLSConfig(leaves["broker"].cert, leaves["broker"].key, ca)
 	if err != nil {
@@ -170,8 +170,12 @@ func TestF02Local(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, python, "-B", "fixtures/f02_adapter.py", server.URL, work)
-	cmd.Env = []string{"PYTHONPATH=" + root, "PYTHONNOUSERSITE=1"}
+	keyLog := filepath.Join(work, "tls-keylog")
+	cmd.Env = []string{"PYTHONPATH=" + root, "PYTHONNOUSERSITE=1", "SSLKEYLOGFILE=" + keyLog}
 	output, runErr := cmd.CombinedOutput()
+	if _, err := os.Stat(keyLog); !os.IsNotExist(err) {
+		t.Fatalf("the adapter must not write TLS keys: %v", err)
+	}
 	chainBytes, err := os.ReadFile(chain)
 	if err != nil {
 		t.Fatal(err)
@@ -193,8 +197,8 @@ func TestF02Local(t *testing.T) {
 		t.Fatalf("repository reader ran %d times; want one positive read", calls)
 	}
 	report, err := ledger.VerifyChain()
-	if err != nil || !report.OK || report.Records != 11 {
-		t.Fatalf("expected 2 success and 9 rejection audit records: %+v %v", report, err)
+	if err != nil || !report.OK || report.Records != 14 {
+		t.Fatalf("expected 2 success and 12 rejection audit records: %+v %v", report, err)
 	}
 	phases := map[string]int{}
 	for _, line := range bytes.Split(bytes.TrimSpace(chainBytes), []byte{'\n'}) {
@@ -204,7 +208,7 @@ func TestF02Local(t *testing.T) {
 		}
 		phases[record.Phase]++
 	}
-	if phases["intent"] != 1 || phases["result"] != 1 || phases["rejected"] != 9 {
+	if phases["intent"] != 1 || phases["result"] != 1 || phases["rejected"] != 12 {
 		t.Fatalf("unexpected audit phases: %v", phases)
 	}
 	if err := ledger.Close(); err != nil {
@@ -221,11 +225,15 @@ func TestF02Local(t *testing.T) {
 		TLSClientConfig: &tls.Config{Certificates: []tls.Certificate{leaf}, RootCAs: roots, MinVersion: tls.VersionTLS13},
 	}}
 	defer client.CloseIdleConnections()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/v1/repo.read", strings.NewReader(`{"paths":["README.md"]}`))
+	const call = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"repo.read","arguments":{"paths":["README.md"]}}}`
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/mcp", strings.NewReader(call))
 	if err != nil {
 		t.Fatal(err)
 	}
 	req.Header.Set("Authorization", "Bearer "+tokens["valid"])
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("MCP-Protocol-Version", "2025-06-18")
 	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatal(err)
