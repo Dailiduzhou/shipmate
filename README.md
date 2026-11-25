@@ -71,6 +71,8 @@ flowchart LR
 
 ## 三、标准化开发与验证命令（`Makefile` 契约）
 
+当前实现可运行 `make self-check` 与 `make dev-up` → `make smoke` → `make dev-down`。`self-check` 运行 Go 单测、分析器回归、迁移门禁黑盒用例和自举计划，不启动生产服务。下面的 `verify-*` 和 `evidence-pack` 是全链路验收契约，尚未接入当前 Makefile。
+
 ```bash
 # 本地无秘密闭环（仅使用 student-app/config/example.yaml）
 make dev-up          # 启动本地 PostgreSQL 16 -> 执行 expand 迁移 -> 启动非 root 只读应用容器
