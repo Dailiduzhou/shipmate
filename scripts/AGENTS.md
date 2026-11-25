@@ -39,9 +39,10 @@
 ### 4. `scripts/backup-db.sh` & `scripts/restore-verify.sh`（加密备份与空白恢复计时）
 - **`backup-db.sh`**：使用 `app_backup` 只读账号运行 `pg_dump --format=custom --no-owner --no-acl`，流式经 `age` 公钥加密生成 `.dump.age`，校验非空后上传至异地对象存储（保留 7–14 天），并在本地 `/var/lib/student-deployer/last-backup.json` 原子更新备份成功时间戳与 SHA256（供 Deployer 发布前 `expand` 门禁核验）；失败立即调用 `cmd/notifier` 发送独立告警。
 - **`restore-verify.sh`**：在隔离空白测试实例拉取最新 `.dump.age`，用受控恢复私钥解密导入全新 PostgreSQL 16 实例，自动校验 `schema_migrations` 最高版本、表行数完整性并拉起只读应用容器跑通读写 Smoke，输出实测 `RPO` 与 `RTO` 计时 JSON（验收红线：**RPO ≤ 24h，RTO ≤ 60min**）。
+- **`lib/common.sh`**：`backup-db.sh` 与主机侧脚本共用的 `sm_*` 助手（UTC 日志、`sm_fatal` 非零退出、原子写、SQL 字面量/JSON 转义、对象存储 rclone 后端、`age` 加解密流、`sm_send_alert` 告警出口），仅被 `.` 引入，不单独执行。
 
 ---
 
 ## 四、模块必测验收项
 
-- **门禁与验收用例**：`make self-check`（`bootstrap.sh --dry-run` + `migration-lint.py` 全套正负例夹具）、`F01`、`F08`（干净 Ubuntu 主机自举与端口扫描）、`F10` & `OPS01`（空白实例加密恢复实测 RTO ≤ 60min）、`DATA02`。
+- **门禁与验收用例**：`make self-check`（`bootstrap.sh --dry-run` + `migration-lint.py` 全套正负例夹具 + `github-setup.py --self-test`）、`F01`（真实双仓 Ruleset 与 `production` 独立审批）、`F08`（干净 Ubuntu 主机自举与端口扫描）、`F10` & `OPS01`（空白实例加密恢复实测 RTO ≤ 60min）、`DATA02`。
