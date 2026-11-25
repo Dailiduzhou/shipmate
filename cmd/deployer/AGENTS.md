@@ -43,6 +43,25 @@
 | `RollingBack` | 恢复 `Caddyfile.prev` 并 `caddy reload` → 经外部入口复验旧槽位 `N-1` 恢复（**检测故障至恢复 ≤120s**，**绝不执行逆向删列 SQL**）→ 销毁失败候选容器 → 写入 `failed_release_ids` 并触发独立告警 | 确保路由切回 `previous` 且旧槽位对外健康；若无历史版本记 `INITIAL_DEPLOY_FAILED`；若旧槽位亦不健康，置 `ManualRequired` 冻结自动轮询并发送最高优人工告警 |
 | `Committed` | 原子更新 `state.json`（翻转 `active`/`previous` 与 `last_successful_generation`），清理旧镜像时严格保留 `active` 与 `previous` 两版 digest | 置 `in_progress=false` 完成事务收敛 |
 
+### 1. 实现组成与唯一状态机
+
+本模块只保留**一套** `internal/statemachine` 实现（`Machine.Execute/Apply/Rollback/Reconcile` 编排 + `journal.go` WAL + `state.go` 双版本记账 + `slots/docker/probes/backup/alarms/events/lock/paths/status/reconcile`），不再维护「纯 `Decide/Advance` 决策层」变体：`Reconcile()` 直接读 WAL 与真实 Caddy 路由/容器状态裁断，决策函数若与之并存会有两条收敛路径。
+
+`journal.json` / `state.json` 的线格式分别由 `internal/schema` 的 `journal` / `deployer.state` 严格解码（`additionalProperties: false`），Go 侧 `statemachine.Journal` / `statemachine.State` 与之一一对应；反序列化失败统一返回 `ERR_STATE_DAMAGED` 并停止副作用。
+
+### 2. 宿主环境变量覆盖（生产默认值见 `statemachine.DefaultPaths`）
+
+| 变量 | 作用 |
+| --- | --- |
+| `STUDENT_DEPLOYER_STATE_DIR` | 状态目录（`state/journal/deploy-events/timings/alerts/last-backup`） |
+| `STUDENT_DEPLOYER_LOCK_FILE` | `flock` 排他锁文件 |
+| `STUDENT_DEPLOYER_HOST_POLICY` / `_PROFILE_CONF` / `_CONFIG_DIR` | host-policy、profile.conf 与 `config_revision` 目录 |
+| `STUDENT_DEPLOYER_CADDYFILE` / `_TEMPLATE_DIR` | Caddyfile（`.prev/.next` 同目录派生）与宿主模板目录 |
+| `STUDENT_DEPLOYER_BACKUP_SCRIPT` | 发布前快速备份脚本（默认 `/opt/student-app/scripts/backup-db.sh`，SHA256 必须已被 `host-policy.ops_scripts_sha256["scripts/backup-db.sh"]` 固化，缺失即装配失败） |
+| `STUDENT_DEPLOYER_CADDY_BIN` / `_DOCKER_BIN` | `caddy` / `docker` 二进制 |
+| `STUDENT_DEPLOYER_GITHUB_TOKEN` / `_GITHUB_API` | 只读 token 与 API BaseURL |
+| `STUDENT_DEPLOYER_OBSERVE_WINDOW_SECONDS` / `_LOG_LEVEL` | 观察窗口覆盖与日志级别 |
+
 ---
 
 ## 四、模块必测验收项
