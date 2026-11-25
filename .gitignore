@@ -1,0 +1,68 @@
+# 同舟（Shipmate）工作区忽略规则
+
+# ---- 构建产物 ----
+bin/
+dist/
+build/
+*.exe
+*.test
+*.out
+coverage/
+coverage.html
+
+# ---- Go ----
+vendor/
+*.prof
+
+# ---- Python（agent/、scripts/）----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.tox/
+
+# ---- 本地秘密与凭据（严禁入库）----
+.env
+.env.*
+!.env.example
+secrets/
+*.pem
+*.key
+*.age
+*.dump
+*.dump.age
+
+# ---- 运行时状态与证据产物 ----
+.data/
+data/
+tmp/
+.tmp/
+.cache/
+*.wal
+journal.json
+last-backup.json
+evidence/
+evidence-pack/
+backups/
+
+# ---- 本地编排覆盖 ----
+docker-compose.override.yml
+docker-compose.override.yaml
+compose.override.yml
+compose.override.yaml
+
+# ---- 编辑器与操作系统 ----
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
