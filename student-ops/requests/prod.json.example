@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "app_id": "student-app",
+  "source_sha": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+  "build_run_id": "129840019",
+  "image": "ghcr.io/shipmate-demo/student-app@sha256:4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a",
+  "config_revision": "prod-cfg-v2",
+  "migration_mode": "expand",
+  "migration_target_version": 2,
+  "migrations_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+}

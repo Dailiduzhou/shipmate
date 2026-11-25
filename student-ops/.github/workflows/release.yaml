@@ -1,0 +1,413 @@
+# student-ops 生产发布审批流水线 —— release.yaml
+# 契约依据：student-ops/AGENTS.md 第三节、PRD.md FR-05 与 §8、cmd/deployer/AGENTS.md 第二节。
+#
+# 设计不变量：
+#   F01 —— publish-manifest 依赖 approve-production（production Environment Required
+#          Reviewers + prevent self-reviews），未获提交人之外的维护者人工审批前，
+#          结构上不可能产出任何 manifest Release 资产；
+#   SEC02 —— Shipmate GitHub App 零安装本仓；本流水线与 Agent / Broker / AgentKit 通道零关联；
+#   SEC09 —— 生产 Deployer 在主机端独立复验审批链与本流水线产物（release workflow id、
+#          approve-production Job success、ops_commit 绑定、generation 单调、expires_at），
+#          任何环节不符拒绝拉取与部署；
+#   SEC10 —— 相邻发布按 run_number 串行签发（concurrency），无并发生成歧义。
+#
+# 第三方 Action 固定 40 位 commit SHA，全流水线仅引用官方 actions/checkout 与
+# actions/upload-artifact；其余一律使用 runner 自带 gh / jq / python3 标准库。
+
+name: release
+
+on:
+  push:
+    branches: [main]
+    paths: ['requests/prod.json']
+
+permissions:
+  contents: read
+
+# prod.json 变更逐一串行签发：不取消更早的审批请求，run_number 天然单调。
+concurrency:
+  group: production-release
+  cancel-in-progress: false
+
+jobs:
+  verify-candidate:
+    name: 反查可信构建候选并核验发布请求
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: 检出控制仓（审批绑定提交 ops_commit = github.sha）
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: 严格解析 requests/prod.json 并对照 host-policy 固化项
+        run: |
+          python3 policies/validate-prod-request.py requests/prod.json policies/host-policy.json \
+            --emit "$RUNNER_TEMP/request.json"
+          jq . "$RUNNER_TEMP/request.json"
+
+      - name: 按固化 app_repo_id 反查候选应用仓
+        id: app_repo
+        env:
+          GH_TOKEN: ${{ secrets.STUDENT_APP_READER_TOKEN }}
+        run: |
+          APP_REPO_ID="$(jq -r .app_repo_id policies/host-policy.json)"
+          FULL="$(gh api "repositories/${APP_REPO_ID}" --jq .full_name)"
+          echo "full=${FULL}" >> "$GITHUB_OUTPUT"
+
+      - name: 反查可信构建 Run 与 candidate.json 并逐字段绑定核验
+        id: candidate
+        env:
+          GH_TOKEN: ${{ secrets.STUDENT_APP_READER_TOKEN }}
+        run: |
+          set -euo pipefail
+          FULL="${{ steps.app_repo.outputs.full }}"
+          REQ="$RUNNER_TEMP/request.json"
+          BUILD_RUN_ID="$(jq -r .build_run_id "$REQ")"
+          SOURCE_SHA="$(jq -r .source_sha "$REQ")"
+
+          require() {
+            if [ "$1" != "$2" ]; then
+              echo "::error title=verify-candidate::${3}：期望 ${2}，实际 ${1}"
+              exit 1
+            fi
+          }
+
+          RUN_JSON="$(gh api "repos/${FULL}/actions/runs/${BUILD_RUN_ID}")"
+          require "$(printf '%s' "$RUN_JSON" | jq -r .path)" ".github/workflows/ci.yaml" "候选构建必须来自 student-app 三阶段隔离 CI"
+          require "$(printf '%s' "$RUN_JSON" | jq -r .event)" "push" "候选构建事件"
+          require "$(printf '%s' "$RUN_JSON" | jq -r .head_branch)" "main" "候选构建分支"
+          require "$(printf '%s' "$RUN_JSON" | jq -r .head_sha)" "$SOURCE_SHA" "候选构建 head_sha 与请求 source_sha 绑定"
+          require "$(printf '%s' "$RUN_JSON" | jq -r .status)" "completed" "候选构建 Run 状态"
+          require "$(printf '%s' "$RUN_JSON" | jq -r .conclusion)" "success" "候选构建 Run 结论"
+
+          AID="$(gh api "repos/${FULL}/actions/runs/${BUILD_RUN_ID}/artifacts" \
+            --jq '[.artifacts[] | select(.name == "candidate.json" and (.expired == false))][0].id')"
+          if [ -z "$AID" ] || [ "$AID" = "null" ]; then
+            echo "::error title=verify-candidate::build_run_id=${BUILD_RUN_ID} 不存在可用的 candidate.json 产物"
+            exit 1
+          fi
+          gh api "repos/${FULL}/actions/artifacts/${AID}/zip" > "$RUNNER_TEMP/candidate.zip"
+          unzip -o "$RUNNER_TEMP/candidate.zip" -d "$RUNNER_TEMP/candidate"
+          test -f "$RUNNER_TEMP/candidate/candidate.json"
+
+          python3 - "$RUNNER_TEMP/candidate/candidate.json" "$REQ" "policies/host-policy.json" <<'PY'
+          import json
+          import re
+          import sys
+
+
+          def strict_load(path):
+              def hook(pairs):
+                  keys = [key for key, _ in pairs]
+                  if len(keys) != len(set(keys)):
+                      dup = sorted({key for key in keys if keys.count(key) > 1})
+                      raise SystemExit(f"{path} 存在重复 JSON 键: {', '.join(dup)}")
+                  return dict(pairs)
+
+              with open(path, encoding="utf-8") as f:
+                  return json.load(f, object_pairs_hook=hook)
+
+
+          cand_path, req_path, policy_path = sys.argv[1], sys.argv[2], sys.argv[3]
+          cand = strict_load(cand_path)
+          req = strict_load(req_path)
+          policy = strict_load(policy_path)
+
+          expected = {"schema_version", "app_id", "source_repository_id", "source_sha",
+                      "build_run_id", "image", "platform", "migrations_sha256",
+                      "highest_migration_version"}
+          if set(cand) != expected:
+              raise SystemExit(f"candidate.json 字段集不符（附加属性语义）: {sorted(set(cand) ^ expected)}")
+          mismatched = [field for field in ("app_id", "source_sha", "build_run_id", "image",
+                                           "migrations_sha256")
+                        if str(cand[field]) != str(req[field])]
+          if mismatched:
+              raise SystemExit(f"绑定字段与 candidate.json 不一致: {mismatched}")
+          if cand["schema_version"] != 1:
+              raise SystemExit("candidate.schema_version 必须为 1")
+          if not re.fullmatch(r"[A-Za-z0-9._/-]+@sha256:[0-9a-f]{64}", cand["image"]):
+              raise SystemExit("candidate.image 非不可变 digest 引用")
+          if str(cand["source_repository_id"]) != str(policy["app_repo_id"]):
+              raise SystemExit(
+                  f"candidate 仓 {cand['source_repository_id']} 与 host-policy 固化 app_repo_id 不符")
+          if not cand["platform"].startswith("linux/"):
+              raise SystemExit("candidate.platform 必须为 linux 平台")
+
+          mode = req["migration_mode"]
+          target = req["migration_target_version"]
+          highest = cand["highest_migration_version"]
+          if mode == "none" and target != highest:
+              raise SystemExit(f"migration_mode=none 但镜像内仍含待执行迁移（target={target}，镜像最高={highest}）")
+          if mode == "expand" and not (0 < target <= highest):
+              raise SystemExit(f"migration_mode=expand 的 target={target} 不在 (0, {highest}] 内")
+          PY
+          jq . "$RUNNER_TEMP/candidate/candidate.json"
+
+      - name: 拉取上一版生产基线（Diff 与 SQL 摘要参照）
+        run: |
+          set -euo pipefail
+          REL="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            --jq '[.[] | select((.tag_name | startswith("release-prod-")) and any(.assets[]?; .name == "manifest.json"))][0] // ""')"
+          if [ -z "$REL" ] || [ "$REL" = "null" ]; then
+            echo "（首次生产基线：无历史 manifest）"
+            exit 0
+          fi
+          RID="$(printf '%s' "$REL" | jq -r .id)"
+          AID="$(printf '%s' "$REL" | jq -r '[.assets[]? | select(.name == "manifest.json")][0].id')"
+          gh api "repos/${GITHUB_REPOSITORY}/releases/assets/${AID}" \
+            -H 'Accept: application/octet-stream' > "$RUNNER_TEMP/manifest.prev.json"
+          jq '{release_id, generation, source_sha, image}' "$RUNNER_TEMP/manifest.prev.json"
+
+      - name: 生成审批人核验报告（源码 Diff / 镜像 Digest / SQL 变更摘要）
+        env:
+          GH_TOKEN: ${{ secrets.STUDENT_APP_READER_TOKEN }}
+        run: |
+          set -euo pipefail
+          FULL="${{ steps.app_repo.outputs.full }}"
+          REQ="$RUNNER_TEMP/request.json"
+          CAND="$RUNNER_TEMP/candidate/candidate.json"
+          SUMMARY="$RUNNER_TEMP/summary.md"
+          SOURCE_SHA="$(jq -r .source_sha "$REQ")"
+          BUILD_RUN_ID="$(jq -r .build_run_id "$REQ")"
+          IMAGE="$(jq -r .image "$REQ")"
+          MODE="$(jq -r .migration_mode "$REQ")"
+          TARGET="$(jq -r .migration_target_version "$REQ")"
+          MIG_SHA="$(jq -r .migrations_sha256 "$REQ")"
+          CFG="$(jq -r .config_revision "$REQ")"
+
+          {
+            echo "# 生产发布候选核验报告"
+            echo ""
+            echo "| 核对项 | 值 |"
+            echo "| --- | --- |"
+            echo "| 审批绑定提交 (ops_commit) | \`${GITHUB_SHA}\` |"
+            echo "| 候选构建 Run | \`${BUILD_RUN_ID}\`（student-app \`main\` push，已核验 completed/success 且 head_sha 绑定）|"
+            echo "| 镜像（不可变 digest） | \`${IMAGE}\` |"
+            echo "| migration_mode / target | \`${MODE}\` / \`${TARGET}\` |"
+            echo "| migrations_sha256 | \`${MIG_SHA}\` |"
+            echo "| config_revision | \`${CFG}\` |"
+            echo ""
+            echo "| 绑定字段 | requests/prod.json | candidate.json |"
+            echo "| --- | --- | --- |"
+            for field in source_sha build_run_id image migrations_sha256; do
+              printf '| `%s` | `%s` | `%s` |\n' \
+                "$field" "$(jq -r ".${field}" "$REQ")" "$(jq -r ".${field}" "$CAND")"
+            done
+          } > "$SUMMARY"
+
+          if [ -f "$RUNNER_TEMP/manifest.prev.json" ]; then
+            PREV_SHA="$(jq -r .source_sha "$RUNNER_TEMP/manifest.prev.json")"
+            CMP="$(gh api "repos/${FULL}/compare/${PREV_SHA}...${SOURCE_SHA}")"
+            {
+              echo ""
+              echo "## 源码 Diff（\`$(printf '%s' "$CMP" | jq -r .ahead_by)\` commits）"
+              echo ""
+              echo "https://github.com/${FULL}/compare/${PREV_SHA}...${SOURCE_SHA}"
+              echo ""
+              printf '%s' "$CMP" | jq -r '.files[]? | "- [\(.status)] \(.filename) (+\(.additions) / -\(.deletions))"' | head -100
+            } >> "$SUMMARY"
+            MIG_FILES="$(printf '%s' "$CMP" \
+              | jq -r '.files[]? | select(.filename | startswith("migrations/")) | .filename + "\t" + .status')"
+          else
+            MIG_FILES="$(gh api "repos/${FULL}/git/trees/${SOURCE_SHA}?recursive=1" \
+              --jq '.tree[]? | select(.path | startswith("migrations/")) | .path + "\tadded"' || true)"
+            {
+              echo ""
+              echo "## 源码 Diff"
+              echo ""
+              echo "本发布为首次生产基线，无历史版本可比对。"
+            } >> "$SUMMARY"
+          fi
+
+          {
+            echo ""
+            echo "## SQL 变更摘要"
+            echo ""
+            if [ -n "$MIG_FILES" ]; then
+              printf '%s\n' "$MIG_FILES" | while IFS="$(printf '\t')" read -r fname status; do
+                echo "### \`${fname}\`（${status}）"
+                echo ""
+                echo '```sql'
+                gh api "repos/${FULL}/contents/${fname}?ref=${SOURCE_SHA}" --jq .content | base64 -d
+                echo '```'
+                echo ""
+              done
+            else
+              echo "候选相对上一版生产基线无 \`migrations/\` 文件级变更。"
+            fi
+            echo ""
+            echo "## 审批人核验清单"
+            echo ""
+            echo "1. 阅读源码 Diff 全部提交，确认变更范围、无越权路径与测试弱化；"
+            echo "2. 逐字段核对镜像 digest、build_run_id、migrations_sha256 与 candidate.json 完全一致；"
+            echo "3. 审查 SQL 摘要：仅向前兼容 \`expand\`（无删列 / 改列类型 / 无默认值非空），N 与 N−1 兼容测试已通过；"
+            echo "4. 确认告警通道当前无未处理的备份失败或数据库故障告警（\`expand\` 发布存在发布前备份门禁）；"
+            echo "5. 全部确认后在 deployment 审批面板点击 **Approve**（请求提交人禁止自审自批）。"
+          } >> "$SUMMARY"
+
+          cat "$SUMMARY" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 归档已核验候选上下文（供审批通过后签发消费）
+        run: |
+          mkdir -p "$RUNNER_TEMP/release-context"
+          cp "$RUNNER_TEMP/request.json" "$RUNNER_TEMP/candidate/candidate.json" "$RUNNER_TEMP/release-context/"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-context
+          path: ${{ runner.temp }}/release-context
+          retention-days: 7
+          if-no-files-found: error
+
+  approve-production:
+    name: production 独立人工审批门禁
+    needs: verify-candidate
+    runs-on: ubuntu-24.04
+    # 未获批发布在使用窗口后作废（与 manifest 默认 24h 有效期同量级），需重新提交请求。
+    timeout-minutes: 1440
+    environment: production
+    steps:
+      - name: 记录审批门禁上下文（审批通过后执行）
+        run: |
+          {
+            echo "## production 审批门禁已通过"
+            echo ""
+            echo "- 待部署发布请求 ops_commit: \`${GITHUB_SHA}\`"
+            echo "- 审批 Run / attempt: \`${GITHUB_RUN_ID}\` / \`${GITHUB_RUN_ATTEMPT}\`"
+            echo "- 审批人必为 production Environment Required Reviewer（prevent self-reviews），与请求提交人分立。"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish-manifest:
+    name: 签发不可变 manifest Release
+    needs: [verify-candidate, approve-production]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: 检出控制仓（manifest 读取 host-policy 固化项）
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: 下载本流水线已核验候选上下文
+        run: |
+          set -euo pipefail
+          AID="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" \
+            --jq '[.artifacts[] | select(.name == "release-context")][0].id')"
+          if [ -z "$AID" ] || [ "$AID" = "null" ]; then
+            echo "::error title=publish-manifest::未找到已核验候选上下文 release-context"
+            exit 1
+          fi
+          gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${AID}/zip" > "$RUNNER_TEMP/release-context.zip"
+          unzip -o "$RUNNER_TEMP/release-context.zip" -d "$RUNNER_TEMP/release-context"
+
+      - name: 组装 manifest.json（generation = run_number，ops_commit = 审批绑定提交）
+        run: |
+          set -euo pipefail
+          EXPIRES_AT="$(date -u -d '+24 hours' '+%Y-%m-%dT%H:%M:%SZ')"
+          python3 - "$RUNNER_TEMP/release-context/manifest.json" \
+            "$RUNNER_TEMP/release-context/request.json" \
+            "$RUNNER_TEMP/release-context/candidate.json" \
+            "policies/host-policy.json" \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_RUN_NUMBER" "$GITHUB_SHA" "$EXPIRES_AT" <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          out_path, req_path, cand_path, policy_path, run_id, attempt, run_number, ops_commit, expires_at = sys.argv[1:10]
+          req = json.load(open(req_path, encoding="utf-8"))
+          cand = json.load(open(cand_path, encoding="utf-8"))
+          policy = json.load(open(policy_path, encoding="utf-8"))
+
+          # 键序与 PRD §8.1 严格 Schema 一致；migration_mode 仅 none/expand，
+          # 不存在任何 command / volumes / secret_path / sql_url / 内联 Compose 字段。
+          manifest = {
+              "schema_version": 1,
+              "app_id": req["app_id"],
+              "environment": policy["environment"],
+              "release_id": f"prod-{run_id}-{attempt}",
+              "generation": int(run_number),
+              "source_repository_id": cand["source_repository_id"],
+              "source_sha": req["source_sha"],
+              "build_run_id": req["build_run_id"],
+              "image": cand["image"],
+              "platform": cand["platform"],
+              "config_revision": req["config_revision"],
+              "migration_mode": req["migration_mode"],
+              "migration_target_version": req["migration_target_version"],
+              "migrations_sha256": req["migrations_sha256"],
+              "ops_commit": ops_commit,
+              "approval_run_id": run_id,
+              "approval_run_attempt": int(attempt),
+              "expires_at": expires_at,
+          }
+          pathlib.Path(out_path).write_text(
+              json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+          PY
+          jq . "$RUNNER_TEMP/release-context/manifest.json"
+
+      - name: 创建不可变 Release 并上传 manifest.json 资产
+        run: |
+          set -euo pipefail
+          TAG="release-prod-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          M="$RUNNER_TEMP/release-context/manifest.json"
+          REL_ID="$(jq -r .release_id "$M")"
+          GEN="$(jq -r .generation "$M")"
+          EXP="$(jq -r .expires_at "$M")"
+          SRC="$(jq -r .source_sha "$M")"
+          IMG="$(jq -r .image "$M")"
+          MODE="$(jq -r .migration_mode "$M")"
+          TARGET="$(jq -r .migration_target_version "$M")"
+
+          {
+            echo "生产发布清单已由 release.yaml 审批流水线签发。"
+            echo ""
+            echo "| 字段 | 值 |"
+            echo "| --- | --- |"
+            echo "| release_id | \`${REL_ID}\` |"
+            echo "| generation | \`${GEN}\` |"
+            echo "| ops_commit | \`${GITHUB_SHA}\` |"
+            echo "| source_sha | \`${SRC}\` |"
+            echo "| image | \`${IMG}\` |"
+            echo "| migration_mode / target | \`${MODE}\` / \`${TARGET}\` |"
+            echo "| expires_at | \`${EXP}\` |"
+            echo ""
+            echo "asset \`manifest.json\` 是本 Release 唯一部署清单：不可覆盖、无内联执行能力；"
+            echo "生产 Deployer 将独立复验审批链与绑定字段后才会拉取部署。申请部署一律走"
+            echo "\`requests/prod.json\` 请求，禁止以任何其他渠道向生产投递清单。"
+          } > "$RUNNER_TEMP/release-body.md"
+
+          jq -n \
+            --arg tag "$TAG" \
+            --arg target_commitish "${GITHUB_SHA}" \
+            --arg name "production ${REL_ID} (generation ${GEN})" \
+            --rawfile body "$RUNNER_TEMP/release-body.md" \
+            '{tag_name: $tag, target_commitish: $target_commitish, name: $name, body: $body}' \
+            > "$RUNNER_TEMP/release-req.json"
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/releases" \
+            --input "$RUNNER_TEMP/release-req.json" > "$RUNNER_TEMP/release-resp.json"
+          RELEASE_URL="$(jq -r .html_url "$RUNNER_TEMP/release-resp.json")"
+
+          # 不带 --clobber：同 release_id 重放或事后替换资产名冲突立即失败（SEC09 攻击面收敛）
+          gh release upload "$TAG" "$M" --repo "${GITHUB_REPOSITORY}"
+
+          {
+            echo "## manifest 签发完成"
+            echo ""
+            echo "| 字段 | 值 |"
+            echo "| --- | --- |"
+            echo "| release_id | \`${REL_ID}\` |"
+            echo "| generation | \`${GEN}\` |"
+            echo "| ops_commit | \`${GITHUB_SHA}\` |"
+            echo "| expires_at | \`${EXP}\` |"
+            echo "| Release | ${RELEASE_URL} |"
+            echo ""
+            echo "生产主机 Deployer 将在下一轮 30–60s 轮询窗口独立核验本清单并执行"
+            echo "备份门禁 → \`expand\` 迁移（若适用）→ 蓝绿切流；失败自动回滚并跨独立告警通道通知。"
+          } >> "$GITHUB_STEP_SUMMARY"

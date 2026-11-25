@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "app_id": "student-app",
+  "environment": "production",
+  "app_repo_id": "881029384",
+  "ops_repo_id": "881029385",
+  "release_workflow_id": "104211893",
+  "image_repository_prefix": "ghcr.io/shipmate-demo/",
+  "allowed_config_revisions": ["prod-cfg-v1", "prod-cfg-v2"],
+  "ops_scripts_sha256": {}
+}
