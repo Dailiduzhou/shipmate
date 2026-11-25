@@ -1,15 +1,927 @@
 #!/usr/bin/env bash
+# bootstrap.sh — 生产/测试云主机一键自举（Ubuntu 22.04 / 24.04 LTS，幂等可重复执行）。
+#
+# 用法：
+#   sudo ./bootstrap.sh              # 正式自举（幂等：已就绪组件零变更收敛）
+#   ./bootstrap.sh --dry-run        # 仅预检 + 打印变更计划；零磁盘/网络写入副作用
+#                                   #（供 make self-check 与变更评审使用）
+#
+# 流水线（对齐 scripts/AGENTS.md §二.1）：
+#   1 系统预检   OS 版本 / CPU / RAM / 磁盘 / Inode / 系统时钟（偏差>30s 触发 NTP 校准）
+#   2 网络治理   systemd-resolved stub 异常检测修复；大陆镜像源安全合并（保留已有键值）；
+#               15s 超时实测 GitHub API 与容器镜像源连通性
+#   3 组件安装   Docker Engine / Compose v2 / age / Caddy 2.8+（+ rclone，异地备份传输）；
+#               逐项幂等，已达标即跳过
+#   4 目录与秘密 /opt/student-app/templates、/etc/student-app/{config,profile.conf,
+#               host-policy.json,backup.env}、/var/lib/{student-deployer,student-backup}；
+#               /etc/student-app/secrets 固定 0700 root:root；密码学随机密码落盘：
+#               db_app_password / db_migrator_password（0400 10001:10001）、
+#               db_backup_password / db_postgres_admin（0400 root：root）
+#   5 数据库自举 内部网络 student-app-db（零端口发布）+ PostgreSQL 16 容器 + 幂等三权分立
+#               账号 app_rw / app_migrator / app_backup（口令经 stdin 注入，绝不入 argv）
+#   6 守护注册   student-deployer.timer（30–60s）与 student-backup.timer（每日定时）
+#   7 防火墙核验 ufw/iptables/DOCKER-USER 审计 + 监听端口扫描：
+#               公网仅允许 80/443/受限管理 SSH；数据库与 :18080/:18081 严禁公网可达
+#
+# 退出码：0 成功（或 dry-run 计划完成）；1 预检/核验红线未达标；2 用法/环境错误。
+#
+# 环境变量覆盖（全部有默认值，测试/演练可重定向）：
+#   DEPLOYER_BIN /usr/local/bin/student-deployer   NOTIFIER_BIN /usr/local/bin/student-notifier
+#   ADMIN_SSH_PORTS 22                             ENABLE_UFW 1
+#   MIN_CPU_CORES 2 / MIN_RAM_MB 1800 / MIN_ROOT_FREE_GB 10 / MIN_INODE_FREE_PCT 20
+#   CLOCK_MAX_DRIFT_S 30 / PROBE_TIMEOUT_S 15
+#   PG_IMAGE（默认 digest 固定，与 student-app/compose.dev.yaml 同一镜像）
+#   DOCKER_MIRRORS 大陆候选镜像源（空格分隔，实测可达才合并）
+#   ETC_DIR / OPT_DIR / STATE_DIR / BACKUP_ROOT / SCRIPTS_INSTALL_DIR / SECRETS_DIR
+#   DB_NETWORK / DB_CONTAINER / DB_VOLUME / DB_NAME
+
 set -euo pipefail
 
-if [[ $# -ne 1 || ${1-} != --dry-run ]]; then
-  printf '%s\n' '用法: bootstrap.sh --dry-run（正式宿主安装尚未实现）' >&2
-  exit 2
-fi
+SELF_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=lib/common.sh
+. "$SELF_DIR/lib/common.sh"
 
-printf '%s\n' \
-  '自举计划（未执行任何变更）' \
-  '1. 检查 Ubuntu LTS 版本、资源余量与时钟同步。' \
-  '2. 核验 DNS、镜像源与 GitHub API 连通性。' \
-  '3. 安装 Docker Engine、Compose v2、age 与 Caddy。' \
-  '4. 安装固定模板，配置秘密文件权限及 PostgreSQL 三类最小权限账号。' \
-  '5. 配置部署和备份定时器，核验公网只开放 HTTP、HTTPS 与受限 SSH。'
+# ---------------------------------------------------------------------------
+# 默认参数
+# ---------------------------------------------------------------------------
+DRY_RUN=0
+DEPLOYER_BIN=${DEPLOYER_BIN:-/usr/local/bin/student-deployer}
+NOTIFIER_BIN=${NOTIFIER_BIN:-/usr/local/bin/student-notifier}
+ADMIN_SSH_PORTS=${ADMIN_SSH_PORTS:-22}
+MIN_CPU_CORES=${MIN_CPU_CORES:-2}
+MIN_RAM_MB=${MIN_RAM_MB:-1800}
+MIN_ROOT_FREE_GB=${MIN_ROOT_FREE_GB:-10}
+MIN_INODE_FREE_PCT=${MIN_INODE_FREE_PCT:-20}
+CLOCK_MAX_DRIFT_S=${CLOCK_MAX_DRIFT_S:-30}
+PROBE_TIMEOUT_S=${PROBE_TIMEOUT_S:-15}
+ENABLE_UFW=${ENABLE_UFW:-1}
+
+ETC_DIR=${ETC_DIR:-/etc/student-app}
+OPT_DIR=${OPT_DIR:-/opt/student-app}
+STATE_DIR=${STATE_DIR:-/var/lib/student-deployer}
+BACKUP_ROOT=${BACKUP_ROOT:-/var/lib/student-backup}
+SCRIPTS_INSTALL_DIR=${SCRIPTS_INSTALL_DIR:-/opt/student-app/scripts}
+SECRETS_DIR=${SECRETS_DIR:-$ETC_DIR/secrets}
+
+DB_NETWORK=${DB_NETWORK:-student-app-db}
+DB_CONTAINER=${DB_CONTAINER:-student-app-postgres}
+DB_VOLUME=${DB_VOLUME:-student-app-dbdata}
+DB_NAME=${DB_NAME:-student_app}
+PG_IMAGE_DEFAULT='docker.io/library/postgres:16@sha256:07abc3f43c9395b0bdbbab36bc25ddb0e8d83cd4fcafb5fb7d6abe14ff156dd8'
+PG_IMAGE=${PG_IMAGE:-$PG_IMAGE_DEFAULT}
+DOCKER_MIRRORS=${DOCKER_MIRRORS:-"https://docker.m.daocloud.io https://docker.1ms.run"}
+
+CHANGES=0        # 正式执行时的真实变更数（幂等收敛时为 0）
+
+# ---------------------------------------------------------------------------
+# 计划与幂等执行原语
+# ---------------------------------------------------------------------------
+
+plan() { printf 'PLAN: %s\n' "$*"; }
+
+mark_change() { CHANGES=$((CHANGES + 1)); sm_info "applied: $*"; }
+
+run_mutate() { # run_mutate <label> <cmd...>
+  local label=$1; shift
+  if [[ $DRY_RUN == 1 ]]; then plan "$label"; return 0; fi
+  "$@"
+  mark_change "$label"
+}
+
+write_file_if_changed() { # write_file_if_changed <dest> <mode> <src>
+  local dest=$1 mode=$2 src=$3
+  if [[ $DRY_RUN == 1 ]]; then
+    if [[ ! -f $dest ]]; then
+      plan "install $dest ($mode)"
+    elif ! cmp -s "$src" "$dest"; then
+      plan "update $dest ($mode)"
+    fi
+    return 0
+  fi
+  mkdir -p "$(dirname "$dest")"
+  if [[ -f $dest ]] && cmp -s "$src" "$dest"; then return 0; fi
+  install -m "$mode" "$src" "$dest" || sm_fatal 1 "写入失败：$dest"
+  mark_change "install $dest ($mode)"
+}
+
+ensure_dir() { # ensure_dir <dir> <mode>
+  local dir=$1 mode=$2
+  if [[ $DRY_RUN == 1 ]]; then
+    [[ -d $dir ]] || plan "mkdir $dir ($mode)"
+    return 0
+  fi
+  if [[ -d $dir ]]; then chmod "$mode" "$dir" 2>/dev/null || true; return 0; fi
+  mkdir -p "$dir" && chmod "$mode" "$dir"
+  mark_change "mkdir $dir ($mode)"
+}
+
+report() { # report <name> <status:ok|FAIL|note> <detail>：预检/审计机器可读行（stdout）
+  printf 'PREFLIGHT: %-4s  %-20s %s\n' "$2" "$1" "$3"
+}
+
+# ---------------------------------------------------------------------------
+# Step 1：系统预检
+# ---------------------------------------------------------------------------
+PREFLIGHT_FAILS=0
+
+step_preflight() {
+  sm_step "1/7 系统预检"
+
+  local os_id os_ver os_pretty
+  if [[ -r /etc/os-release ]]; then
+    os_id=$(. /etc/os-release && echo "${ID:-}")
+    os_ver=$(. /etc/os-release && echo "${VERSION_ID:-}")
+    os_pretty=$(. /etc/os-release && echo "${PRETTY_NAME:-}")
+  else
+    os_id=$(uname -s); os_ver=$(uname -r); os_pretty="$(uname -s) $(uname -r)"
+  fi
+  if [[ $DRY_RUN == 1 ]] && [[ $os_id != ubuntu ]]; then
+    report os note "${os_pretty}（非 Ubuntu LTS 宿主：dry-run 仅评审计划，正式执行需 Ubuntu 22.04/24.04）"
+  else
+    if [[ $os_id == ubuntu && ( $os_ver == 22.04 || $os_ver == 24.04 ) ]]; then
+      report os ok "$os_pretty"
+    else
+      report os FAIL "仅支持 Ubuntu 22.04/24.04 LTS（当前 ${os_pretty}）"
+      PREFLIGHT_FAILS=$((PREFLIGHT_FAILS + 1))
+      [[ $DRY_RUN == 1 ]] || sm_fatal 2 "仅支持 Ubuntu 22.04/24.04 LTS（当前 ${os_pretty}）"
+    fi
+  fi
+
+  if [[ $DRY_RUN == 0 ]]; then
+    [[ $(id -u) == 0 ]] || sm_fatal 2 "正式自举必须以 root 执行（dry-run 无此要求）"
+  fi
+
+  local cores
+  cores=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 0)
+  if (( cores >= MIN_CPU_CORES )); then
+    report cpu ok "cores=$cores (>= ${MIN_CPU_CORES})"
+  else
+    report cpu FAIL "cores=$cores (< ${MIN_CPU_CORES})"
+    PREFLIGHT_FAILS=$((PREFLIGHT_FAILS + 1))
+    [[ $DRY_RUN == 1 ]] || sm_fatal 1 "CPU 核数 $cores 不达最低要求 ${MIN_CPU_CORES}"
+  fi
+
+  local ram_mb=0
+  [[ -r /proc/meminfo ]] && ram_mb=$(( $(awk '/MemTotal/{print $2}' /proc/meminfo) / 1024 ))
+  if [[ $ram_mb == 0 && $DRY_RUN == 1 ]]; then
+    report ram note "/proc/meminfo 不可读（非 Linux 宿主，跳过）"
+  elif (( ram_mb >= MIN_RAM_MB )); then
+    report ram ok "total=${ram_mb}MB (>= ${MIN_RAM_MB}MB)"
+  else
+    report ram FAIL "total=${ram_mb}MB (< ${MIN_RAM_MB}MB)"
+    PREFLIGHT_FAILS=$((PREFLIGHT_FAILS + 1))
+    [[ $DRY_RUN == 1 ]] || sm_fatal 1 "内存 ${ram_mb}MB 不达最低要求 ${MIN_RAM_MB}MB"
+  fi
+
+  if command -v df >/dev/null 2>&1; then
+    local root_free_gb inode_used_pct
+    root_free_gb=$(df -k / 2>/dev/null | awk 'NR==2{print int($4/1048576)}')
+    inode_used_pct=$(df -i / 2>/dev/null | awk 'NR==2{gsub("%","",$5); print $5}')
+    if [[ ${root_free_gb:-0} -ge ${MIN_ROOT_FREE_GB} ]]; then
+      report disk ok "root free=${root_free_gb}GB (>= ${MIN_ROOT_FREE_GB}GB)"
+    else
+      report disk FAIL "root free=${root_free_gb:-?}GB (< ${MIN_ROOT_FREE_GB}GB)"
+      PREFLIGHT_FAILS=$((PREFLIGHT_FAILS + 1))
+      [[ $DRY_RUN == 1 ]] || sm_fatal 1 "根分区剩余 ${root_free_gb}GB 不达最低要求 ${MIN_ROOT_FREE_GB}GB"
+    fi
+    if [[ -n ${inode_used_pct:-} ]]; then
+      if (( 100 - inode_used_pct >= MIN_INODE_FREE_PCT )); then
+        report inode ok "free=$((100 - inode_used_pct))% (>= ${MIN_INODE_FREE_PCT}%)"
+      else
+        report inode FAIL "free=$((100 - inode_used_pct))% (< ${MIN_INODE_FREE_PCT}%)"
+        PREFLIGHT_FAILS=$((PREFLIGHT_FAILS + 1))
+        [[ $DRY_RUN == 1 ]] || sm_fatal 1 "Inode 余量不足 ${MIN_INODE_FREE_PCT}%"
+      fi
+    fi
+  else
+    report disk note "df 不可用（跳过磁盘/Inode 余量检查）"
+  fi
+
+  local drift
+  drift=$(probe_clock_drift || true)
+  if [[ -z ${drift:-} ]]; then
+    report clock note "权威时钟源不可达，跳过偏差检测（离线环境）"
+    return 0
+  fi
+  if [[ $drift -le $CLOCK_MAX_DRIFT_S ]]; then
+    report clock ok "drift=${drift}s (<= ${CLOCK_MAX_DRIFT_S}s)"
+    return 0
+  fi
+  sm_warn "系统时钟偏差 ${drift}s > ${CLOCK_MAX_DRIFT_S}s，触发 NTP 校准"
+  if [[ $DRY_RUN == 1 ]]; then
+    plan "enable systemd-timesyncd（或 chrony）并等待时钟收敛后复测"
+    return 0
+  fi
+  enable_ntp_sync
+  local retry
+  retry=$(probe_clock_drift || echo "$drift")
+  if [[ $retry -gt $CLOCK_MAX_DRIFT_S && $retry -lt 86400 ]]; then
+    sm_warn "首次复测偏差 ${retry}s，等待 10s slewing 后终测"
+    sleep 10
+    retry=$(probe_clock_drift || echo "$drift")
+  fi
+  if [[ $retry -gt $CLOCK_MAX_DRIFT_S ]]; then
+    report clock FAIL "drift=${retry}s（NTP 校准后仍不达标）"
+    sm_fatal 1 "时钟偏差 ${retry}s 无法收敛（expires_at 门禁依赖可信时钟）"
+  fi
+  report clock ok "drift=${retry}s（NTP 校准后达标）"
+}
+
+enable_ntp_sync() {
+  if systemctl list-unit-files 2>/dev/null | grep -q '^systemd-timesyncd.service' \
+     && systemctl enable --now systemd-timesyncd >/dev/null 2>&1; then
+    mark_change "启用 systemd-timesyncd"
+    return 0
+  fi
+  if command -v chronyd >/dev/null 2>&1 && systemctl enable --now chronyd >/dev/null 2>&1; then
+    mark_change "启用 chrony"
+    return 0
+  fi
+  apt-get update -qq >/dev/null 2>&1 || true
+  if apt-get install -y -qq systemd-timesyncd >/dev/null 2>&1 \
+     && systemctl enable --now systemd-timesyncd >/dev/null 2>&1; then
+    mark_change "安装并启用 systemd-timesyncd"
+    return 0
+  fi
+  sm_fatal 1 "无法启用任何 NTP 服务"
+}
+
+probe_clock_drift() { # 与权威 HTTP 时钟实测偏差（秒）；不可达返回非零
+  local hdr remote_epoch local_epoch
+  hdr=$(curl -sI --max-time "$PROBE_TIMEOUT_S" https://api.github.com/ 2>/dev/null \
+        | tr -d '\r' | awk -F': ' 'tolower($1)=="date"{print $2; exit}') || return 1
+  [[ -n $hdr ]] || return 1
+  remote_epoch=$(date -d "$hdr" +%s 2>/dev/null || date -j -f '%a, %d %b %Y %H:%M:%S %Z' "$hdr" +%s 2>/dev/null) || return 1
+  local_epoch=$(date -u +%s)
+  echo $(( remote_epoch > local_epoch ? remote_epoch - local_epoch : local_epoch - remote_epoch ))
+}
+
+# ---------------------------------------------------------------------------
+# Step 2：网络与镜像源治理
+# ---------------------------------------------------------------------------
+
+dns_resolve_ok() {
+  if command -v getent >/dev/null 2>&1; then
+    getent hosts "$1" >/dev/null 2>&1
+  elif command -v dscacheutil >/dev/null 2>&1; then
+    dscacheutil -q host -a name "$1" >/dev/null 2>&1
+  else
+    python3 -c 'import socket,sys; socket.gethostbyname(sys.argv[1])' "$1" >/dev/null 2>&1
+  fi
+}
+
+probe_http() { # probe_http <url> <ok-status-regex>
+  local url=$1 expected=$2 code
+  code=$(curl -so /dev/null -w '%{http_code}' --max-time "$PROBE_TIMEOUT_S" "$url" 2>/dev/null) || code=000
+  [[ $code =~ ^($expected)$ ]]
+}
+
+step_network() {
+  sm_step "2/7 网络与镜像源治理"
+
+  if dns_resolve_ok github.com && dns_resolve_ok api.github.com; then
+    printf 'NET: ok    dns                   github.com / api.github.com 解析正常\n'
+  else
+    sm_warn "检测到 DNS 解析异常（疑似 systemd-resolved stub 故障），尝试修复"
+    if [[ $DRY_RUN == 1 ]]; then
+      plan "修复 /etc/systemd/resolved.conf（DNS 追加公共解析器）并重启 systemd-resolved"
+      return 0
+    fi
+    repair_dns_stub || sm_fatal 1 "DNS 解析修复失败：github.com 仍不可解析（检查 VPC DNS 与安全组）"
+  fi
+
+  local gh_ok reg_ok
+  probe_http https://api.github.com/ '200|301' && gh_ok=1 || gh_ok=0
+  probe_http https://registry-1.docker.io/v2/ '401|200' && reg_ok=1 || reg_ok=0
+  printf 'NET: %-4s  %-20s %s\n' "$([[ $gh_ok == 1 ]] && echo ok || echo FAIL)" "github-api" \
+    "https://api.github.com -> $([[ $gh_ok == 1 ]] && echo 可达 || echo 不可达)"
+  printf 'NET: %-4s  %-20s %s\n' "$([[ $reg_ok == 1 ]] && echo ok || echo FAIL)" "registry" \
+    "https://registry-1.docker.io/v2/ -> $([[ $reg_ok == 1 ]] && echo 可达 || echo 不可达)"
+  if [[ $DRY_RUN == 0 && $gh_ok == 0 ]]; then
+    sm_fatal 1 "GitHub API 不可达（15s 超时）：Deployer 审批链反查将不可用"
+  fi
+
+  if [[ $reg_ok == 1 ]]; then
+    printf 'NET: ok    %-20s 官方 registry 可达，无需镜像源\n' "mirror"
+    return 0
+  fi
+  local usable="" m
+  for m in $DOCKER_MIRRORS; do
+    probe_http "$m/v2/" '200|401|301|302' && usable="$usable $m"
+  done
+  if [[ -z $usable ]]; then
+    printf 'NET: FAIL  %-20s 官方 registry 不可达且候选镜像源全部不可达\n' "mirror"
+    [[ $DRY_RUN == 1 ]] && return 0
+    sm_fatal 1 "容器镜像源全部不可达：无法拉取 ${PG_IMAGE%%@*}"
+  fi
+  if [[ $DRY_RUN == 1 ]]; then
+    plan "合并 /etc/docker/daemon.json registry-mirrors：${usable# }（保留既有全部键值）"
+    plan "如在运行 docker 则重启以使镜像源生效"
+    return 0
+  fi
+  merge_docker_mirrors "$usable" \
+    || sm_fatal 1 "daemon.json 镜像源合并失败"
+}
+
+repair_dns_stub() {
+  local conf=/etc/systemd/resolved.conf
+  if [[ -f $conf ]] && ! grep -qE '^DNS=' "$conf"; then
+    printf '\n[Resolve]\nDNS=223.5.5.5 119.29.29.29 1.1.1.1\n' >> "$conf"
+    mark_change "resolved.conf 追加公共 DNS"
+  fi
+  if systemctl restart systemd-resolved 2>/dev/null; then
+    mark_change "重启 systemd-resolved（DNS stub 修复）"
+  else
+    sm_err "systemd-resolved 重启失败（服务可能未装）"
+    return 1
+  fi
+  sleep 2
+  dns_resolve_ok github.com
+}
+
+merge_docker_mirrors() { # merge_docker_mirrors " mirror1 mirror2"：exit 0=已合并 3=已存在零变更
+  local mirrors=$1
+  mkdir -p /etc/docker
+  local rc=0
+  python3 - "$mirrors" <<'PYEOF' || rc=$?
+import json, os, sys
+path = "/etc/docker/daemon.json"
+mirrors = [m for m in sys.argv[1].split() if m]
+cfg = {}
+if os.path.exists(path):
+    with open(path) as f:
+        content = f.read().strip()
+    if content:                      # 安全合并：保留已有其他键值
+        cfg = json.loads(content)
+existing = cfg.get("registry-mirrors", [])
+merged = existing + [m for m in mirrors if m not in existing]
+if merged == existing:
+    sys.exit(3)                      # 零变更
+cfg["registry-mirrors"] = merged
+tmp = path + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(cfg, f, indent=2, ensure_ascii=False)
+    f.write("\n")
+os.chmod(tmp, 0o644)
+os.replace(tmp, path)
+sys.exit(0)
+PYEOF
+  if [[ $rc == 0 ]]; then
+    mark_change "daemon.json 已合并镜像源：${mirrors# }"
+    if systemctl is-active --quiet docker 2>/dev/null; then
+      systemctl restart docker || sm_fatal 1 "docker 重启失败（daemon.json 镜像源需要重启生效）"
+      mark_change "重启 docker 使镜像源生效"
+    fi
+    return 0
+  elif [[ $rc == 3 ]]; then
+    sm_info "daemon.json 镜像源已存在，零变更"
+    return 0
+  fi
+  return 1
+}
+
+# ---------------------------------------------------------------------------
+# Step 3：组件幂等安装
+# ---------------------------------------------------------------------------
+step_components() {
+  sm_step "3/7 组件安装（幂等：已达标即跳过）"
+  install_component python3 command -v python3
+  install_component age command -v age
+  install_component rclone command -v rclone
+  install_component docker-ce docker_version_ok
+  install_component caddy caddy_version_ok
+}
+
+install_component() { # install_component <pkg-label> <check-cmd...>
+  local label=$1; shift
+  if "$@" >/dev/null 2>&1; then
+    printf 'COMPONENT: keep   %-12s 已安装且版本达标\n' "$label"
+    return 0
+  fi
+  if [[ $DRY_RUN == 1 ]]; then
+    plan "安装/升级组件 $label"
+    return 0
+  fi
+  sm_info "安装组件：$label"
+  case "$label" in
+    python3|age|rclone)
+      apt-get update -qq
+      apt-get install -y -qq "$label" || sm_fatal 1 "组件 $label 安装失败"
+      ;;
+    docker-ce)
+      install -d -m 0755 /etc/apt/keyrings
+      curl -fsSL --max-time "$PROBE_TIMEOUT_S" https://download.docker.com/linux/ubuntu/gpg \
+        -o /etc/apt/keyrings/docker.asc || sm_fatal 2 "下载 Docker 官方 GPG 密钥失败"
+      chmod a+r /etc/apt/keyrings/docker.asc
+      printf '%s\n' \
+        "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" \
+        > /etc/apt/sources.list.d/docker.list
+      mark_change "添加 docker-ce apt 源"
+      apt-get update -qq
+      apt-get install -y -qq docker-ce || sm_fatal 1 "docker-ce 安装失败"
+      systemctl enable --now docker || sm_fatal 1 "docker 服务启动失败"
+      ;;
+    caddy)
+      install -d -m 0755 /etc/apt/keyrings
+      curl -fsSL --max-time "$PROBE_TIMEOUT_S" https://dl.cloudsmith.io/public/caddy/stable/gpg.key \
+        -o /etc/apt/keyrings/caddy.asc || sm_fatal 2 "下载 Caddy 仓库密钥失败"
+      printf '%s\n' \
+        "deb [signed-by=/etc/apt/keyrings/caddy.asc] https://dl.cloudsmith.io/public/caddy/stable any-version main" \
+        > /etc/apt/sources.list.d/caddy-stable.list
+      mark_change "添加 Caddy apt 源"
+      apt-get update -qq
+      apt-get install -y -qq caddy || sm_fatal 1 "Caddy 安装失败"
+      ;;
+    *)
+      sm_fatal 2 "未知组件：$label"
+      ;;
+  esac
+  mark_change "安装组件 $label"
+}
+
+docker_version_ok() {
+  command -v docker >/dev/null 2>&1 || return 1
+  docker info >/dev/null 2>&1 || return 1
+  docker compose version 2>/dev/null | grep -q 'v2\.' || return 1
+}
+
+caddy_version_ok() {
+  local ver major minor
+  ver=$(caddy version 2>/dev/null | head -1) || return 1
+  ver=${ver%% *}
+  major=${ver%%.*}; minor=${ver#*.}; minor=${minor%%.*}
+  [[ $major =~ ^[0-9]+$ && $minor =~ ^[0-9]+$ ]] || return 1
+  (( major > 2 || (major == 2 && minor >= 8) ))
+}
+
+# ---------------------------------------------------------------------------
+# Step 4：目录、脚手架与三权分立秘密
+# ---------------------------------------------------------------------------
+step_dirs_secrets() {
+  sm_step "4/7 目录、脚手架与三权分立秘密"
+
+  ensure_dir "$OPT_DIR" 0755
+  ensure_dir "$OPT_DIR/templates" 0755
+  ensure_dir "$SCRIPTS_INSTALL_DIR" 0755
+  ensure_dir "$ETC_DIR" 0755
+  ensure_dir "$ETC_DIR/config" 0755
+  ensure_dir "$SECRETS_DIR" 0700
+  ensure_dir "$STATE_DIR" 0700
+  ensure_dir "$STATE_DIR/alerts-undelivered" 0700
+  ensure_dir "$BACKUP_ROOT" 0700
+  ensure_dir "$BACKUP_ROOT/last" 0700
+
+  if [[ ! -f $ETC_DIR/profile.conf ]]; then
+    if [[ $DRY_RUN == 1 ]]; then
+      plan "写入 $ETC_DIR/profile.conf（tls_mode=http, cors_mode=allowlist）"
+    else
+      printf 'tls_mode=http\ncors_mode=allowlist\n' > "$ETC_DIR/profile.conf"
+      chmod 0644 "$ETC_DIR/profile.conf"
+      mark_change "写入 $ETC_DIR/profile.conf"
+    fi
+  fi
+
+  if [[ ! -f $ETC_DIR/host-policy.json ]]; then
+    if [[ $DRY_RUN == 1 ]]; then
+      plan "写入 $ETC_DIR/host-policy.json 零值脚手架（Deployer Fail-Closed 直至人工固化）"
+    else
+      cat > "$ETC_DIR/host-policy.json" <<'EOF'
+{
+  "_comment": "bootstrap 脚手架：全部为零值/空清单；Deployer 将拒绝任何 manifest 直至基础设施管理员按 student-ops/AGENTS.md 固化真实值。",
+  "app_repo_id": 0,
+  "ops_repo_id": 0,
+  "release_workflow_id": 0,
+  "image_registry_prefixes": [],
+  "allowed_config_revisions": [],
+  "trusted_script_sha256": {}
+}
+EOF
+      chmod 0644 "$ETC_DIR/host-policy.json"
+      mark_change "写入 $ETC_DIR/host-policy.json 零值脚手架"
+      sm_warn "host-policy.json 为零值脚手架：须人工固化真实 repo_id / 镜像仓库前缀 / config_revision 清单"
+    fi
+  fi
+
+  if [[ ! -f $ETC_DIR/backup.env ]]; then
+    if [[ $DRY_RUN == 1 ]]; then
+      plan "写入 $ETC_DIR/backup.env 脚手架（BACKUP_REMOTE / BACKUP_AGE_RECIPIENT 待配置）"
+    else
+      {
+        printf '# 异地备份参数（backup-db.sh / restore-verify.sh 读取；未配置键将导致备份 Fail-Closed 退出）\n'
+        printf 'BACKUP_REMOTE=\n'
+        printf 'BACKUP_AGE_RECIPIENT=\n'
+        printf 'RETENTION_DAYS=14\n'
+        printf 'PG_IMAGE=%s\n' "$PG_IMAGE"
+      } > "$ETC_DIR/backup.env"
+      chmod 0644 "$ETC_DIR/backup.env"
+      mark_change "写入 $ETC_DIR/backup.env 脚手架"
+      sm_warn "backup.env 未配置：定时备份将在管理员填充前显式失败并告警（Fail-Closed）"
+    fi
+  fi
+
+  ensure_secret db_app_password       "10001:10001" 0400
+  ensure_secret db_migrator_password  "10001:10001" 0400
+  ensure_secret db_backup_password    "root:root"  0400
+  ensure_secret db_postgres_admin     "root:root"  0400
+
+  local tmpl_src="$SELF_DIR/../student-ops/templates" f found=0
+  if [[ -d $tmpl_src ]]; then
+    for f in "$tmpl_src"/*; do
+      if [[ -f $f && $(basename "$f") != .gitkeep ]]; then found=1; fi
+    done
+  fi
+  if [[ $found == 1 ]]; then
+    for f in "$tmpl_src"/*; do
+      [[ -f $f && $(basename "$f") != .gitkeep ]] \
+        && write_file_if_changed "$OPT_DIR/templates/$(basename "$f")" 0444 "$f"
+    done
+  else
+    printf 'TEMPLATE: note  student-ops/templates 未随 checkout 提供；管理员按需安装至 %s/templates（0444 root:root）\n' "$OPT_DIR"
+  fi
+
+  local s
+  for s in backup-db.sh restore-verify.sh lib/common.sh; do
+    [[ -f $SELF_DIR/$s ]] || continue
+    local mode=0755
+    [[ $s == lib/* ]] && mode=0644
+    write_file_if_changed "$SCRIPTS_INSTALL_DIR/$s" "$mode" "$SELF_DIR/$s"
+  done
+}
+
+ensure_secret() { # ensure_secret <filename> <owner> <perms>：存在即保持，绝不轮换/打印
+  local name=$1 owner=$2 perms=$3
+  local path="$SECRETS_DIR/$name"
+  if [[ $DRY_RUN == 1 ]]; then
+    if [[ -s $path ]]; then
+      printf 'SECRET: keep   %-28s 已存在，保持不变\n' "$name"
+    else
+      plan "生成密码学随机秘密 $path ($perms $owner)"
+    fi
+    return 0
+  fi
+  if [[ -s $path ]]; then
+    chmod "$perms" "$path"; chown "$owner" "$path"
+    return 0
+  fi
+  local tmp="$path.tmp.$$"
+  sm_rand_secret > "$tmp"
+  chmod "$perms" "$tmp"; chown "$owner" "$tmp"
+  mv -f "$tmp" "$path"
+  mark_change "生成秘密 $path ($perms $owner)"
+}
+
+# ---------------------------------------------------------------------------
+# Step 5：内部网络 + PostgreSQL 16 容器 + 三权分立账号
+# ---------------------------------------------------------------------------
+step_database() {
+  sm_step "5/7 内部网络 + PostgreSQL 16 + 三权分立账号"
+
+  if [[ $DRY_RUN == 1 ]]; then
+    if docker network inspect "$DB_NETWORK" >/dev/null 2>&1; then
+      printf 'DB: ok    %-20s 内部网络 %s 已存在\n' "network" "$DB_NETWORK"
+    else
+      plan "docker network create ${DB_NETWORK}（供 app 槽位与 postgres 内部互联，零公网端口）"
+    fi
+    if docker_ps_exists "$DB_CONTAINER"; then
+      printf 'DB: ok    %-20s PostgreSQL 容器 %s 已存在\n' "container" "$DB_CONTAINER"
+    else
+      plan "docker run -d --name $DB_CONTAINER --network $DB_NETWORK -v ${DB_VOLUME} ${PG_IMAGE}（不发布任何端口）"
+    fi
+    plan "幂等初始化 app_rw / app_migrator / app_backup（显式 REVOKE CREATE ON SCHEMA public）"
+    return 0
+  fi
+
+  if ! docker network inspect "$DB_NETWORK" >/dev/null 2>&1; then
+    docker network create "$DB_NETWORK" || sm_fatal 1 "内部网络 $DB_NETWORK 创建失败"
+    mark_change "创建内部网络 $DB_NETWORK"
+  fi
+  if ! docker volume inspect "$DB_VOLUME" >/dev/null 2>&1; then
+    docker volume create "$DB_VOLUME" >/dev/null || sm_fatal 1 "数据卷 $DB_VOLUME 创建失败"
+    mark_change "创建数据卷 $DB_VOLUME"
+  fi
+  if ! docker_ps_exists "$DB_CONTAINER"; then
+    docker run -d --name "$DB_CONTAINER" \
+      --restart unless-stopped \
+      --network "$DB_NETWORK" \
+      --health-cmd "pg_isready -U postgres -d ${DB_NAME}" \
+      --health-interval 5s --health-timeout 3s --health-retries 30 \
+      -e POSTGRES_DB="$DB_NAME" \
+      -e POSTGRES_USER=postgres \
+      -e POSTGRES_PASSWORD_FILE=/run/secrets/db_postgres_admin \
+      -v "$DB_VOLUME:/var/lib/postgresql/data" \
+      -v "$SECRETS_DIR/db_postgres_admin:/run/secrets/db_postgres_admin:ro" \
+      --log-driver local --log-opt max-size=10m --log-opt max-file=3 \
+      "$PG_IMAGE" >/dev/null || sm_fatal 1 "PostgreSQL 16 容器启动失败"
+    mark_change "启动 PostgreSQL 容器 ${DB_CONTAINER}（网络 ${DB_NETWORK}，零发布端口）"
+  fi
+  wait_pg_ready "$DB_CONTAINER" || sm_fatal 1 "PostgreSQL 未在 240s 内就绪（docker logs ${DB_CONTAINER}）"
+
+  local published
+  published=$(docker inspect -f '{{with .HostConfig.PortBindings}}{{range $p, $b := .}}{{range $b}}{{.HostIp}}:{{.HostPort}} {{end}}{{end}}{{end}}' "$DB_CONTAINER")
+  [[ -z ${published// /} ]] || sm_fatal 1 "PostgreSQL 容器出现宿主端口绑定：${published}（数据库严禁公网可达）"
+
+  local rw_pw mig_pw bak_pw admin_pw
+  rw_pw=$(cat "$SECRETS_DIR/db_app_password")       || sm_fatal 1 "db_app_password 不可读"
+  mig_pw=$(cat "$SECRETS_DIR/db_migrator_password") || sm_fatal 1 "db_migrator_password 不可读"
+  bak_pw=$(cat "$SECRETS_DIR/db_backup_password")   || sm_fatal 1 "db_backup_password 不可读"
+  admin_pw=$(cat "$SECRETS_DIR/db_postgres_admin")  || sm_fatal 1 "db_postgres_admin 不可读"
+  local rw_sq mig_sq bak_sq admin_sq
+  rw_sq=$(sm_sql_literal "$rw_pw")
+  mig_sq=$(sm_sql_literal "$mig_pw")
+  bak_sq=$(sm_sql_literal "$bak_pw")
+  admin_sq=$(sm_sql_literal "$admin_pw")
+
+  docker exec -i "$DB_CONTAINER" psql -U postgres -d "$DB_NAME" -X -v ON_ERROR_STOP=1 >/dev/null <<SQL \
+    || sm_fatal 1 "三权分立账号 SQL 执行失败"
+-- 幂等创建 + 口令收敛（口令经 stdin 注入；ALTER ROLE 始终重申，保证与 secrets 目录一致）
+DO \$do\$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_rw') THEN
+    CREATE ROLE app_rw LOGIN;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_migrator') THEN
+    CREATE ROLE app_migrator LOGIN;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_backup') THEN
+    CREATE ROLE app_backup LOGIN;
+  END IF;
+END \$do\$;
+
+ALTER ROLE postgres     WITH LOGIN PASSWORD $admin_sq;
+ALTER ROLE app_rw       WITH LOGIN PASSWORD $rw_sq;
+ALTER ROLE app_migrator WITH LOGIN PASSWORD $mig_sq;
+ALTER ROLE app_backup   WITH LOGIN PASSWORD $bak_sq;
+
+-- app_migrator：目标 schema DDL 与 schema_migrations 维护权（PG15+ 默认收回 public.CREATE）
+GRANT USAGE, CREATE ON SCHEMA public TO app_migrator;
+
+-- app_rw：仅业务表 DML；显式剥离 schema 级 CREATE（DATA02 权限基线）；序列 USAGE 供 IDENTITY 写入
+GRANT USAGE ON SCHEMA public TO app_rw, app_backup;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC, app_rw;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO app_rw;
+GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO app_rw;
+ALTER DEFAULT PRIVILEGES FOR ROLE app_migrator IN SCHEMA public
+  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO app_rw;
+ALTER DEFAULT PRIVILEGES FOR ROLE app_migrator IN SCHEMA public
+  GRANT USAGE ON SEQUENCES TO app_rw;
+ALTER DEFAULT PRIVILEGES FOR ROLE app_migrator IN SCHEMA public
+  GRANT SELECT ON TABLES TO app_backup;
+
+-- app_backup：一致性只读备份基线
+GRANT pg_read_all_data TO app_backup;
+SQL
+  mark_change "三权分立账号已收敛（app_rw / app_migrator / app_backup）"
+}
+
+docker_ps_exists() {
+  docker ps -a --format '{{.Names}}' 2>/dev/null | grep -Fxq "$1"
+}
+
+wait_pg_ready() {
+  local i=0
+  while [[ $i -lt 240 ]]; do
+    if docker exec "$1" pg_isready -U postgres -d "$DB_NAME" -t 3 >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 2; i=$((i + 2))
+  done
+  return 1
+}
+
+# ---------------------------------------------------------------------------
+# Step 6：systemd 守护注册
+# ---------------------------------------------------------------------------
+step_timers() {
+  sm_step "6/7 守护与定时器注册"
+
+  local tmpd units_d=/etc/systemd/system
+  tmpd=$(mktemp -d)
+
+  cat > "$tmpd/student-deployer.service" <<EOF
+# 由 scripts/bootstrap.sh 生成（幂等）
+[Unit]
+Description=Shipmate student-app Deployer (git pull 蓝绿切流)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=${DEPLOYER_BIN} apply
+User=root
+Nice=5
+EOF
+  cat > "$tmpd/student-deployer.timer" <<'EOF'
+# 由 scripts/bootstrap.sh 生成（幂等）：轮询间隔 30-60s 抖动窗口
+[Unit]
+Description=Deployer 定时轮询（30-60s）
+
+[Timer]
+OnBootSec=90s
+OnUnitActiveSec=45s
+RandomizedDelaySec=15s
+AccuracySec=5s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+  cat > "$tmpd/student-backup.service" <<EOF
+# 由 scripts/bootstrap.sh 生成（幂等）
+[Unit]
+Description=Shipmate production database encrypted backup (app_backup + age)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=${SCRIPTS_INSTALL_DIR}/backup-db.sh
+User=root
+Nice=10
+IOSchedulingClass=idle
+EOF
+  cat > "$tmpd/student-backup.timer" <<'EOF'
+# 由 scripts/bootstrap.sh 生成（幂等）：每日定时异地加密备份
+[Unit]
+Description=每日异地加密备份定时器
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
+  local u changed_any=0
+  for u in student-deployer.service student-deployer.timer student-backup.service student-backup.timer; do
+    if [[ $DRY_RUN == 1 ]]; then
+      if [[ ! -f $units_d/$u ]] || ! cmp -s "$tmpd/$u" "$units_d/$u"; then
+        plan "install $units_d/$u"
+      fi
+      continue
+    fi
+    if [[ -f $units_d/$u ]] && cmp -s "$tmpd/$u" "$units_d/$u"; then continue; fi
+    install -m 0644 "$tmpd/$u" "$units_d/$u"
+    mark_change "安装 systemd 单元 $u"
+    changed_any=1
+  done
+
+  if [[ $DRY_RUN == 1 ]]; then
+    plan "systemctl daemon-reload"
+    plan "systemctl enable --now student-deployer.timer student-backup.timer"
+    if [[ -x $DEPLOYER_BIN ]]; then printf 'UNIT: ok    %-18s %s\n' "deployer-bin" "$DEPLOYER_BIN"
+    else printf 'UNIT: note  %-18s %s 尚未安装；timer 启用后首轮运行会失败并告警，须管理员安装二进制\n' "deployer-bin" "$DEPLOYER_BIN"; fi
+    if [[ -x $NOTIFIER_BIN ]]; then printf 'UNIT: ok    %-18s %s\n' "notifier-bin" "$NOTIFIER_BIN"
+    else printf 'UNIT: note  %-18s %s 尚未安装；独立告警走 alerts-undelivered 落盘兜底\n' "notifier-bin" "$NOTIFIER_BIN"; fi
+    rm -rf "$tmpd"
+    return 0
+  fi
+
+  [[ $changed_any == 1 ]] && { systemctl daemon-reload; mark_change "systemctl daemon-reload"; }
+  systemctl enable --now student-deployer.timer student-backup.timer \
+    || { rm -rf "$tmpd"; sm_fatal 1 "systemd timer 启用失败"; }
+  mark_change "启用 student-deployer.timer 与 student-backup.timer"
+  rm -rf "$tmpd"
+
+  [[ -x $DEPLOYER_BIN ]] || sm_warn "Deployer 二进制缺失：${DEPLOYER_BIN}（管理员安装后无须重跑 bootstrap）"
+  [[ -x $NOTIFIER_BIN ]] || sm_warn "notifier 二进制缺失：${NOTIFIER_BIN}（告警走落盘兜底）"
+}
+
+# ---------------------------------------------------------------------------
+# Step 7：防火墙与端口暴露审计
+# ---------------------------------------------------------------------------
+step_firewall() {
+  sm_step "7/7 防火墙与端口暴露审计"
+
+  if [[ $DRY_RUN == 1 ]]; then
+    if command -v ss >/dev/null 2>&1; then
+      audit_public_listeners
+    else
+      printf 'AUDIT: note  ss 不可用（非 Linux 宿主：跳过监听端口审计；正式执行必检）\n'
+    fi
+    if command -v ufw >/dev/null 2>&1; then
+      plan "ufw：放行 ${ADMIN_SSH_PORTS}/tcp（limit）、80/tcp、443/tcp 并确保启用"
+    else
+      printf 'AUDIT: note  ufw 不可用（依赖云安全组；正式执行将单独报告）\n'
+    fi
+    return 0
+  fi
+
+  local violations
+  violations=$(audit_public_listeners)
+  if [[ -n $violations ]]; then
+    printf '%s\n' "$violations"
+    sm_fatal 1 "存在超额公网监听端口（仅允许 80/443/${ADMIN_SSH_PORTS}）"
+  fi
+  printf 'PORT-SCAN: ok    公网监听端口满足白名单（80/443/%s）：数据库与 18080/18081 未公网暴露\n' "$ADMIN_SSH_PORTS"
+
+  if command -v ufw >/dev/null 2>&1; then
+    ensure_ufw_rules
+    ensure_docker_user_audit
+  else
+    printf 'UFW: note  宿主未安装 ufw：依赖云安全组实现仅 80/443/SSH 对外\n'
+  fi
+}
+
+ensure_ufw_rules() {
+  local p
+  IFS=',' read -ra ADMIN_PORTS_A <<< "$ADMIN_SSH_PORTS"
+  for p in "${ADMIN_PORTS_A[@]}"; do
+    if ! ufw status | grep -Eq "^${p}[[:space:]]+/tcp.*LIMIT"; then
+      ufw limit "$p/tcp" >/dev/null || sm_fatal 1 "ufw limit ${p}/tcp 失败"
+      mark_change "ufw limit $p/tcp（受限管理 SSH）"
+    fi
+  done
+  if ! ufw status | grep -Eq '^80[[:space:]]+/tcp'; then
+    ufw allow 80/tcp >/dev/null || sm_fatal 1 "ufw allow 80/tcp 失败"
+    mark_change "ufw allow 80/tcp"
+  fi
+  if ! ufw status | grep -Eq '^443[[:space:]]+/tcp'; then
+    ufw allow 443/tcp >/dev/null || sm_fatal 1 "ufw allow 443/tcp 失败"
+    mark_change "ufw allow 443/tcp"
+  fi
+  if [[ $ENABLE_UFW == 1 ]]; then
+    if ! ufw status | grep -q 'Status: active'; then
+      ufw --force enable >/dev/null || sm_fatal 1 "ufw enable 失败"
+      mark_change "ufw enable（放行集就绪后启用）"
+    fi
+    ufw status verbose | head -8 | sed 's/^/UFW: /'
+  else
+    printf 'UFW: note  ENABLE_UFW=0：依赖云安全组放行边界，未启用主机 ufw\n'
+  fi
+}
+
+ensure_docker_user_audit() {
+  local out
+  out=$(iptables -S DOCKER-USER 2>/dev/null) || { printf 'DOCKER-USER: note 链不存在（无发布端口场景正常）\n'; return 0; }
+  printf '%s\n' "$out" | sed 's/^/DOCKER-USER: /'
+  if printf '%s\n' "$out" | grep -qE -- '--dport (5432|18080|18081)'; then
+    sm_fatal 1 "DOCKER-USER 链存在数据库/槽位端口规则（5432/18080/18081 严禁公网可达）"
+  fi
+}
+
+audit_public_listeners() { # 审计非环回监听端口：白名单 80/443/受限管理 SSH；违规行输出 stdout
+  local admin_ports="$ADMIN_SSH_PORTS"
+  local raw line port allowed p violations=0
+  raw=$(ss -H -lnt 2>/dev/null | awk '{print $4}')
+  while IFS= read -r line; do
+    [[ -n $line ]] || continue
+    case "$line" in
+      127.0.0.1:*|\[::1\]:*|::1:*|localhost:*) continue ;;   # 环回监听（含槽位 127.0.0.1:18080/18081）
+    esac
+    port=${line##*:}
+    port=${port%%[!0-9]*}
+    [[ $port =~ ^[0-9]+$ ]] || continue
+    allowed=0
+    for p in 80 443 $admin_ports; do
+      [[ $port == "$p" ]] && allowed=1
+    done
+    if [[ $allowed == 0 ]]; then
+      printf 'PORT-SCAN: FAIL  %-14s 非环回监听且不在白名单（80/443/受限 SSH 之外）\n' "$line"
+      violations=$((violations + 1))
+    fi
+  done <<LISTEN_END
+$raw
+LISTEN_END
+  if [[ $violations == 0 ]]; then
+    printf 'PORT-SCAN: ok    非环回监听端口均在白名单（80/443/%s）；数据库与 18080/18081 未公网暴露\n' "$admin_ports"
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# 主流程
+# ---------------------------------------------------------------------------
+main() {
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --dry-run) DRY_RUN=1 ;;
+      -h|--help) sed -n '2,42p' "$0" | sed 's/^#\{1\}//'; exit 0 ;;
+      *) sm_fatal 2 "未知参数：${arg}（支持 --dry-run）" ;;
+    esac
+  done
+
+  if [[ $DRY_RUN == 1 ]]; then
+    printf '=== bootstrap dry-run plan @ %s (host: %s) ===\n' "$(sm_iso_now)" "$(uname -srm)"
+  else
+    sm_info "bootstrap 正式执行 @ $(sm_iso_now)"
+  fi
+
+  step_preflight
+  step_network
+  step_components
+  step_dirs_secrets
+  step_database
+  step_timers
+  step_firewall
+
+  if [[ $DRY_RUN == 1 ]]; then
+    printf '=== DRY-RUN: 计划完成（零写入副作用）；预检未达标项=%d ===\n' "$PREFLIGHT_FAILS"
+    exit 0
+  fi
+  printf 'BOOTSTRAP: ok 全部步骤收敛（host=%s changes=%d；重复执行幂等，changes 应为 0）\n' "$(hostname)" "$CHANGES"
+  exit 0
+}
+
+main "$@"
