@@ -69,18 +69,48 @@ const (
 )
 
 type Journal struct {
-	SchemaVersion      int    `json:"schema_version"`
-	InProgress         bool   `json:"in_progress"`
-	ReleaseID          string `json:"release_id"`
-	Generation         int64  `json:"generation"`
-	ManifestHash       string `json:"manifest_hash"`
-	Phase              string `json:"phase"`         // PhaseValidated..PhaseCommitted
-	PreviousSlot       string `json:"previous_slot"` // blue|green
-	TargetSlot         string `json:"target_slot"`   // blue|green
-	TargetImage        string `json:"target_image"`
-	MigrationMode      string `json:"migration_mode"` // none|expand
-	MigrationCompleted bool   `json:"migration_completed"`
-	UpdatedAt          string `json:"updated_at"`
+	SchemaVersion          int    `json:"schema_version"`
+	InProgress             bool   `json:"in_progress"`
+	ReleaseID              string `json:"release_id"`
+	Generation             int64  `json:"generation"`
+	ManifestHash           string `json:"manifest_hash"`
+	Phase                  string `json:"phase"`         // PhaseValidated..PhaseCommitted
+	PreviousSlot           string `json:"previous_slot"` // blue|green
+	TargetSlot             string `json:"target_slot"`   // blue|green
+	TargetImage            string `json:"target_image"`
+	TargetSourceSHA        string `json:"target_source_sha"` // Switching 收敛时与 /version 比对的源提交
+	MigrationMode          string `json:"migration_mode"`    // none|expand
+	MigrationTargetVersion int    `json:"migration_target_version"`
+	MigrationCompleted     bool   `json:"migration_completed"`
+	MigrationExitCode      int    `json:"migration_exit_code"` // 0 或 student-app migrate 的 41–44
+	UpdatedAt              string `json:"updated_at"`
+}
+
+// DeployerState 是 Deployer 状态 state.json（active/previous 双版本记账、
+// 单调 generation、失败隔离列表与人工冻结标志）。
+// 首版部署无 previous 槽位，因此槽位字段允许空串。
+type DeployerState struct {
+	SchemaVersion            int      `json:"schema_version"`
+	ActiveSlot               string   `json:"active_slot"`
+	ActiveReleaseID          string   `json:"active_release_id"`
+	ActiveManifestHash       string   `json:"active_manifest_hash"`
+	ActiveImage              string   `json:"active_image"`
+	ActiveSourceSHA          string   `json:"active_source_sha"`
+	ActiveGeneration         int64    `json:"active_generation"`
+	PreviousSlot             string   `json:"previous_slot"`
+	PreviousReleaseID        string   `json:"previous_release_id"`
+	PreviousManifestHash     string   `json:"previous_manifest_hash"`
+	PreviousImage            string   `json:"previous_image"`
+	PreviousSourceSHA        string   `json:"previous_source_sha"`
+	PreviousGeneration       int64    `json:"previous_generation"`
+	AppliedSchemaVersion     int      `json:"applied_schema_version"`
+	LastSuccessfulGeneration int64    `json:"last_successful_generation"`
+	LastETag                 string   `json:"last_etag"`
+	LastPolledReleaseID      string   `json:"last_polled_release_id"`
+	FailedReleaseIDs         []string `json:"failed_release_ids"`
+	ManualRequired           bool     `json:"manual_required"`
+	ManualRequiredReason     string   `json:"manual_required_reason"`
+	UpdatedAt                string   `json:"updated_at"`
 }
 
 // MCPRepoReadInput 是 repo.read 工具入参（服务端固定仓库与 base_sha）。

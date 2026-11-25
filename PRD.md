@@ -311,13 +311,49 @@ flowchart LR
   "previous_slot": "blue",
   "target_slot": "green",
   "target_image": "ghcr.io/shipmate-demo/student-app@sha256:4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a",
+  "target_source_sha": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
   "migration_mode": "expand",
+  "migration_target_version": 2,
   "migration_completed": true,
+  "migration_exit_code": 0,
   "updated_at": "2026-11-25T10:15:27Z"
 }
 ```
 
 - `phase` 枚举固定为：`Validated` | `Prepared` | `Migrating` | `CandidateReady` | `Switching` | `Switched` | `RollingBack` | `Committed`。
+- `previous_slot` 在首版部署时为空串（无历史槽位）。
+- `target_source_sha`、`migration_target_version`、`migration_exit_code` 是 `SIGKILL` 后 `Reconcile()` 的本地裁断锚点：进程重启时不重新拉取远端 `manifest.json`，直接按 WAL 记录的 `target_source_sha` 比对 `/version`、按 `migration_completed` 与 `migration_exit_code`（`0` 或 `41–44`）判定是否复跑迁移或直接隔离该 `release_id`。
+
+### 8.5 部署器状态 `state.json`（双版本记账与失败隔离）
+
+```json
+{
+  "schema_version": 1,
+  "active_slot": "green",
+  "active_release_id": "prod-129845102-1",
+  "active_manifest_hash": "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4",
+  "active_image": "ghcr.io/shipmate-demo/student-app@sha256:4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a",
+  "active_source_sha": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+  "active_generation": 18,
+  "previous_slot": "blue",
+  "previous_release_id": "prod-129845101-1",
+  "previous_manifest_hash": "1b4f0e9851971998e732078544c96b36b7013d5f8d2e7a9d3c5d1c9a4f7e2b60",
+  "previous_image": "ghcr.io/shipmate-demo/student-app@sha256:4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a",
+  "previous_source_sha": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+  "previous_generation": 17,
+  "applied_schema_version": 2,
+  "last_successful_generation": 18,
+  "last_etag": "W/\"abc123\"",
+  "last_polled_release_id": "prod-129845102-1",
+  "failed_release_ids": [],
+  "manual_required": false,
+  "manual_required_reason": "",
+  "updated_at": "2026-11-25T10:16:02Z"
+}
+```
+
+- `failed_release_ids` 最多保留 256 条（超出淘汰最早条目），命中的 `release_id` 不再重试；`manual_required=true` 冻结自动轮询变更，仅 `deployer apply --force` 解除。
+- Schema 注册名分别为 `journal` 与 `deployer.state`，均 `additionalProperties: false`，写入与读取统一经 `internal/schema` 严格解码。
 
 ### 8.4 分步事件流 `deploy-events.jsonl`
 

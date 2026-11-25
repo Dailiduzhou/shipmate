@@ -8,6 +8,7 @@ var embeddedSchemas = map[string]string{
 	NameCandidate:       schemaCandidate,
 	NameRequestsProd:    schemaRequestsProd,
 	NameJournal:         schemaJournal,
+	NameDeployerState:   schemaDeployerState,
 	NameDeployEvent:     schemaDeployEvent,
 	NameMCPRepoRead:     schemaMCPRepoRead,
 	NameMCPSandboxBuild: schemaMCPSandboxBuild,
@@ -169,12 +170,57 @@ const schemaJournal = `{
       "Validated", "Prepared", "Migrating", "CandidateReady",
       "Switching", "Switched", "RollingBack", "Committed"
     ] },
-    "previous_slot": { "enum": ["blue", "green"] },
+    "previous_slot": { "enum": ["", "blue", "green"] },
     "target_slot": { "enum": ["blue", "green"] },
     "target_image": { "$ref": "#/$defs/image_digest_ref" },
+    "target_source_sha": { "type": "string", "pattern": "^([0-9a-f]{40})?$" },
     "migration_mode": { "$ref": "#/$defs/migration_mode" },
+    "migration_target_version": { "type": "integer", "minimum": 0 },
     "migration_completed": { "type": "boolean" },
+    "migration_exit_code": { "enum": [0, 41, 42, 43, 44] },
     "updated_at": { "$ref": "#/$defs/utc_timestamp" }
+  }
+}`
+
+// schemaDeployerState Deployer 状态 state.json：active/previous 双版本记账、
+// 单调 generation、失败隔离列表与人工冻结标志。首版部署无 previous 槽位，
+// 因此 active_slot/previous_slot 允许空串。
+const schemaDeployerState = `{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.shipmate.dev/v1/deployer-state.json",
+  "title": "Deployer state (state.json)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version", "last_successful_generation", "failed_release_ids",
+    "manual_required", "updated_at"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "active_slot": { "enum": ["", "blue", "green"] },
+    "active_release_id": { "type": "string" },
+    "active_manifest_hash": { "type": "string" },
+    "active_image": { "type": "string" },
+    "active_source_sha": { "type": "string" },
+    "active_generation": { "type": "integer", "minimum": 0 },
+    "previous_slot": { "enum": ["", "blue", "green"] },
+    "previous_release_id": { "type": "string" },
+    "previous_manifest_hash": { "type": "string" },
+    "previous_image": { "type": "string" },
+    "previous_source_sha": { "type": "string" },
+    "previous_generation": { "type": "integer", "minimum": 0 },
+    "applied_schema_version": { "type": "integer", "minimum": 0 },
+    "last_successful_generation": { "type": "integer", "minimum": 0 },
+    "last_etag": { "type": "string" },
+    "last_polled_release_id": { "type": "string" },
+    "failed_release_ids": {
+      "type": "array",
+      "maxItems": 256,
+      "items": { "type": "string" }
+    },
+    "manual_required": { "type": "boolean" },
+    "manual_required_reason": { "type": "string" },
+    "updated_at": { "type": "string", "minLength": 10 }
   }
 }`
 

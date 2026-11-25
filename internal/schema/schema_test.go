@@ -243,6 +243,72 @@ func TestValidateJournalAndCandidateFixture(t *testing.T) {
 		t.Fatalf("unknown journal phase must be rejected, got %v", err)
 	}
 
+	// 首版部署无 previous 槽位，并携带 Switching 收敛与迁移退出码绑定。
+	firstDeploy := `{
+  "schema_version": 1,
+  "in_progress": true,
+  "release_id": "prod-129845102-1",
+  "generation": 1,
+  "manifest_hash": "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4",
+  "phase": "Switching",
+  "previous_slot": "",
+  "target_slot": "green",
+  "target_image": "ghcr.io/shipmate-demo/student-app@sha256:4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a",
+  "target_source_sha": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+  "migration_mode": "expand",
+  "migration_target_version": 2,
+  "migration_completed": false,
+  "migration_exit_code": 42,
+  "updated_at": "2026-11-25T10:15:27Z"
+}`
+	gotFirst, err := DecodeStrict[Journal](strings.NewReader(firstDeploy), DefaultMaxBytes, NameJournal)
+	if err != nil {
+		t.Fatalf("first-deploy journal must decode: %v", err)
+	}
+	if gotFirst.TargetSourceSHA == "" || gotFirst.MigrationExitCode != 42 || gotFirst.MigrationTargetVersion != 2 {
+		t.Fatalf("journal reconcile bindings lost: %+v", gotFirst)
+	}
+	for _, bad := range []struct{ name, old, new string }{
+		{"target_source_sha", `"target_source_sha": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b"`, `"target_source_sha": "not-a-sha"`},
+		{"migration_exit_code", `"migration_exit_code": 42`, `"migration_exit_code": 99`},
+		{"target_slot", `"target_slot": "green"`, `"target_slot": ""`},
+	} {
+		if err := Validate(NameJournal, []byte(strings.Replace(firstDeploy, bad.old, bad.new, 1))); !IsStrictError(err, ReasonSchemaViolation) {
+			t.Fatalf("journal %s violation must be rejected, got %v", bad.name, err)
+		}
+	}
+
+	state := `{
+  "schema_version": 1,
+  "active_slot": "green",
+  "active_release_id": "prod-129845102-1",
+  "active_image": "ghcr.io/shipmate-demo/student-app@sha256:4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a",
+  "active_generation": 18,
+  "previous_slot": "blue",
+  "previous_release_id": "prod-129845101-1",
+  "applied_schema_version": 2,
+  "last_successful_generation": 18,
+  "failed_release_ids": ["prod-129845100-1"],
+  "manual_required": false,
+  "updated_at": "2026-11-25T10:16:02Z"
+}`
+	if _, err := DecodeStrict[DeployerState](strings.NewReader(state), DefaultMaxBytes, NameDeployerState); err != nil {
+		t.Fatalf("deployer state fixture must decode: %v", err)
+	}
+	for _, bad := range []struct{ name, old, new string }{
+		{"unknown_field", `"manual_required": false`, `"manual_required": false, "bypass": true`},
+		{"active_slot", `"active_slot": "green"`, `"active_slot": "purple"`},
+		{"failed_release_ids_type", `"failed_release_ids": ["prod-129845100-1"]`, `"failed_release_ids": "prod-129845100-1"`},
+	} {
+		if err := Validate(NameDeployerState, []byte(strings.Replace(state, bad.old, bad.new, 1))); !IsStrictError(err, ReasonSchemaViolation) {
+			t.Fatalf("deployer state %s violation must be rejected, got %v", bad.name, err)
+		}
+	}
+	missingRequired := strings.Replace(state, `"manual_required": false,`, "", 1)
+	if err := Validate(NameDeployerState, []byte(missingRequired)); !IsStrictError(err, ReasonSchemaViolation) {
+		t.Fatalf("deployer state missing manual_required must be rejected, got %v", err)
+	}
+
 	candidate := `{
   "schema_version": 1,
   "app_id": "student-app",
@@ -358,7 +424,7 @@ func TestValidateUnknownSchema(t *testing.T) {
 func TestNamesAndRaw(t *testing.T) {
 	names := Names()
 	want := []string{
-		NameCandidate, NameDeployEvent, NameJournal, NameManifest,
+		NameCandidate, NameDeployEvent, NameDeployerState, NameJournal, NameManifest,
 		NameMCPCIRead, NameMCPProposalSub, NameMCPRepoRead, NameMCPSandboxBuild,
 		NameRequestsProd,
 	}

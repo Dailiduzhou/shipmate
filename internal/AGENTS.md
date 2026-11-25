@@ -8,7 +8,7 @@
 
 ### 1. 零业务耦合底座包（由 `foundation` 任务归口维护）
 以下四个包位于依赖图最底层，仅依赖 Go 标准库与锁定基础库（`santhosh-tekuri/jsonschema/v6`），**不依赖其他 `internal/*` 包**，供全局只读复用：
-- **`internal/schema`**：严格 JSON 解码器与全量 JSON Schema 嵌件（`manifest`、`candidate`、`requests/prod`、`journal`、`deploy-events`、MCP 四动作入参）。
+- **`internal/schema`**：严格 JSON 解码器与全量 JSON Schema 嵌件（`manifest`、`candidate`、`requests/prod`、`journal`、`deployer.state`、`deploy-events`、MCP 四动作入参）。
 - **`internal/redact`**：环境变量“仅提取键名”扫描器 + 凭据/Token/私钥/连接串正则打码器 + ANSI 控制字符清洗。
 - **`internal/audit`**：RFC 8785 (JCS) JSON 规范化、`sha256(prev_hash + canonical_json)` 哈希链追加写（强制 `fsync`）、持久化 Outbox 与外部只读锚定客户端。
 - **`internal/events`**：`deploy-events.jsonl`、`timings.json` 结构化事件写入器与全局标准 `err_code` 枚举常量定义。
@@ -28,6 +28,8 @@
 2. 第一遍用 `encoding/json.Decoder` Token 流状态机递归扫描所有 JSON Object 层级，**发现任意同层级重复键立即返回 `ERR_SCHEMA_STRICT`**（弥补标准库默认后键覆盖前键的解析歧义）；
 3. 第二遍校验通过 `santhosh-tekuri/jsonschema/v6`（所有 Schema 顶层与嵌套对象均声明 `"additionalProperties": false`）；
 4. 第三遍解码至目标强类型结构并开启 `DisallowUnknownFields()`，且校验解码后无尾随垃圾字节（Trailing Tokens）。
+
+已内嵌的 Schema 注册名：`manifest`、`candidate`、`requests.prod`、`journal`（Deployer WAL）、`deployer.state`（Deployer 双版本记账）、`deploy-event`、`mcp.repo.read`、`mcp.sandbox.build`、`mcp.proposal.submit`、`mcp.ci.read`。Deployer 的 `journal.json` / `state.json` 自身即跨重启边界文件，写入后再读取必须经此处严格解码（篡改或字段漂移返回 `ERR_STATE_DAMAGED`）。
 
 ### 2. `internal/audit`：JCS 哈希链与 Fail-Closed
 - 单条记录结构：`seq`（单调递增 uint64）、`timestamp`（RFC3339Nano UTC）、`actor`、`session_id`、`action`、`phase`（`intent` | `result` | `rejected`）、`payload`、`prev_hash`（64 位小写 hex，首条为 64 个 `0`）、`hash`。
