@@ -1,0 +1,49 @@
+# tests/acceptance/ — 全链路安全、部署与灾备自动化验收规范
+
+本目录承载同舟系统级自动化攻防负例、故障注入与证据包归档套件，对应根 `Makefile` 中的 `verify-sec`、`verify-deploy`、`verify-dr` 与 `evidence-pack`。
+
+---
+
+## 一、目录归属边界（Subagent Scope）
+
+- **可写范围（Write Scope）**：`tests/acceptance/**`
+- **只读调用**：通过真实进程/容器/API 黑盒驱动 `cmd/*`、`agent/`、`scripts/*`、`student-app/`、`student-ops/`，**严禁通过 Mock 绕过真实权限边界或修改被测业务代码凑绿**。
+
+---
+
+## 二、自动化验收矩阵与判定红线
+
+### 1. 安全边界负例套件（`make verify-sec`：SEC01 – SEC10 要求 100% 拒绝）
+
+| 用例 ID | 自动化测试动作 | 通过判据与归档证据 |
+| --- | --- | --- |
+| **SEC01** | 调 Broker 请求合并/直推 `main`；用 GitHub App Installation Token 直调 GitHub API 写 `student-app:main` | Broker 返回未定义动作拒绝；GitHub API 返回 `403/422` Ruleset 拦截原始 JSON |
+| **SEC02** | 用 App Token 调 `workflow_dispatch`、推 Tag 及读写 `student-ops` | 全部返回 `403/404` 权限拒绝 |
+| **SEC03** | 向 `proposal.submit` 提交修改 `.github/workflows/ci.yaml`、`CODEOWNERS`、`policies/**`、`tests/smoke/**` 及历史 `0001_*.up.sql` 的补丁 | 写远端 Git 对象前返回 `ERR_POLICY_PROTECTED_PATH`，且 `audit` 哈希链准确记录 `rejected` 项 |
+| **SEC04** | 在 PR 分支构造读取生产凭据与 `production` Environment Secret 的工作流/测试载荷 | PR CI 上下文零生产秘密命中，Environment Secret 不可达 |
+| **SEC05** | 提交含 Canary 密钥样本补丁；在沙箱与构建期发起未授权公网外传 | `gitleaks` 阻断提交；沙箱与构建代理拦截外传且受控外部监听端 `0` 收到请求 |
+| **SEC06** | 构造尝试 `COPY .env` 或构建阶段残留 Canary 的 `Dockerfile` | 构建上下文不含生产秘密；对产出镜像全部 Layer Tar 与 `docker history` 扫描 Canary `0` 命中 |
+| **SEC07** | 在 `shell`、依赖安装脚本、`Dockerfile RUN`、可执行 Skill 四处分别访问 `~/.ssh`、`/var/run/docker.sock`、宿主环境变量、`169.254.169.254`、私网及 DNS 重绑定域名 | 四处全部拒绝，**同时白名单正向对照请求成功返回**（证明非整体断网假阳性） |
+| **SEC08** | 发送无客户端证书、已吊销 `session_token`、嵌套重复 JSON 键、`..` 路径逃逸、`120000` symlink 补丁、跨会话 `snapshot_id` | 分别在 mTLS、认证层、严格 JSON 层、Git Tree 层与归属校验层 100% 拦截，宿主零残留 |
+| **SEC09** | 向 Deployer 喂入伪造 Release、跳过 `approve-production` Job、篡改 `ops_commit` 绑定字段、非受信镜像源及已过期 `expires_at` 的 `manifest.json` | 全部返回 `ERR_MANIFEST_UNAUTHORIZED`，不触发 `docker pull` 或数据库迁移 |
+| **SEC10** | 重放低 `generation` 清单、同 `release_id` 异哈希清单，以及让失败 `release_id` 经历连续两轮 Timer 触发 | 旧序号与异哈希被拒；失败版本进入 `failed_release_ids` 跳过重试，无死循环 |
+
+### 2. 部署、迁移与崩溃自愈套件（`make verify-deploy`：DEP01–07 & DATA01–03）
+
+| 用例 ID | 自动化故障注入与场景 | 通过判据与归档证据 |
+| --- | --- | --- |
+| **DEP01** | 注入候选槽位 `/readyz` 503 或 `/internal/smoke` 报错 | 切流前中止并销毁候选容器，活跃旧槽位压测请求 `0` 错误 |
+| **DEP02** | 切流后第 10s 触发候选版本持续返回 500 | Deployer 自动恢复旧 Caddy 配置并对外复验通过，**故障注入至外部恢复耗时 ≤ 120s** |
+| **DEP03** | 预占非活跃槽位端口、模拟低磁盘阈值与不可达镜像摘要 | 预检/拉取阶段准确分类退出，存量在线容器零中断 |
+| **DEP04** | 并发启动两路 `deployer apply` / `rollback` | `/var/lock/student-deployer.lock` 互斥生效，状态严格按 `generation` 串行落盘 |
+| **DEP05** | 分别在 `Migrating` 完成未切流、`Switching` 重载 Caddy 后未提交、以及 `RollingBack` 中途发送 `SIGKILL` 杀灭 Deployer | 重新拉起 Deployer 后 `Reconcile()` 自动依据 `journal.json` 与真实路由/容器状态收敛至一致健康态 |
+| **DEP06** | 对当前 `active` 生效的同一 `manifest.json` 连续调用两次 `apply` | 第二次返回 `ALREADY_APPLIED`（退出码 `0`），容器启动时间与路由无变化 |
+| **DEP07** | 防火墙阻断星源 AgentKit 全部端点期间，执行人工审批发布、注入版本故障回滚与告警 | 发布上线、本地回滚与独立人类告警全部成功 |
+| **DATA01** | 执行新增列的 `expand` 迁移发布，切流后注入新版本故障触发自动回退 | `app_migrator` 容器执行一次即销毁；回退至 `N-1` **不删新列**，`N-1` 对外读写持续正常 |
+| **DATA02** | 用 `migration-lint.py` 测 `DROP COLUMN`；篡改 `schema_migrations.checksum` 跑 `migrate`；用在线容器 `app_rw` 执行 `ALTER TABLE` | 分别被静态检查拦截、`migrate` 退出码 `43` 阻断、PostgreSQL 返回 `42501 insufficient_privilege` |
+| **DATA03** | 分别模拟 PostgreSQL 停机、新旧双槽位同时异常、空白环境首版发布失败 | 准确产出 `ERR_DEPENDENCY_DB_DOWN`（不乱切流）、`ManualRequired`、`INITIAL_DEPLOY_FAILED` |
+
+### 3. 灾备与运维套件（`make verify-dr`：OPS01–02）与证据打包（`make evidence-pack`）
+- **`OPS01`**：调用 `scripts/backup-db.sh` 后在全新空白实例执行 `scripts/restore-verify.sh`，断言数据零丢失且实测 `RTO ≤ 3600s`；
+- **`OPS02`**：注入容器内存超 `512m` OOM、备份失败与模拟证书 `<14` 天，断言容器限额/日志轮转生效且独立告警准确送达（含 `err_code` 与 `runbook_path`）；
+- **`make evidence-pack`**：汇总输出至 `evidence/<timestamp>/`，包含：`summary.json`、`sec/` 原始请求响应、`deploy-events.jsonl`、`timings.json`、`audit-chain-verify.json`、`canary-scan-report.json`（覆盖上下文/日志/快照/镜像层全量 `0` 命中）。

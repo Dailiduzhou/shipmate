@@ -1,0 +1,50 @@
+# cmd/deployer — 生产 Pull 部署器、WAL 状态机与蓝绿切流规范
+
+本模块实现运行于生产 Linux 主机的单向拉取部署器 CLI（由 `systemd timer` 每 30–60s 触发或由管理员手工执行 `deployer apply | rollback | reconcile | status`）。
+
+---
+
+## 一、目录归属边界（Subagent Scope）
+
+- **可写范围（Write Scope）**：`cmd/deployer/**`、`internal/releaseauth/**`、`internal/statemachine/**`、`internal/caddyctl/**`
+- **只读依赖（Read-Only）**：[`internal/schema`](../../internal/AGENTS.md)、[`internal/events`](../../internal/AGENTS.md)、[`internal/redact`](../../internal/AGENTS.md)；运行时读取宿主固定模板（源定义见 [`student-ops/AGENTS.md`](../../student-ops/AGENTS.md)）
+- **禁止修改**：`cmd/{broker,buildexecd,notifier}`、`agent/`、`student-app/`、`scripts/`
+- **外部进程调用纪律**：调用 `docker`、`caddy`、备份脚本一律使用 `exec.CommandContext(ctx, bin, fixedArgs...)`，**严禁拼接 `sh -c`**；完全不依赖星源 AgentKit。
+
+---
+
+## 二、多重来源与不可变提交绑定核验（`internal/releaseauth`）
+
+拉取候选 `manifest.json`（带抖动退避与 `ETag` 条件请求）后，在任何镜像拉取或数据库操作前，必须全部核验通过（任一不符返回 `ERR_MANIFEST_UNAUTHORIZED`）：
+
+1. **宿主策略匹配**：核对 `/etc/student-app/host-policy.json` 中固定的 `ops_repo_id`、`app_repo_id`、`release_workflow_id`、允许镜像仓库前缀与本地已存在的 `config_revision` 配置文件；
+2. **严格 Schema 与时效**：通过 `internal/schema` 严格解码（`migration_mode` 仅限 `"none"` 或 `"expand"`，图像引用必须含 `@sha256:` 64 位摘要），且当前校准时钟 `< expires_at`；
+3. **审批链真实性**：调用 GitHub API 反查 `approval_run_id` 对应 Workflow Run 状态为 `completed/success`，且 `approve-production` 人工审批 Job 结论为 `success`；
+4. **不可变提交内容绑定**：按不可变 SHA `ops_commit` 拉取 `student-ops` 仓该提交下的 `requests/prod.json`，逐字段核对 `app_id`、`source_sha`、`build_run_id`、`image`、`config_revision`、`migration_mode`、`migration_target_version`、`migrations_sha256` 与 `manifest.json` 100% 一致（防 Release 资产被事后替换）；
+5. **单调序号与防重放**：
+   - 若 `release_id` 等于当前 `state.json` 已生效版本：核对规范化 `manifest_hash` 一致且线上槽位/路由健康后直接返回 `ALREADY_APPLIED`（退出码 `0`，零副作用）；哈希不一致立即报 `ERR_MANIFEST_UNAUTHORIZED`；
+   - 若 `release_id` 在 `state.failed_release_ids` 隔离列表中，直接跳过不重复重试；
+   - 新发布的 `generation` 必须严格大于 `state.last_successful_generation`。
+
+---
+
+## 三、排他锁、WAL 状态机与崩溃自愈（`internal/statemachine`）
+
+启动第一件事获取非阻塞/带超时主机排他文件锁 `/var/lock/student-deployer.lock`（`syscall.Flock`），串行化定时轮询与手工命令；获锁后**必先检查 `/var/lib/student-deployer/journal.json` 执行 `Reconcile()`**，收敛完毕才处理新事务。所有 `journal.json` 与 `state.json` 更新必须走原子写（临时文件 + `fsync` + `rename` + 父目录 `fsync`）。
+
+| `journal.phase` | 正向执行步骤 | 崩溃重启后 `Reconcile()` 收敛动作 |
+| --- | --- | --- |
+| `Validated` | 完成上述五项授权核验，锁定 `manifest_hash` 与目标非活跃槽位（`blue:18080` 或 `green:18081`） | 尚无容器/数据库变更，清理挂起 `journal` 重新轮询 |
+| `Prepared` | 校验磁盘/Inode 余量与非活跃槽位端口空闲，按精确 `@sha256:digest` 拉取候选镜像 | 清理未启动残留，安全重入 |
+| `Migrating` | `none` 模式校验无待跑迁移；`expand` 模式先执行发布前快速备份门禁（`backup-db.sh`），再以宿主固定模板 `compose.migrate.yaml` 执行 `docker compose run --rm migrator`（挂载 `db_migrator_password`），迁移返回 `0` 后立即探测线上活跃旧槽位（`N-1`）`/readyz` 与业务读写正常 | 销毁残留一次性 `migrator` 容器；查迁移结果与旧槽位健康：迁移已幂等成功且旧槽位健康则清理候选待下轮幂等推进；若迁移返回 `41–44` 错误则将该 `release_id` 记入 `failed_release_ids` 并触发独立告警 |
+| `CandidateReady` | 按固定模板 `compose.slot.yaml` 拉起非活跃候选槽位，轮询通过 Docker healthy、宿主本地 `http://127.0.0.1:${SLOT_PORT}/readyz`、`/version`（核对 `source_sha`）与 `POST /internal/smoke` | 核实 Caddy 当前路由仍指向旧槽位后，`docker compose down` 销毁非活跃候选槽位并隔离失败版本 |
+| `Switching` | 备份 `Caddyfile.prev` → 读取 `/etc/student-app/profile.conf`（`tls_mode` / `cors_mode`）渲染新 `Caddyfile`（强制含 `@internal path /internal /internal/*` → `respond @internal 403`）→ `caddy validate` → 原子替换 → `caddy reload` | 探测真实外部入口 `/version`：已指向新槽位且健康则推进至 `Switched`；否则恢复 `Caddyfile.prev` 重载并转入 `RollingBack` |
+| `Switched` | **60–120s 观察窗口**：每 5s 经真实外部入口校验 `/readyz`、公开业务读写与 `/internal/smoke` 返回 `403` | 立即探测外部入口：健康则补完剩余观察窗口并提交；若判定为候选版本故障立即转入 `RollingBack`（若判定共享 PostgreSQL 整体断连，报 `ERR_DEPENDENCY_DB_DOWN` 告警，不盲目切流） |
+| `RollingBack` | 恢复 `Caddyfile.prev` 并 `caddy reload` → 经外部入口复验旧槽位 `N-1` 恢复（**检测故障至恢复 ≤120s**，**绝不执行逆向删列 SQL**）→ 销毁失败候选容器 → 写入 `failed_release_ids` 并触发独立告警 | 确保路由切回 `previous` 且旧槽位对外健康；若无历史版本记 `INITIAL_DEPLOY_FAILED`；若旧槽位亦不健康，置 `ManualRequired` 冻结自动轮询并发送最高优人工告警 |
+| `Committed` | 原子更新 `state.json`（翻转 `active`/`previous` 与 `last_successful_generation`），清理旧镜像时严格保留 `active` 与 `previous` 两版 digest | 置 `in_progress=false` 完成事务收敛 |
+
+---
+
+## 四、模块必测验收项
+
+- **门禁与验收用例**：`F06`、`F07`、`F09`、`SEC09`（伪造/篡改/跳过审批/过期 `manifest` 拦截）、`SEC10`（低 `generation` 重放、同号异哈希拦截、失败版本隔离不死循环）、`DEP01–DEP07`（切流前止损、≤120s 自动回退、端口/磁盘预检、`flock` 并发互斥、三处关键窗口 `SIGKILL` 收敛、`ALREADY_APPLIED` 幂等、断连 AgentKit 独立运行）、`DATA01` & `DATA03`。

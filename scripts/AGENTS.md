@@ -1,0 +1,47 @@
+# scripts/ — 主机自举、门禁配置、SQL 静态检查与异地灾备脚本规范
+
+本目录包含基础设施初始化、GitHub 仓库门禁自动化、SQL Expand-Only 静态检查器及数据库加密备份恢复脚本。
+
+---
+
+## 一、目录归属边界（Subagent Scope）
+
+- **可写范围（Write Scope）**：`scripts/**`
+- **契约对齐**：秘密目录权限与容器网络对齐 [`student-ops/AGENTS.md`](../student-ops/AGENTS.md)；SQL 拦截规则与 [`cmd/broker/AGENTS.md`](../cmd/broker/AGENTS.md) 保持一致
+- **编码基线**：所有 `.sh` 脚本头部固定 `set -euo pipefail` 并具备重复执行幂等性；Python 脚本使用确定性标准库/锁定依赖，**严禁调用大模型或打印秘密原文**。
+
+---
+
+## 二、五大脚本精确规格
+
+### 1. `scripts/bootstrap.sh`（生产/测试云主机一键自举）
+- **运行模式**：支持 `--dry-run`（仅执行预检与变更计划打印，零磁盘/网络写入副作用，供 `make self-check` 调用）与正式幂等执行（适配 Ubuntu 22.04 / 24.04 LTS）。
+- **执行流水线**：
+  1. **系统预检**：校验 OS 版本、CPU/RAM/磁盘/Inode 余量、系统时钟同步（偏差 `> 30s` 自动触发 `chrony`/`systemd-timesyncd` 校准）；
+  2. **网络与镜像源治理**：检测并修复云主机 `systemd-resolved` DNS stub 解析异常；对中国大陆云环境安全合并（保留已有键值，不粗暴覆盖）`/etc/docker/daemon.json` 镜像源配置，并以 `15s` 超时实测 GitHub API 与容器镜像源连通性；
+  3. **组件安装**：幂等安装 Docker Engine、Docker Compose v2、`age` 与 Caddy `2.8+`；
+  4. **目录与三权分立数据库初始化**：
+     - 创建 `/opt/student-app/templates`、`/etc/student-app/{config,profile.conf,host-policy.json}`、`/var/lib/student-deployer`；
+     - 创建 `/etc/student-app/secrets`（固定 `0700 root:root`），生成密码学随机密码并落盘：`db_app_password`（`0400 10001:10001`）、`db_migrator_password`（`0400 10001:10001`）、`db_backup_password`（`0400 root:root`）；
+     - 创建无公网端口映射的内部网络 `student-app-db` 与 PostgreSQL 16 容器，幂等初始化三类账号：`app_rw`（仅业务表 `SELECT, INSERT, UPDATE, DELETE`，显式 `REVOKE CREATE ON SCHEMA public`）、`app_migrator`（目标 Schema DDL 与 `schema_migrations` 权限）、`app_backup`（`pg_read_all_data` 只读备份权限）；
+  5. **守护与防火墙核验**：注册启用 `student-deployer.timer`（30–60s）与 `student-backup.timer`（每日定时）；核查 `ufw`/`iptables` 及 `DOCKER-USER` 链，确保外部仅暴露 `80`、`443` 与受限管理 `SSH`，数据库与 `:18080/:18081` 严禁公网可达。
+
+### 2. `scripts/github-setup.py`（双仓门禁一键配置与套餐预检）
+- **前置硬预检**：调用 GitHub API 实测目标账号/组织在 `student-ops` 仓是否支持配置 `Environment required reviewers` 与 `prevent_self_review`；若套餐或权限不支持（如个人免费私有仓），**立即显式报错非零退出，严禁静默降级为无审批发布**。
+- **幂等配置**：配置 `student-app` 与 `student-ops` 的 `main` 分支 Ruleset（禁直推、禁强推、禁删除、强制 PR 状态检查通过、新提交自动使旧 Review 失效、`CODEOWNERS` 审查强制生效）及 `student-ops` 的 `production` Environment 独立审批人列表。
+
+### 3. `scripts/migration-lint.py`（SQL 追加性与 Expand-Only 静态门禁）
+- 输入基准分支 `migrations/` 目录与候选分支 `migrations/` 目录，退出码 `0` 为合规，非零退出输出结构化违例定位：
+  1. **历史不可变**：基准分支已存在的任何 `.up.sql` 文件被删除、重命名或字节内容发生改变，立即阻断；
+  2. **序号连续与命名规范**：新增文件必须匹配 `^\d{4}_[a-z0-9_]+\.up\.sql$`，且版本号紧接基准最高版本连续递增；
+  3. **破坏性 SQL 拦截**：状态机剥离 `--` 单行注释与 `/* ... */` 块注释、折叠空白后，硬阻断：`DROP\s+(TABLE|COLUMN|INDEX|SCHEMA|CONSTRAINT)`、`TRUNCATE\b`、`ALTER\s+TABLE\s+\S+\s+RENAME`、`ALTER\s+(TABLE\s+\S+\s+)?ALTER\s+COLUMN\s+\S+\s+(SET\s+DATA\s+)?TYPE`、以及同一列定义内含 `ADD\s+COLUMN` + `NOT\s+NULL` 但无 `DEFAULT` 的语句。
+
+### 4. `scripts/backup-db.sh` & `scripts/restore-verify.sh`（加密备份与空白恢复计时）
+- **`backup-db.sh`**：使用 `app_backup` 只读账号运行 `pg_dump --format=custom --no-owner --no-acl`，流式经 `age` 公钥加密生成 `.dump.age`，校验非空后上传至异地对象存储（保留 7–14 天），并在本地 `/var/lib/student-deployer/last-backup.json` 原子更新备份成功时间戳与 SHA256（供 Deployer 发布前 `expand` 门禁核验）；失败立即调用 `cmd/notifier` 发送独立告警。
+- **`restore-verify.sh`**：在隔离空白测试实例拉取最新 `.dump.age`，用受控恢复私钥解密导入全新 PostgreSQL 16 实例，自动校验 `schema_migrations` 最高版本、表行数完整性并拉起只读应用容器跑通读写 Smoke，输出实测 `RPO` 与 `RTO` 计时 JSON（验收红线：**RPO ≤ 24h，RTO ≤ 60min**）。
+
+---
+
+## 四、模块必测验收项
+
+- **门禁与验收用例**：`make self-check`（`bootstrap.sh --dry-run` + `migration-lint.py` 全套正负例夹具）、`F01`、`F08`（干净 Ubuntu 主机自举与端口扫描）、`F10` & `OPS01`（空白实例加密恢复实测 RTO ≤ 60min）、`DATA02`。

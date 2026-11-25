@@ -1,0 +1,61 @@
+# cmd/broker — Proposal Broker 与 MCP 服务规范
+
+本模块实现同舟提案控制面守护进程（Proposal Broker + Streamable HTTP MCP Server `devops-broker`）。
+
+---
+
+## 一、目录归属边界（Subagent Scope）
+
+- **可写范围（Write Scope）**：`cmd/broker/**`、`internal/auth/**`、`internal/policy/**`、`internal/gitops/**`、`internal/cifilter/**`
+- **只读依赖（Read-Only）**：[`internal/schema`](../../internal/AGENTS.md)、[`internal/audit`](../../internal/AGENTS.md)、[`internal/redact`](../../internal/AGENTS.md)、[`internal/events`](../../internal/AGENTS.md)；跨进程通过 RPC/HTTP 调度 `cmd/buildexecd`
+- **禁止修改**：`cmd/{deployer,notifier,buildexecd}`、`agent/`、`student-app/`、`student-ops/`、`scripts/`
+
+---
+
+## 二、认证模型与 7 层请求处理管线
+
+所有来自固定工具适配器的请求必须依次穿过以下 7 层管线，任一层失败立即终止并写拒绝审计：
+
+1. **双向认证与会话核验（`internal/auth`）**：
+   - 强制 TLS 1.3 + 客户端证书校验（mTLS），提取客户端服务身份 CN/SAN；
+   - 校验请求头携带的短期 `session_token` 未过期、未吊销，且与服务端登记的 mTLS 调用方身份强绑定；
+   - 目标仓库（`student-app`）、基准 `base_sha`、关联受管 PR、登记快照列表与剩余预算全部从服务端会话表读取，**严禁接受请求体参数指定或覆盖会话身份/仓库地址**；
+   - 内部会话登记/吊销管理接口监听独立受限端口或管理角色证书，不对 MCP 工具面暴露。
+2. **速率与会话配额扣减**：校验单会话构建次数上限（默认 `6` 次）与请求速率。
+3. **严格 JSON 解码（`internal/schema`）**：上限 `2MB`，拒绝重复键、未知字段与 Schema 违例（返回 `ERR_SCHEMA_STRICT` / HTTP 400）。
+4. **四动作白名单与策略检查（`internal/policy`）**：仅暴露以下 4 个 MCP 工具动作，无合并、推 Tag、触发 Workflow、本地 Shell 或通用 HTTP 代理能力。
+5. **意图审计落盘（`internal/audit`）**：按 JCS 哈希链先写入 `intent` 并 `fsync`；审计落盘失败或 Outbox 超限立即返回 `ERR_AUDIT_UNAVAILABLE`（HTTP 503，Fail-Closed）。
+6. **外部无副作用/受控 API 执行**。
+7. **响应脱敏与结果审计**：经 `internal/redact` 过滤后写入 `result` 审计并返回。
+
+---
+
+## 三、四动作精确契约
+
+| 动作名 | 入参（仅业务字段） | 服务端执行逻辑与硬拦截规则 | 返回内容 |
+| --- | --- | --- | --- |
+| `repo.read` | `paths`（相对路径列表）或目录列举请求 | 固定读取会话绑定的 `student-app` 基准 `base_sha`；拒绝 `..` 越界、非 UTF-8 二进制与超限大文件 | 规范化文件树与 UTF-8 源码内容 |
+| `sandbox.build` | `snapshot_id`, `preset`, `idempotency_key` | 核验 `snapshot_id` 已在当前 `session_id` 名下冻结登记；向 `buildexecd` 提交构建作业并等待结果 | 构建/契约 Smoke 退出状态与脱敏限长日志 |
+| `proposal.submit` | `base_sha`, `expected_head_sha`, `title`, `body`, `unified_diff` | 见下方“纯内存 Git Tree 提交流” | 分支名 `agent/<session_id>`、新 `head_sha`、受管 PR 编号与 URL |
+| `ci.read` | `run_id`（可选，默认查最新） | 核验 Workflow Run 关联当前受管 PR 最新 `head_sha` 及允许列表内的 Workflow ID；经 `internal/cifilter` 剥离 ANSI、脱敏凭据并按上限截断 | 结构化失败步骤与脱敏日志切片 |
+
+### `proposal.submit` 纯内存 Git Tree 提交流（`internal/gitops` & `internal/policy`）
+1. **补丁形态限制**：仅允许普通 UTF-8 文本文件（Git mode `100644`）的新增、修改、删除；直接拒绝二进制补丁、符号链接（`120000`）、子模块/gitlink（`160000`）、可执行位/权限变更（如 `100755`）、路径穿越（`..`）及绝对路径。
+2. **受保护控制路径硬拦截**（返回 `ERR_POLICY_PROTECTED_PATH`）：
+   - 禁止增删改：`.github/**`、`CODEOWNERS`、`policies/**`、`tests/smoke/**`、`.gitleaks*`、`.trivyignore`；
+   - 对受保护配置的修改建议仅允许写入 `docs/proposals/*.md`。
+3. **数据库迁移追加只读校验**：
+   - 触碰 `migrations/**` 时，对比 `base_sha` 基准树：严禁修改、重命名或删除任何已存在的迁移文件；
+   - 新增文件必须匹配 `^\d{4}_[a-z0-9_]+\.up\.sql$` 且版本号连续递增；
+   - 内置与 `scripts/migration-lint.py` 一致的 SQL 词法剥离注释检查，阻断 `DROP`、`TRUNCATE`、`RENAME`、改列类型及无 `DEFAULT` 的 `ADD COLUMN ... NOT NULL`。
+4. **纯 API 构造与二次 Tree 复验**：
+   - **严禁在 Broker 进程调用本地 `git` CLI 或检出工作目录**（彻底免疫恶意仓库 Git Hook / `.gitattributes` Filter）；
+   - 通过 GitHub Git Data API（`google/go-github/v66`）读取 `base_sha` 完整 Tree，在内存中应用补丁生成候选新 Tree，**二次全量对比新旧 Tree 的所有变更路径与 mode 位**确认 100% 合规后，再创建远程 `Blob -> Tree -> Commit`；
+   - 首次提交创建 `refs/heads/agent/<session_id>` 并开受管 PR；后续更新强制 CAS 核对远端当前引用等于 `expected_head_sha`（`force: false`），防止覆盖并发人工提交。
+5. **GitHub App 权限约束**：仅安装于 `student-app`（`Contents: Write`、`Pull requests: Write`、`Actions: Read`），无 `student-ops` 权限，无 Ruleset bypass。
+
+---
+
+## 四、模块必测验收项
+
+- **门禁与安全用例**：`F01`、`F02`、`SEC01`（无合并/直推 `main`）、`SEC02`（无 `workflow_dispatch`/Tag/`ops` 权限）、`SEC03`（受保护路径与历史迁移修改拦截并记哈希链审计）、`SEC08`（无效 mTLS、吊销/跨会话 Token、重复 JSON 键、symlink/`..` 补丁、跨会话 `snapshot_id` 100% 拒绝）。
