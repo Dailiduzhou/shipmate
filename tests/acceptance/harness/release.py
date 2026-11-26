@@ -55,7 +55,7 @@ class ReleaseFactory:
         self.ev = ev
         self.gh = gh
         self._seed: Optional[dict] = None
-        if cfg.github.release_seed and Path(cfg.github.release_seed).exists():
+        if cfg.github.release_seed and Path(cfg.github.release_seed).is_file():
             self._seed = json.loads(Path(cfg.github.release_seed).read_text())
         self._mint_dir = cfg.stage_dir / "manifests"
         self._mint_dir.mkdir(parents=True, exist_ok=True)

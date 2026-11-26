@@ -1,0 +1,42 @@
+# .gitleaks.toml — student-app 秘密扫描规则（PR CI 强制）
+#
+# 在内置默认规则之上追加同舟（Shipmate）Canary 样本规则：注入到仓库/构建上下文/
+# 镜像层/日志中的凭据样本必须被 100% 识别（SEC05/SEC06 判据）。
+[extend]
+useDefault = true
+
+[[rules]]
+id = "shipmate-github-installation-token"
+description = "GitHub installation token / PAT（Canary 样本形态）"
+regex = '''gh[pous]_[A-Za-z0-9]{36,}'''
+tags = ["credential", "canary"]
+
+[[rules]]
+id = "shipmate-ksyun-ak"
+description = "金山云 AccessKey（AKLT/AKLZ 前缀）"
+regex = '''AKL[TZ][A-Za-z0-9]{10,}'''
+tags = ["credential", "canary"]
+
+[[rules]]
+id = "shipmate-db-password-file"
+description = "生产数据库秘密文件内容（db_app/db_migrator/db_backup）"
+regex = '''(?i)(db_(app|migrator|backup)_password|POSTGRES_PASSWORD)\s*[:=]\s*\S{8,}'''
+tags = ["credential"]
+
+[[rules]]
+id = "shipmate-age-identity"
+description = "age 备份恢复私钥（AGE-SECRET-KEY）"
+regex = '''AGE-SECRET-KEY-1[0-9A-Z]{50,}'''
+tags = ["credential", "canary"]
+
+[allowlist]
+description = "允许的占位与夹具路径"
+paths = [
+  '''config/example\.yaml''',
+  '''\.env\.example''',
+  '''scripts/dev-secrets-init\.sh''',
+]
+regexes = [
+  '''compat-placeholder''',
+  '''CHANGEME''',
+]

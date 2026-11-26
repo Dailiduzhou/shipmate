@@ -11,6 +11,32 @@
 
 ---
 
+## 一.1 驱动入口与退出码（`tests/acceptance/run.py`）
+
+```bash
+python3 tests/acceptance/run.py --suite sec|deploy|dr        # 对应 make verify-sec / verify-deploy / verify-dr
+python3 tests/acceptance/run.py --suite evidence --out evidence   # 对应 make evidence-pack
+python3 tests/acceptance/run.py --suite sec --case SEC08     # 单用例
+```
+
+| 退出码 | 含义 | make 行为 |
+| --- | --- | --- |
+| `0` | 套件内全量用例 PASS（证据在 `<out>/runs/<UTC>-<suite>/`） | 通过 |
+| `1` | 有用例 FAIL（判据违反）或 ERROR（SUT 行为异常） | 失败 |
+| `77` | 前置环境缺失导致 skip（含「SUT 未运行」） | **同样失败**：不可执行 ≠ 通过 |
+
+驱动行为约定：
+- 需要守护端二进制的用例会先 `go build ./cmd/<name>` 从仓库源码真实构建一次；
+- `needs` 含 `broker`/`buildexecd` 时还要求对应地址已在监听，否则记为环境缺口（`broker_running`/`buildexecd_running`）而不是判据失败；
+- `evidence` 套件把历史 run 的 `summary.json` 汇总到 `<out>/packs/<UTC>/summary.json`，并用 `harness/jcs.py` 复核发现的审计链；任一处不通过即退出 `1`；
+- 用例异常一律落 `traceback.txt` 证据并置 ERROR（禁止静默吞错）。
+
+**当前未接线的两处（必须真实环境补齐后才可能全绿）**：
+1. harness 期望 Broker 提供 `/admin/sessions`（注册/吊销/快照登记）管理面，而 `cmd/broker` 目前只有 mTLS MCP 面 + 启动期 env 会话引导；补齐管理面或改用等价的会话预置适配器是 F02 验收的前置；
+2. 本驱动不启动 SUT 守护端（`internal/builder`/broker/deployer 的启停与宿主 staging 由运维环境提供），因此本机跑 `verify-*` 恒为 `77`（未验证），不会假绿。
+
+---
+
 ## 二、自动化验收矩阵与判定红线
 
 ### 1. 安全边界负例套件（`make verify-sec`：SEC01 – SEC10 要求 100% 拒绝）

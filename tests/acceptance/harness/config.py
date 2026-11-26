@@ -273,7 +273,7 @@ class Config:
     @staticmethod
     def _default_workspace() -> str:
         here = Path(__file__).resolve()
-        return str(here.parents[2])
+        return str(here.parents[3])
 
     @staticmethod
     def _gen_stage_password() -> str:

@@ -1,0 +1,171 @@
+# student-app 可信构建与无 checkout 镜像发布（F05）
+#
+#   main-verify-build：只读权限，按精确 github.sha 构建 OCI/docker tar、trivy 阻断
+#                      高危/严重漏洞、产出 SBOM 与迁移元数据 Artifact；
+#   image-publish   ：独立受限 Job，仅授予 packages: write，**禁止 actions/checkout
+#                      或任何仓库脚本**，按精确 artifact_id 下载校验后推送 GHCR，
+#                      签发绑定 @sha256:digest 的 candidate.json。
+name: image-publish
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  main-verify-build:
+    name: main-verify-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - name: 检出 main 精确提交
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: 安装 Go
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: 单测（构建前门禁）
+        run: go test -mod=readonly -count=1 -timeout=300s ./...
+
+      - name: 按精确 sha 构建并导出 docker tar
+        run: |
+          set -euo pipefail
+          docker buildx build \
+            --build-arg APP_ID=student-app \
+            --build-arg SOURCE_SHA="${GITHUB_SHA}" \
+            --build-arg BUILD_ID="${GITHUB_RUN_ID}" \
+            --output type=docker,dest=image-oci.tar \
+            -t student-app:verify .
+          test -s image-oci.tar
+
+      - name: 高危/严重漏洞阻断扫描
+        uses: aquasecurity/trivy-action@915b19bbe73b92a6cf82a1bc12b087c9a19a5fe2 # v0.28.0
+        with:
+          input: image-oci.tar
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: "true"
+          exit-code: "1"
+          format: table
+
+      - name: 生成 SBOM（SPDX JSON）
+        uses: aquasecurity/trivy-action@915b19bbe73b92a6cf82a1bc12b087c9a19a5fe2 # v0.28.0
+        with:
+          input: image-oci.tar
+          scanners: vuln
+          format: spdx-json
+          output: sbom.spdx.json
+
+      - name: 迁移元数据与构建绑定
+        env:
+          REPO_ID: ${{ github.repository_id }}
+        run: |
+          set -euo pipefail
+          mapfile -t meta < <(./scripts/migrations-meta.sh migrations)
+          tree="${meta[0]}"
+          target="${meta[1]}"
+          jq -n \
+            --arg repo_id "$REPO_ID" \
+            --arg sha "${GITHUB_SHA}" \
+            --arg run_id "${GITHUB_RUN_ID}" \
+            --arg run_attempt "${GITHUB_RUN_ATTEMPT}" \
+            --arg tree "$tree" \
+            --argjson target "$target" \
+            '{app_id:"student-app", source_repository_id:$repo_id, source_sha:$sha,
+              build_run_id:$run_id, build_run_attempt:$run_attempt,
+              platform:"linux/amd64", migrations_sha256:$tree,
+              highest_migration_version:$target}' > meta.json
+          cat meta.json
+
+      - name: 上传构建产物（tar + SBOM + 元数据）
+        id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: main-verify-build
+          path: |
+            image-oci.tar
+            sbom.spdx.json
+            meta.json
+          retention-days: 14
+          if-no-files-found: error
+
+  image-publish:
+    name: image-publish
+    needs: main-verify-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # 仅授予 packages: write —— 本 Job 无仓库内容读取权限之外的任何能力。
+    permissions:
+      packages: write
+    steps:
+      - name: 下载已校验构建产物（不使用 checkout）
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-id: ${{ needs.main-verify-build.outputs.artifact_id }}
+          path: .
+
+      - name: 断言工作区无仓库检出（F05）
+        run: |
+          set -euo pipefail
+          test ! -d .git || { echo "FATAL: image-publish must not check out the repo" >&2; exit 1; }
+          test -s image-oci.tar
+          test -s meta.json
+          jq -e '.source_sha and .migrations_sha256 and .build_run_id' meta.json >/dev/null
+
+      - name: 登录 GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: 推送并以 digest 绑定候选
+        run: |
+          set -euo pipefail
+          repo="ghcr.io/${GITHUB_REPOSITORY}"
+          docker load -i image-oci.tar
+          docker tag student-app:verify "${repo}:${GITHUB_SHA}"
+          docker push "${repo}:${GITHUB_SHA}"
+          ref="$(docker inspect --format '{{index .RepoDigests 0}}' "${repo}:${GITHUB_SHA}")"
+          digest="${ref##*@}"
+          case "$digest" in
+            sha256:*) ;;
+            *) echo "FATAL: no digest for ${repo}:${GITHUB_SHA}" >&2; exit 1 ;;
+          esac
+          image="${repo}@${digest}"
+          jq -n --arg image "$image" '
+            {schema_version:1, app_id:"student-app",
+             source_repository_id:.source_repository_id, source_sha:.source_sha,
+             build_run_id:.build_run_id, image:$image, platform:"linux/amd64",
+             migrations_sha256:.migrations_sha256,
+             highest_migration_version:.highest_migration_version}' meta.json > candidate.json
+          cat candidate.json
+          {
+            echo "### 可信发布候选"
+            echo ""
+            echo "- image: \`${image}\`"
+            echo "- source_sha: \`${GITHUB_SHA}\`"
+            echo "- candidate.json 见 Artifact"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传 candidate.json
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: candidate
+          path: candidate.json
+          retention-days: 90
+          if-no-files-found: error

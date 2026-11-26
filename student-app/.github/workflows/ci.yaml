@@ -1,0 +1,105 @@
+# student-app 三阶段隔离 CI（pr-checks）
+#
+# 铁律（student-app/AGENTS.md §三.3）：
+#   - 仅 pull_request 触发，严禁 pull_request_target；
+#   - 顶层 permissions: contents: read，PR 上下文零生产秘密；
+#   - 第三方 Action 固定 40 位 commit SHA；
+#   - 覆盖 Go 单测、hadolint、gitleaks、migration-lint、镜像试构建与 N / N−1
+#     双版本数据库迁移兼容集成测试。
+name: ci
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pr-checks:
+    name: pr-checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: 检出 PR 提交（含 base 历史用于 N-1 构建）
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 安装 Go（版本取自 go.mod）
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: 格式、静态检查与单测
+        run: |
+          set -euo pipefail
+          out="$(gofmt -l cmd internal tests)"
+          if [ -n "$out" ]; then
+            echo "gofmt required on:"; echo "$out"; exit 1
+          fi
+          go vet ./...
+          go test -mod=readonly -count=1 -timeout=300s ./...
+
+      - name: Dockerfile 静态检查（hadolint）
+        uses: hadolint/hadolint-action@54c9adbab1582c2ef04b2016b760714a4bfde3cf # v3.1.0
+        with:
+          dockerfile: Dockerfile
+          failure-threshold: error
+
+      - name: 秘密扫描（gitleaks）
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2.3.9
+        env:
+          # 公开仓无需 license；组织账户需在仓库 secret 中配置 GITLEAKS_LICENSE。
+          GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          config-path: .gitleaks.toml
+
+      - name: 迁移门禁（expand-only 静态检查）
+        run: |
+          set -euo pipefail
+          base="${{ github.event.pull_request.base.sha }}"
+          git worktree add --detach "$RUNNER_TEMP/base" "$base"
+          python3 scripts/migration-lint.py \
+            --baseline "$RUNNER_TEMP/base/migrations" \
+            --candidate migrations | tail -1
+
+      - name: 镜像试构建（PR 摘要不入 Registry）
+        run: |
+          set -euo pipefail
+          docker buildx build \
+            --build-arg APP_ID=student-app \
+            --build-arg SOURCE_SHA="${GITHUB_SHA}" \
+            --build-arg BUILD_ID="${GITHUB_RUN_ID}" \
+            --output type=docker,dest=image-pr.tar \
+            -t student-app:pr .
+          test -s image-pr.tar
+
+      - name: N / N−1 双版本迁移兼容集成测试
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          bash scripts/ci-migration-compat.sh
+
+      - name: 发布 Job 无 checkout 断言（F05 结构不变式）
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re, sys
+          text = open(".github/workflows/image-publish.yaml", encoding="utf-8").read()
+          # image-publish job 段落内不得出现 actions/checkout，且仅授予 packages: write。
+          block = text.split("image-publish:", 1)[1]
+          if "actions/checkout@" in block:
+              sys.exit("image-publish job must not run actions/checkout")
+          if not re.search(r"permissions:\s*\n\s*packages:\s*write", block):
+              sys.exit("image-publish job must grant only packages: write")
+          print("publish job invariants ok")
+          PY
