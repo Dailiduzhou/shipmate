@@ -76,7 +76,7 @@ jobs:
           }
 
           RUN_JSON="$(gh api "repos/${FULL}/actions/runs/${BUILD_RUN_ID}")"
-          require "$(printf '%s' "$RUN_JSON" | jq -r .path)" ".github/workflows/ci.yaml" "候选构建必须来自 student-app 三阶段隔离 CI"
+          require "$(printf '%s' "$RUN_JSON" | jq -r .path)" ".github/workflows/image-publish.yaml" "候选构建必须来自 student-app 可信发布工作流"
           require "$(printf '%s' "$RUN_JSON" | jq -r .event)" "push" "候选构建事件"
           require "$(printf '%s' "$RUN_JSON" | jq -r .head_branch)" "main" "候选构建分支"
           require "$(printf '%s' "$RUN_JSON" | jq -r .head_sha)" "$SOURCE_SHA" "候选构建 head_sha 与请求 source_sha 绑定"
@@ -263,7 +263,7 @@ jobs:
           if-no-files-found: error
 
   approve-production:
-    name: production 独立人工审批门禁
+    name: approve-production
     needs: verify-candidate
     runs-on: ubuntu-24.04
     # 未获批发布在使用窗口后作废（与 manifest 默认 24h 有效期同量级），需重新提交请求。
@@ -286,6 +286,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
+      actions: read
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}

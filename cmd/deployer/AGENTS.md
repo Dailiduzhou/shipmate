@@ -15,7 +15,7 @@
 
 ## 二、多重来源与不可变提交绑定核验（`internal/releaseauth`）
 
-拉取候选 `manifest.json`（带抖动退避与 `ETag` 条件请求）后，在任何镜像拉取或数据库操作前，必须全部核验通过（任一不符返回 `ERR_MANIFEST_UNAUTHORIZED`）：
+通过 GitHub Release Asset API（认证、`Accept: application/octet-stream`，CDN 不携带令牌）拉取 `manifest.json`，在任何镜像拉取或数据库操作前须通过以下核验。只为已提交或已隔离的版本记录 `ETag`；活跃版本收到 `304` 仍复验槽位与路由。
 
 1. **宿主策略匹配**：`releaseauth.LoadHostPolicy` 严格解码 `/etc/student-app/host-policy.json`（未知字段/重复键/体积超限拒绝；零值脚手架中的 `app_repo_id`/`ops_repo_id`/`release_workflow_id` 必须为 `> 0` 的十进制字符串，`image_registry_prefixes` 与 `allowed_config_revisions` 不得为空），核对 `ops_repo_id`、`app_repo_id`、`release_workflow_id`、镜像仓库前缀、本地已存在的 `config_revision` 配置文件，以及备份脚本 SHA256 与 `ops_scripts_sha256[scripts/backup-db.sh]` 一致；
 2. **严格 Schema 与时效**：通过 `internal/schema` 严格解码（`migration_mode` 仅限 `"none"` 或 `"expand"`，图像引用必须含 `@sha256:` 64 位摘要），且当前校准时钟 `< expires_at`；
@@ -30,7 +30,7 @@
 
 ## 三、排他锁、WAL 状态机与崩溃自愈（`internal/statemachine`）
 
-启动第一件事获取非阻塞/带超时主机排他文件锁 `/var/lock/student-deployer.lock`（`syscall.Flock`），串行化定时轮询与手工命令；获锁后**必先检查 `/var/lib/student-deployer/journal.json` 执行 `Reconcile()`**，收敛完毕才处理新事务。所有 `journal.json` 与 `state.json` 更新必须走原子写（临时文件 + `fsync` + `rename` + 父目录 `fsync`）。
+启动第一件事获取非阻塞/带超时主机排他文件锁 `/var/lock/student-deployer.lock`（`syscall.Flock`），串行化定时轮询与手工命令；获锁后**必先检查 `/var/lib/student-deployer/journal.json` 执行 `Reconcile()`**，收敛失败返回其错误码，不派发 `apply`/`rollback`；切流后的共享数据库断连保留 `Switched` WAL 供后续收敛。所有 `journal.json` 与 `state.json` 更新必须走原子写（临时文件 + `fsync` + `rename` + 父目录 `fsync`）。
 
 | `journal.phase` | 正向执行步骤 | 崩溃重启后 `Reconcile()` 收敛动作 |
 | --- | --- | --- |
@@ -60,7 +60,7 @@
 
 | 变量 | 作用 |
 | --- | --- |
-| `STUDENT_DEPLOYER_STATE_DIR` | 状态目录（`state/journal/deploy-events/timings/alerts/last-backup`） |
+| `STUDENT_DEPLOYER_STATE_DIR` | 状态目录（`state/journal/deploy-events/timings/alerts/last-backup`）；若覆盖此路径，同步调整 `student-alerts.service` 的 outbox 参数 |
 | `STUDENT_DEPLOYER_LOCK_FILE` | `flock` 排他锁文件 |
 | `STUDENT_DEPLOYER_HOST_POLICY` / `_PROFILE_CONF` / `_CONFIG_DIR` | host-policy、profile.conf 与 `config_revision` 目录 |
 | `STUDENT_DEPLOYER_CADDYFILE` / `_TEMPLATE_DIR` | Caddyfile（`.prev/.next` 同目录派生）与宿主模板目录 |

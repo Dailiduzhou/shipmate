@@ -25,6 +25,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -62,6 +63,8 @@ func run(args []string) int {
 		return runServeCmd(configPath, log, rest)
 	case "alert":
 		return runAlertCmd(configPath, log, rest)
+	case "drain-deployer":
+		return runDrainDeployerCmd(configPath, log, rest)
 	case "probe":
 		return runProbeCmd(configPath, log, rest)
 	case "session":
@@ -83,6 +86,7 @@ Usage:
   notifier --config <path> serve
   notifier --config <path> alert --err-code CODE --summary TEXT [--severity SEV]
            --app-id ID --environment ENV [--release-id RID] [--flush-spool]
+  notifier --config <path> drain-deployer --outbox FILE
   notifier --config <path> probe
   notifier --config <path> session register --session-id ID --repo-id N --pr-number N
            --head-sha SHA --workflow-id ID[,ID...] [--repo-full-name NAME]
@@ -220,6 +224,37 @@ func runAlertCmd(configPath string, log *slog.Logger, args []string) int {
 		log.Info("spool drained", "sent", sent, "remaining", remaining, "dead", dead)
 	}
 	emitJSON(os.Stdout, map[string]string{"status": status, "alert_id": alert.ID(), "err_code": alert.ErrCode, "runbook_path": alert.RunbookPath})
+	return 0
+}
+
+func runDrainDeployerCmd(configPath string, log *slog.Logger, args []string) int {
+	fs := flag.NewFlagSet("drain-deployer", flag.ContinueOnError)
+	path := fs.String("outbox", "", "absolute deployer alerts.jsonl path")
+	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || !filepath.IsAbs(*path) {
+		fmt.Fprintln(os.Stderr, "usage: notifier --config PATH drain-deployer --outbox ABSOLUTE_FILE")
+		return 2
+	}
+	cfg, code := mustLoadConfig(configPath, (*Config).RequireChannels, log)
+	if cfg == nil {
+		return code
+	}
+	alerter, err := NewAlerter(cfg, log)
+	if err != nil {
+		log.Error("alerter init failed", "error", err.Error())
+		return 4
+	}
+	ctx, stop := signalContext(log)
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	// Retry existing entries first; a newly spooled line is retried on the next tick.
+	sent, remaining, dead := alerter.DrainSpool(ctx)
+	count, err := drainDeployerOutbox(ctx, *path, alerter.Dispatch)
+	if err != nil {
+		log.Error("deployer outbox drain failed", "error", RedactText(err.Error()))
+		return 5
+	}
+	emitJSON(os.Stdout, map[string]int{"accepted": count, "resent": sent, "remaining": remaining, "dead": dead})
 	return 0
 }
 

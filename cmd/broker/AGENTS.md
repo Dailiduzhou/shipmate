@@ -35,7 +35,7 @@
 | 动作名 | 入参（仅业务字段） | 服务端执行逻辑与硬拦截规则 | 返回内容 |
 | --- | --- | --- | --- |
 | `repo.read` | `paths`（相对路径列表）或目录列举请求 | 固定读取会话绑定的 `student-app` 基准 `base_sha`；拒绝 `..` 越界、非 UTF-8 二进制与超限大文件 | 规范化文件树与 UTF-8 源码内容 |
-| `sandbox.build` | `snapshot_id`, `preset`, `idempotency_key` | 核验 `snapshot_id` 已在当前 `session_id` 名下冻结登记；向 `buildexecd` 提交构建作业并等待结果 | 构建/契约 Smoke 退出状态与脱敏限长日志 |
+| `sandbox.build` | `snapshot_id`, `preset`, `idempotency_key` | 核验快照为当前会话所有并等待作业终态 | 构建/Smoke 结论与脱敏限长日志；`failed`/`canceled` 返回 HTTP 502 且在 `error.data.build` 附同形诊断 |
 | `proposal.submit` | `base_sha`, `expected_head_sha`, `title`, `body`, `unified_diff` | 见下方“纯内存 Git Tree 提交流” | 分支名 `agent/<session_id>`、新 `head_sha`、受管 PR 编号与 URL |
 | `ci.read` | `run_id`（可选，默认查最新） | 核验 Workflow Run 关联当前受管 PR 最新 `head_sha` 及允许列表内的 Workflow ID；经 `internal/cifilter` 剥离 ANSI、脱敏凭据并按上限截断 | 结构化失败步骤与脱敏日志切片 |
 

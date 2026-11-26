@@ -24,7 +24,7 @@
      - 创建 `/opt/student-app/templates`、`/opt/student-app/scripts`、`/etc/student-app/{config,profile.conf,host-policy.json,backup.env}`、`/var/lib/{student-deployer,student-backup}`；`profile.conf` 落 `tls_mode=http` + `cors_mode=open` 与空的 `external_url`/`cors_origins`，`host-policy.json` 落零值脚手架（`"0"` ID 与空清单），在管理员固化前 Deployer 一律 Fail-Closed；
      - 创建 `/etc/student-app/secrets`（固定 `0700 root:root`），生成密码学随机密码并落盘：`db_app_password`（`0400 10001:10001`）、`db_migrator_password`（`0400 10001:10001`）、`db_backup_password`（`0400 root:root`）；
      - 创建无公网端口映射的内部网络 `student-app-db` 与 PostgreSQL 16 容器，幂等初始化三类账号：`app_rw`（仅业务表 `SELECT, INSERT, UPDATE, DELETE`，显式 `REVOKE CREATE ON SCHEMA public`）、`app_migrator`（目标 Schema DDL 与 `schema_migrations` 权限）、`app_backup`（`pg_read_all_data` 只读备份权限）；
-  5. **守护与防火墙核验**：注册启用 `student-deployer.timer`（30–60s）与 `student-backup.timer`（每日定时）；核查 `ufw`/`iptables` 及 `DOCKER-USER` 链，确保外部仅暴露 `80`、`443` 与受限管理 `SSH`，数据库与 `:18080/:18081` 严禁公网可达。
+  5. **守护与防火墙核验**：注册启用 `student-deployer.timer`（30–60s）、`student-backup.timer`（每日定时）与 `student-alerts.timer`（30s，调用 `notifier drain-deployer`）；预置管理员提供的 `/etc/student-app/deployer.env`（私有仓读取令牌）、`notifier.json` 与可选 `notifier.env`（通过 systemd 注入通道配置）；核查 `ufw`/`iptables` 及 `DOCKER-USER` 链，确保外部仅暴露 `80`、`443` 与受限管理 `SSH`，数据库与 `:18080/:18081` 严禁公网可达。
 
 ### 2. `scripts/github-setup.py`（双仓门禁一键配置与套餐预检）
 - **前置硬预检**：调用 GitHub API 实测目标账号/组织在 `student-ops` 仓是否支持配置 `Environment required reviewers` 与 `prevent_self_review`；若套餐或权限不支持（如个人免费私有仓），**立即显式报错非零退出，严禁静默降级为无审批发布**。

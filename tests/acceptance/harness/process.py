@@ -150,6 +150,27 @@ class BackgroundProc:
             return ""
 
 
+def wait_unix_socket(path, timeout: float = 15.0, interval: float = 0.25) -> bool:
+    """Wait for a unix domain socket file to appear and accept connections.
+
+    cmd/buildexecd listens on a unix socket (no TCP listener exists); the
+    socket file is removed on graceful exit and created at Serve() start.
+    """
+    deadline = time.monotonic() + timeout
+    target = Path(path) if not isinstance(path, Path) else path
+    while time.monotonic() < deadline:
+        if target.exists():
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.settimeout(2)
+                    s.connect(str(target))
+                    return True
+            except OSError:
+                pass
+        time.sleep(interval)
+    return False
+
+
 def wait_tcp(addr: str, timeout: float = 15.0, interval: float = 0.25) -> bool:
     host, _, port = addr.rpartition(":")
     deadline = time.monotonic() + timeout

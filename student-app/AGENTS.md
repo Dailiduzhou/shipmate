@@ -60,11 +60,11 @@
    - `.dockerignore` 仅放行构建所需 Go 源码、模块清单和 `.up.sql`；剔除测试及嵌套 Git/秘密/备份路径。
    - 运行阶段剔除编译器、缓存与 `.git`，指定 `USER 10001:10001`；`compose.dev.yaml` 仅依赖无秘密 `config/example.yaml` 跑通本地 PostgreSQL 16 + `migrate` + `serve`。
 2. **受保护验收测试 `tests/smoke/**`**：由 `CODEOWNERS` 保护，覆盖 HTTP 契约、业务读写与双版本迁移兼容断言。
-3. **`.github/workflows/ci.yaml`（Action 固定 40 位 SHA，默认 `permissions: { contents: read }`）**：
+3. **`.github/workflows/ci.yaml` 与 `.github/workflows/image-publish.yaml`（Action 固定 40 位 SHA，默认 `permissions: { contents: read }`）**：
    - **`pr-checks`**（`pull_request`，**严禁 `pull_request_target`**）：Go 单测、`hadolint`、`gitleaks`、`migration-lint.py`、镜像试构建，以及 **N / N−1 双版本数据库迁移兼容集成测试**（临时 PG 跑 `main` 迁移与 `main` 容器 `N-1` 读写 → 在线执行当前 PR `migrate` → 复测 `N-1` 读写正常 → 并行启动候选容器 `N` 验证双版本并发读写全绿）；
    - SQL 门禁拒绝独立 `DROP` 语句与 `ALTER TABLE` 的顶层 `DROP` 子动作（含省略 `COLUMN`）；非法 UTF-8 或未闭合词法结构以 `ERR_SQL_LEX` 拒绝。
    - **`main-verify-build`**（`push main`，只读权限）：按精确 `github.sha` 构建导出 `image-oci.tar`，执行 `trivy` 高危/严重漏洞阻断扫描，生成 SBOM 与 `migrations_sha256` 并上传 Artifact；
-   - **`image-publish`**（独立受限 Job，仅授予 `packages: write`，**严禁执行 `actions/checkout` 或任何仓库脚本**）：按精确 `artifact_id` 下载校验 `image-oci.tar`，经 `crane`/`skopeo` 推送至 GHCR，生成绑定 `@sha256:digest` 的 `candidate.json`。
+   - **`image-publish`**（独立受限 Job，仅授予 `packages: write`，**严禁执行 `actions/checkout` 或任何仓库脚本**）：按精确 artifact ID（`download-artifact` 的 `artifact-ids` 输入）下载 `image-oci.tar`，导入并推送至 GHCR，从 `meta.json` 生成绑定 `@sha256:digest` 的候选；产物名和文件名均为 `candidate.json`。
 
 ---
 

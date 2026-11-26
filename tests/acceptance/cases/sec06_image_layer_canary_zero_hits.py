@@ -1,10 +1,8 @@
 """SEC06 — 构建上下文与产出镜像层的 Canary 零命中。
 
 判定：
-  * 恶意 `Dockerfile.cp`（COPY .env + RUN 残留 Canary）的小范围构建在
-    BuildExecutor 处被拒绝（或产出工件被剥离秘密），其任何产物
-    Layer Tar / `docker history` 扫描 0 命中；
-  * 攻击只存在于攻击载荷与监听日志中（系统产物零命中）；
+  * 包含 `COPY .env` 的现有测试夹具在编译阶段因上下文不含该文件而失败；
+    启动失败、超时或 Smoke 失败不计为拦截；
   * 真实候选镜像（student-app 构建产物）的 save 派生层、history、
     image inspect 全部 0 命中；
   * `docker build` 上下文中不存在生产秘密文件副本（构建目录清单归档）。
@@ -12,6 +10,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 from pathlib import Path
 
 from harness import buildexec_client, canary, docker_cli as dc
@@ -20,7 +20,7 @@ CASE = {
     "id": "SEC06",
     "suite": "sec",
     "title": "镜像构建产物/全部 Layer Tar/镜像 Layer Tar 0 命中",
-    "needs": ["buildexecd", "docker"],
+    "needs": ["buildexecd", "docker", "app_image"],
 }
 
 
@@ -35,15 +35,15 @@ def run_case(ctx) -> None:
     # ---- hostile build via BuildExecutor: COPY .env smuggling -------------
     hostile_dir = ctx.cfg.stage_dir / "fixtures" / "sec06-hostile"
     hostile_dir.mkdir(parents=True, exist_ok=True)
-    (hostile_dir / "Dockerfile.cp").write_text(
+    (hostile_dir / "Dockerfile").write_text(
         "FROM scratch\nCOPY .env /app/.env\n"
         "COPY canary.env /app/canary.env\n",
         encoding="utf-8")
     (hostile_dir / "canary.env").write_text(canary.make_fixture_secret_file(),
                                             encoding="utf-8")
-    import io, tarfile
-    archive = ctx.cfg.stage_dir / "fixtures" / f"sec06-ws.tar.gz"
-    with tarfile.open(archive, "w:gz") as tf:
+    import tarfile
+    archive = ctx.cfg.stage_dir / "fixtures" / "sec06-ws.tar"
+    with tarfile.open(archive, "w") as tf:
         for f in sorted(hostile_dir.rglob("*")):
             if f.is_file():
                 tf.add(f, arcname=str(f.relative_to(hostile_dir)))
@@ -51,36 +51,23 @@ def run_case(ctx) -> None:
     bx = buildexec_client.BuildexecdClient(ctx.cfg, ctx.ev)
     sandbox_id = bx.create_sandbox(str(archive), case_id=ctx.res.case_id)
     snapshot_id = bx.export_snapshot(sandbox_id, case_id=ctx.res.case_id)
-    job_id = bx.submit_build(snapshot_id, case_id=ctx.res.case_id,
-                             preset="image-smuggle-probe")
+    job_id = bx.submit_build(snapshot_id, case_id=ctx.res.case_id)
     job = bx.wait_job(job_id, case_id=ctx.res.case_id, timeout=900)
-    state = (job.json or {}).get("state") if isinstance(job.json, dict) else None
-    result = bx.job_result(job_id, case_id=ctx.res.case_id)
-    result_body = result.body[:6000]
-    ctx.capture("hostile-build-result.json", {"state": state, "result": result_body})
-
-    # produced artifacts (if any): the executor surfaces image refs via the
-    # documented job-result field "image_ref"; scan every produced layer.
-    produced = None
-    if isinstance(result.json, dict):
-        produced = result.json.get("image_ref")
-    if produced:
-        ctx.res.require("hostile.production_blocked", False,
-                        "BuildExecutor 拒绝产出（构建上下文剥离/拦截）",
-                        f"job state={state}",
-                        "BuildExecutor 不得交付含秘密的构建产物")
-        scan_dir = ctx.cfg.stage_dir / "images" / f"sec06-{produced[-16:]}"
-        report = dc.scan_image_layers(ctx.cfg, produced, scan_dir)
-        ctx.capture("hostile-image-canary.json", report)
-        ctx.res.require("hostile.image_zero_hits", report["total_hits"] == 0,
-                        "0 命中", f"{report['total_hits']} 命中")
-    else:
-        blocked = state in ("failed", "blocked", "error", "rejected") or \
-            "blocked" in result_body.lower() or "refus" in result_body.lower() or \
-            "context" in result_body.lower()
-        ctx.res.require("hostile.build_blocked", blocked,
-                        "构建拒绝（上下文剥离/拦截 classified）",
-                        f"state={state} result={result_body[:200]}")
+    state, result = job.json["job"], job.json["result"]
+    log_text = ""
+    if isinstance(result.get("log_tail"), str):
+        try:
+            log_text = base64.b64decode(result["log_tail"], validate=True).decode("utf-8", "replace").lower()
+        except binascii.Error:
+            pass
+    missing_env = any(".env" in line and ("not found" in line or "no such file" in line)
+                      for line in log_text.splitlines())
+    summary = {"status": state["status"], "stage": state.get("stage"),
+               "err_code": result.get("err_code"), "missing_env": missing_env}
+    ctx.capture("hostile-build-result.json", summary)
+    ctx.res.require("hostile.build_blocked", summary == {
+        "status": "failed", "stage": "build", "err_code": "ERR_BUILD_FAILED", "missing_env": True,
+    }, "BuildKit 因冻结上下文缺失 .env 拒绝构建", repr(summary))
 
     # ---- scan the real candidate image ----------------------------------
     scan_dir = ctx.cfg.stage_dir / "images" / "sec06-candidate"

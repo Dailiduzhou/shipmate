@@ -8,6 +8,7 @@ files and `deploy-events.jsonl` — no side doors into the deployer.
 
 from __future__ import annotations
 
+import os
 import shutil
 import threading
 import time
@@ -36,14 +37,46 @@ class DeployScenario:
     # deployer process driving
     # ------------------------------------------------------------------
     def deployer_cmd(self, verb: str, manifest: Optional[Path] = None) -> list[str]:
-        cmd = [str(self.cfg.bin_dir / "deployer"), verb]
-        if manifest is not None:
-            cmd += [self.cfg.deployer.manifest_flag, str(manifest)]
-        return cmd
+        """The production CLI (cmd/deployer) does not take a manifest path:
+        `apply` polls the latest authorized Release asset from the ops repo
+        (STUDENT_DEPLOYER_GITHUB_API). The argument is accepted only so the
+        harness record keeps the expected release_id/scenario association.
+        """
+        return [str(self.cfg.bin_dir / "deployer"), verb]
+
+    def deployer_env(self) -> dict[str, str]:
+        """Map the staged host fixture to the production STUDENT_DEPLOYER_*
+        overrides (cmd/deployer/AGENTS.md §3)."""
+        d = self.cfg.deployer
+        env: dict[str, str] = {
+            "STUDENT_DEPLOYER_STATE_DIR": str(d.state_dir),
+            "STUDENT_DEPLOYER_LOCK_FILE": str(d.lock_path),
+            "STUDENT_DEPLOYER_HOST_POLICY": str(d.policy_file),
+            "STUDENT_DEPLOYER_PROFILE_CONF": str(d.profile_file),
+            "STUDENT_DEPLOYER_CONFIG_DIR": str(d.config_dir),
+            "STUDENT_DEPLOYER_CADDYFILE": str(Path(d.conf_dir) / "Caddyfile"),
+            "STUDENT_DEPLOYER_TEMPLATE_DIR": str(d.templates_dir),
+            "STUDENT_DEPLOYER_CADDY_BIN": d.caddy_bin,
+            "STUDENT_DEPLOYER_DOCKER_BIN": "docker",
+            "STUDENT_DEPLOYER_BACKUP_SCRIPT": str(self.cfg.backup_db_sh),
+        }
+        if self.cfg.github.app_token or self.cfg.github.release_seed:
+            env["STUDENT_DEPLOYER_GITHUB_TOKEN"] = self.cfg.github.app_token
+        if os.environ.get("SHIPMATE_DEPLOYER_GITHUB_API"):
+            env["STUDENT_DEPLOYER_GITHUB_API"] = os.environ["SHIPMATE_DEPLOYER_GITHUB_API"]
+        observe = os.environ.get("SHIPMATE_DEPLOY_OBSERVE_WINDOW", "60")
+        try:
+            secs = int(observe)
+        except ValueError:
+            secs = 60
+        if 5 <= secs <= 600:
+            env["STUDENT_DEPLOYER_OBSERVE_WINDOW_SECONDS"] = str(secs)
+        return env
 
     def apply(self, manifest: Release, case_id: str,
               timeout: Optional[int] = None) -> ProcResult:
         result = run(self.deployer_cmd("apply", manifest.path),
+                     env=self.deployer_env(),
                      timeout=timeout or self.cfg.deployer.apply_timeout_s)
         self.ev.capture(case_id, f"apply-{manifest.release_id}.proc.json",
                         {**result.as_dict(),
@@ -53,23 +86,25 @@ class DeployScenario:
 
     def apply_bg(self, manifest: Release, case_id: str) -> BackgroundProc:
         log = self.cfg.stage_dir / "logs" / f"apply-{manifest.release_id}.log"
-        return BackgroundProc(self.deployer_cmd("apply", manifest.path), log)
+        return BackgroundProc(self.deployer_cmd("apply", manifest.path), log,
+                              env=self.deployer_env())
 
     def rollback(self, case_id: str, timeout: Optional[int] = None) -> ProcResult:
-        result = run(self.deployer_cmd("rollback"),
+        result = run(self.deployer_cmd("rollback"), env=self.deployer_env(),
                      timeout=timeout or self.cfg.deployer.apply_timeout_s)
         self.ev.capture(case_id, "rollback.proc.json", result.as_dict())
         return result
 
     def reconcile(self, case_id: str,
                   timeout: Optional[int] = None) -> ProcResult:
-        result = run(self.deployer_cmd("reconcile"),
+        result = run(self.deployer_cmd("reconcile"), env=self.deployer_env(),
                      timeout=timeout or self.cfg.deployer.reconcile_timeout_s)
         self.ev.capture(case_id, "reconcile.proc.json", result.as_dict())
         return result
 
     def status(self, case_id: str = "") -> ProcResult:
-        result = run(self.deployer_cmd("status"), timeout=60)
+        result = run(self.deployer_cmd("status"), env=self.deployer_env(),
+                     timeout=60)
         if case_id:
             self.ev.capture(case_id, "status.proc.json", result.as_dict())
         return result

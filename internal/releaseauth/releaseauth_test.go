@@ -467,7 +467,7 @@ func TestGitHubAssetSourceFetchWithRetryAndETag(t *testing.T) {
 	manifestRaw := mustJSON(t, validManifestJSON())
 	gh := &fakeGH{
 		releases: []Release{{
-			ID: 7, Assets: []Asset{{ID: 9, Name: "manifest.json", BrowserURL: "https://assets.example/manifest.json"}},
+			ID: 7, Assets: []Asset{{ID: 9, Name: "manifest.json", URL: "https://api.github.com/repos/example/ops/releases/assets/9"}},
 		}},
 	}
 	attempts := 0

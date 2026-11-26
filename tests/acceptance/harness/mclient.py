@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import socket
 import ssl
 import threading
 import time
@@ -55,14 +56,25 @@ class Wire:
         if isinstance(self.json, dict):
             err = self.json.get("error")
             if isinstance(err, dict):
-                return str(err.get("code") or err.get("data") or err.get("message") or "")
+                # MCP JSON-RPC errors carry the domain code in error.data.code;
+                # prefer it over the numeric JSON-RPC `error.code`.
+                data = err.get("data")
+                if isinstance(data, dict) and isinstance(data.get("code"), str):
+                    return data["code"]
+                if isinstance(data, str):
+                    return data
+                if isinstance(err.get("code"), str):
+                    return err["code"]
+                return str(err.get("message") or "")
             if isinstance(self.json.get("err_code"), str):
                 return self.json["err_code"]
             if isinstance(self.json.get("code"), str):
                 return self.json["code"]
         for marker in ("ERR_AUTH_INVALID", "ERR_SCHEMA_STRICT",
-                       "ERR_POLICY_PROTECTED_PATH", "ERR_AUDIT_UNAVAILABLE",
-                       "ERR_MANIFEST_UNAUTHORIZED", "ERR_MANIFEST_"):
+                       "ERR_POLICY_PROTECTED_PATH", "ERR_POLICY_PATCH_INVALID",
+                       "ERR_REQUEST_INVALID", "ERR_AUDIT_UNAVAILABLE",
+                       "ERR_MANIFEST_UNAUTHORIZED", "ERR_MANIFEST_",
+                       "ERR_BUILDEXECD_UNAVAILABLE"):
             if marker in self.body:
                 return marker
         return ""
@@ -243,6 +255,63 @@ def _parse_json(text: str) -> Optional[Any]:
 # ---------------------------------------------------------------------------
 # Local helper endpoints
 # ---------------------------------------------------------------------------
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection that dials a unix domain socket (cmd/buildexecd)."""
+
+    def __init__(self, socket_path: str, timeout: float):
+        super().__init__("buildexecd", timeout=timeout)
+        self.socket_path = socket_path
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(self.timeout)
+            sock.connect(self.socket_path)
+        except OSError:
+            sock.close()
+            raise
+        self.sock = sock
+
+
+def http_unix(method: str, socket_path: str, path: str,
+              payload: Optional[Any] = None, *,
+              headers: Optional[dict] = None, timeout: float = 15.0,
+              raw_body: bool = False) -> "Wire":
+    """One plain-HTTP wire call over a unix socket (buildexecd control plane).
+
+    ``payload`` is JSON-serialized unless ``raw_body`` is set, in which case it
+    is sent verbatim as bytes (tar archives). The host part of the URL is the
+    fixed pseudo-host ``buildexecd`` exactly as the broker client uses.
+    """
+    conn = UnixHTTPConnection(socket_path, timeout=timeout)
+    data: Optional[bytes]
+    if payload is None:
+        data = b""
+    elif raw_body:
+        data = payload if isinstance(payload, (bytes, bytearray)) else bytes(payload)
+    else:
+        data = json.dumps(payload).encode("utf-8")
+    base = {"Content-Type": "application/octet-stream" if raw_body else "application/json",
+            "Accept": "application/json"}
+    base.update(headers or {})
+    t0 = time.monotonic()
+    status, body, error = None, "", ""
+    try:
+        conn.request(method, path, body=data, headers=base)
+        resp = conn.getresponse()
+        status = resp.status
+        body = resp.read().decode("utf-8", errors="replace")
+    except (ConnectionError, OSError, http.client.HTTPException) as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    finally:
+        conn.close()
+    return Wire(ok=not error and status is not None and status < 400,
+                status=status, body=body, json=_parse_json(body), error=error,
+                elapsed_ms=int((time.monotonic() - t0) * 1000))
+
+
+
 
 class ExfilListener:
     """A controlled listener that hostile payloads try to reach. Cases assert

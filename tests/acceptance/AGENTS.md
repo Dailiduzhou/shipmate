@@ -27,7 +27,8 @@ python3 tests/acceptance/run.py --suite sec --case SEC08     # 单用例
 
 驱动行为约定：
 - 需要守护端二进制的用例会先 `go build ./cmd/<name>` 从仓库源码真实构建一次；
-- `needs` 含 `broker`/`buildexecd` 时还要求对应地址已在监听，否则记为环境缺口（`broker_running`/`buildexecd_running`）而不是判据失败；
+- `broker` 探活走 TCP；`buildexecd` 探活和 HTTP 均走 `SHIPMATE_BUILDEXECD_SOCKET` 指向的 Unix socket，Bearer 凭据来自 `SHIPMATE_BUILDEXECD_SESSIONS` 或显式会话令牌。buildexecd 使用 `/v1/sandboxes`、`/v1/builds`，按 `job.status` 和内嵌 `result` 读取终态；SUT 已监听却返回错误线格式属于 FAIL，而非环境缺口；
+- `cases/` 内重复用例 ID 拒绝发现。`drafts/` 保存未评审草稿，不参与门禁；
 - `evidence` 套件把历史 run 的 `summary.json` 汇总到 `<out>/packs/<UTC>/summary.json`，并用 `harness/jcs.py` 复核发现的审计链；任一处不通过即退出 `1`；
 - 用例异常一律落 `traceback.txt` 证据并置 ERROR（禁止静默吞错）。
 

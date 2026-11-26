@@ -54,8 +54,11 @@ class BrokerSession:
         return self.client.call("repo.read", {"paths": paths}, case_id=case_id,
                                 session_token=self.token)
 
-    def build(self, case_id: str, snapshot_id: str, preset: str = "default",
+    def build(self, case_id: str, snapshot_id: str, preset: Optional[str] = None,
               idempotency_key: Optional[str] = None) -> mclient.Wire:
+        # buildexecd wires exactly the preset given at startup (-preset, default
+        # `student-app`); anything else is a 400 unknown-preset rejection.
+        preset = preset or self.cfg.buildexecd.preset
         return self.client.call("sandbox.build",
                                {"snapshot_id": snapshot_id, "preset": preset,
                                 "idempotency_key": idempotency_key or

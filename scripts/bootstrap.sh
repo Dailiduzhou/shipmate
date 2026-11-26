@@ -713,6 +713,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+EnvironmentFile=-${ETC_DIR}/deployer.env
 ExecStart=${DEPLOYER_BIN} apply
 User=root
 Nice=5
@@ -741,6 +742,8 @@ After=network-online.target
 
 [Service]
 Type=oneshot
+Environment=NOTIFIER_CONFIG=${ETC_DIR}/notifier.json NOTIFIER_BIN=${NOTIFIER_BIN}
+EnvironmentFile=-${ETC_DIR}/notifier.env
 ExecStart=${SCRIPTS_INSTALL_DIR}/backup-db.sh
 User=root
 Nice=10
@@ -760,8 +763,34 @@ Persistent=true
 WantedBy=timers.target
 EOF
 
+  cat > "$tmpd/student-alerts.service" <<EOF
+[Unit]
+Description=Shipmate independent deployer alert delivery
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=NOTIFIER_CONFIG=${ETC_DIR}/notifier.json
+EnvironmentFile=-${ETC_DIR}/notifier.env
+ExecStart=${NOTIFIER_BIN} drain-deployer --outbox ${STATE_DIR}/alerts.jsonl
+User=root
+EOF
+  cat > "$tmpd/student-alerts.timer" <<'EOF'
+[Unit]
+Description=Deliver deployment alerts independently of AgentKit
+
+[Timer]
+OnBootSec=30s
+OnUnitInactiveSec=30s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
+EOF
+
   local u changed_any=0
-  for u in student-deployer.service student-deployer.timer student-backup.service student-backup.timer; do
+  for u in student-deployer.service student-deployer.timer student-backup.service student-backup.timer student-alerts.service student-alerts.timer; do
     if [[ $DRY_RUN == 1 ]]; then
       if [[ ! -f $units_d/$u ]] || ! cmp -s "$tmpd/$u" "$units_d/$u"; then
         plan "install $units_d/$u"
@@ -776,23 +805,24 @@ EOF
 
   if [[ $DRY_RUN == 1 ]]; then
     plan "systemctl daemon-reload"
-    plan "systemctl enable --now student-deployer.timer student-backup.timer"
+    plan "systemctl enable --now student-deployer.timer student-backup.timer student-alerts.timer"
     if [[ -x $DEPLOYER_BIN ]]; then printf 'UNIT: ok    %-18s %s\n' "deployer-bin" "$DEPLOYER_BIN"
-    else printf 'UNIT: note  %-18s %s 尚未安装；timer 启用后首轮运行会失败并告警，须管理员安装二进制\n' "deployer-bin" "$DEPLOYER_BIN"; fi
+    else printf 'UNIT: note  %-18s %s 尚未安装；timer 启用后服务会失败，须管理员安装二进制\n' "deployer-bin" "$DEPLOYER_BIN"; fi
     if [[ -x $NOTIFIER_BIN ]]; then printf 'UNIT: ok    %-18s %s\n' "notifier-bin" "$NOTIFIER_BIN"
-    else printf 'UNIT: note  %-18s %s 尚未安装；独立告警走 alerts-undelivered 落盘兜底\n' "notifier-bin" "$NOTIFIER_BIN"; fi
+    else printf 'UNIT: note  %-18s %s 尚未安装；部署告警保留在 alerts.jsonl，备份告警写 alerts-undelivered\n' "notifier-bin" "$NOTIFIER_BIN"; fi
     rm -rf "$tmpd"
     return 0
   fi
 
   [[ $changed_any == 1 ]] && { systemctl daemon-reload; mark_change "systemctl daemon-reload"; }
-  systemctl enable --now student-deployer.timer student-backup.timer \
+  systemctl enable --now student-deployer.timer student-backup.timer student-alerts.timer \
     || { rm -rf "$tmpd"; sm_fatal 1 "systemd timer 启用失败"; }
-  mark_change "启用 student-deployer.timer 与 student-backup.timer"
+  mark_change "启用 student-deployer.timer、student-backup.timer 与 student-alerts.timer"
   rm -rf "$tmpd"
 
   [[ -x $DEPLOYER_BIN ]] || sm_warn "Deployer 二进制缺失：${DEPLOYER_BIN}（管理员安装后无须重跑 bootstrap）"
-  [[ -x $NOTIFIER_BIN ]] || sm_warn "notifier 二进制缺失：${NOTIFIER_BIN}（告警走落盘兜底）"
+  [[ -x $NOTIFIER_BIN ]] || sm_warn "notifier 二进制缺失：${NOTIFIER_BIN}（部署告警保留在 outbox）"
+  [[ -f $ETC_DIR/notifier.json || -f $ETC_DIR/notifier.env ]] || sm_warn "独立告警待配置：${ETC_DIR}/notifier.json"
 }
 
 # ---------------------------------------------------------------------------

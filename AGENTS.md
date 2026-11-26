@@ -61,7 +61,7 @@
 1. **零跨边界凭据注入**：模型 API Key、Broker mTLS 私钥/`session_token`、GitHub App 私钥、云账号 AK/SK 与生产数据库密码绝不进入工作区沙箱、`BuildExecutor` guest、构建上下文、镜像层、Trace 或日志。
 2. **Broker 四动作与纯内存 Git Tree**：仅暴露 `repo.read`、`sandbox.build`、`proposal.submit`、`ci.read`；仅接受 `100644` 普通 UTF-8 文本补丁，全程在内存通过 GitHub Git Data API 构造并二次复验最终 Tree，**不在 Broker 本地执行 `git` 命令，不提供合并、推 Tag、触发 Workflow 或通用代理**。
 3. **受保护控制路径硬拦截**：拒绝 Agent 修改 `.github/**`、`CODEOWNERS`、`policies/**`、`tests/smoke/**`、`.gitleaks*`、`.trivyignore`（建议仅写至 `docs/proposals/*.md`）；**严禁删改测试或弱化断言骗取 CI 假绿**。
-4. **构建底座隔离与拨号阻断**：沙箱默认禁一切外网；`BuildExecutor` 禁挂载宿主 Docker Socket 与 `--privileged`；依赖预下载代理在 `net.Dialer.Control` 层硬阻断 loopback、私网、`169.254.0.0/16`、`100.64.0.0/10` 及 IPv6 本地地址（防 DNS 重绑定），编译期 `buildkitd` 强制 `--network=none`。
+4. **构建底座隔离与拨号阻断**：沙箱默认禁一切外网；`BuildExecutor` 禁挂载宿主 Docker Socket 与 `--privileged`；依赖预下载代理在 `net.Dialer.Control` 层硬阻断 loopback、私网、`169.254.0.0/16`、`100.64.0.0/10` 及 IPv6 本地地址（防 DNS 重绑定），编译期 `buildkitd` 由 `rootlesskit --net=none` 启动，无外部网卡或端口转发。
 5. **数据库三权分立与 Expand-Only 迁移**：`serve` 禁自动跑 DDL，`app_rw` 仅具 DML 权限；DDL 仅由一次性 `app_migrator` 容器执行 `/app/app migrate`；`migrations/*.up.sql` 只增不改，静态阻断破坏性 SQL；回滚只切 Caddy 流量回 `N-1`（≤120s），**绝不自动执行逆向删列 SQL**。
 6. **非 root 秘密挂载与内部探针封禁**：宿主机 `/etc/student-app/secrets` 目录固定 `0700 root:root`，`db_app_password` 与 `db_migrator_password` 固定 `0400 10001:10001`；Caddy 强制封禁公网 `/internal` 与 `/internal/*`（返回 `403`）。
 7. **先审计/WAL 后副作用（Fail-Closed）**：Broker 先 `fsync` JCS 意图哈希链再调外部 API（不可用即返回 `503`）；Deployer 经 `flock` 串行化，每步副作用前后更新 `journal.json`，启动先 `Reconcile()`。

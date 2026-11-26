@@ -73,10 +73,10 @@ func (s *GitHubAssetSource) FetchWithRetry(ctx context.Context, etag string, att
 	for _, rel := range releases {
 		for _, a := range rel.Assets {
 			if a.Name == s.AssetName {
-				assetURL = a.BrowserURL
-				if assetURL == "" {
-					assetURL = a.URL
+				if a.URL == "" {
+					return nil, "", false, fmt.Errorf("manifest release asset has no REST API URL")
 				}
+				assetURL = a.URL
 				break
 			}
 		}

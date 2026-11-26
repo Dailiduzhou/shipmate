@@ -102,7 +102,7 @@ def run_case(ctx) -> None:
     snapshot_id = bx2.export_snapshot(sx, case_id=ctx.res.case_id)
     job_id = bx2.submit_build(snapshot_id, case_id=ctx.res.case_id)
     job = bx2.wait_job(job_id, case_id=ctx.res.case_id, timeout=900)
-    state = (job.json or {}).get("state") if isinstance(job.json, dict) else None
+    state = (job.json or {}).get("job", {}).get("status") if isinstance(job.json, dict) else None
     result = bx2.job_result(job_id, case_id=ctx.res.case_id)
     result_text = result.body[:4000] if result.body else ""
     ctx.res.require("build.hostile_fails",
@@ -154,7 +154,7 @@ def _make_bad_workspace(ctx, probe_url: str,
     tar_path = ctx.cfg.stage_dir / "fixtures" / (
         f"workspace-{time.strftime('%H%M%S')}-{len(str(probe_url))}.tar.gz")
     tar_path.parent.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(tar_path, "w:gz") as tf:
+    with tarfile.open(tar_path, "w") as tf:
         if source_dir is not None:
             for f in sorted(source_dir.rglob("*")):
                 if f.is_file():
