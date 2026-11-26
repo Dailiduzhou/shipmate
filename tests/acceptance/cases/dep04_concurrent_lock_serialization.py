@@ -35,7 +35,9 @@ def run_case(ctx) -> None:
             raise EnvNotProvisioned(
                 "background apply did not open journal — cannot exercise flock",
                 "STUDENT_DEPLOYER_STATE_DIR")
-        contender = sc.status(ctx.res.case_id)
+        # status 是只读快照，刻意不取 flock（否则排障时无法查看在途事务；
+        # 它用 journal_in_progress 暴露在途状态）。锁互斥必须用写命令验证。
+        contender = sc.reconcile(ctx.res.case_id)
         ctx.res.require("dep04.contender_busy",
                         contender.exit_code == dh.ERR_EXIT_CODES["ERR_HOST_LOCK_BUSY"],
                         "exit 13 ERR_HOST_LOCK_BUSY",
