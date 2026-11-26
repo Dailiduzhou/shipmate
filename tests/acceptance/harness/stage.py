@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-from . import canary, docker_cli as dc, mclient
+from . import canary, docker_cli as dc, hostpolicy, mclient
 from .config import Config
 from .evidence import EvidenceStore
 from .process import (BackgroundProc, ProcResult, read_json, run,
@@ -86,7 +86,7 @@ class Stage:
             "gitleaks": lambda: None if (shutil.which(self.cfg.gitleaks_bin)
                                          or self.cfg.gitleaks_image) else
             "gitleaks binary/image missing",
-            "age": lambda: None if (shutil.which(self.cfg.age_bin) or True) else "age missing",
+            "age": lambda: self._check_age(),
             "scripts": lambda: self._check_scripts(),
             "agent_source": lambda: self._check_agent_source(),
             "root": lambda: None if os.geteuid() == 0
@@ -135,6 +135,15 @@ class Stage:
         return (f"cmd/{name} binary missing at {path} "
                 f"(module implemented? go build worked?)")
 
+    def _check_age(self) -> Optional[str]:
+        """Both binaries are needed: `backup-db.sh` encrypts with `age`, and the
+        stage generates/derives the keypair with `age-keygen -o/-y`."""
+        missing = [b for b in (self.cfg.age_bin, self.cfg.age_keygen_bin)
+                   if not shutil.which(b)]
+        if missing:
+            return "age tooling missing from PATH: " + ", ".join(missing)
+        return None
+
     def _check_templates(self) -> Optional[str]:
         tdir = self.cfg.deployer.templates_dir
         for f in ("compose.slot.yaml", "compose.migrate.yaml", "Caddyfile.tmpl"):
@@ -176,6 +185,12 @@ class Stage:
 
     def _check_ops_release(self) -> Optional[str]:
         g = self.cfg.github
+        if g.release_mode == "fixture":
+            registry = self.cfg.stage_dir / "manifests" / "release-requests.json"
+            if not registry.exists():
+                return (f"release fixture mode needs the stage candidate registry "
+                        f"{registry} (run stage setup; `make stage` writes it)")
+            return None
         if g.release_seed and Path(g.release_seed).exists():
             return None
         if g.app_repo and g.ops_repo and g.release_workflow_id and (
@@ -365,8 +380,34 @@ class Stage:
         ]
         for stmt in statements:
             dc.psql_superuser(cfg, stmt)
+        self._grant_privilege_baseline(cfg, cfg.docker.app_db)
+        self._grant_privilege_baseline(cfg, cfg.docker.smoke_fail_db)
         # per-revision clone DBs are created lazily by scenarios.
-        # per-revision clone DBs are created lazily by scenarios.
+
+    def _grant_privilege_baseline(self, cfg: Config, db_name: str) -> None:
+        """三权分立权限基线（镜像 scripts/bootstrap.sh 的 GRANT/REVOKE 段）。
+
+        PG15+ 收回了 public schema 的 CREATE：不给 app_migrator 显式授权，
+        `CREATE TABLE schema_migrations` 会 permission denied，migrator 以 43
+        （ERR_MIGRATION_DRIFT_OR_TAMPER）退出 —— 与漂移无法区分，现场很难判。
+        """
+        grants = [
+            "GRANT CONNECT ON DATABASE %s TO app_rw, app_migrator, app_backup;" % db_name,
+            "GRANT USAGE, CREATE ON SCHEMA public TO app_migrator;",
+            "GRANT USAGE ON SCHEMA public TO app_rw, app_backup;",
+            "REVOKE CREATE ON SCHEMA public FROM PUBLIC, app_rw;",
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO app_rw;",
+            "GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO app_rw;",
+            "ALTER DEFAULT PRIVILEGES FOR ROLE app_migrator IN SCHEMA public "
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO app_rw;",
+            "ALTER DEFAULT PRIVILEGES FOR ROLE app_migrator IN SCHEMA public "
+            "GRANT USAGE ON SEQUENCES TO app_rw;",
+            "ALTER DEFAULT PRIVILEGES FOR ROLE app_migrator IN SCHEMA public "
+            "GRANT SELECT ON TABLES TO app_backup;",
+            "GRANT pg_read_all_data TO app_backup;",
+        ]
+        for stmt in grants:
+            dc.psql_superuser(cfg, stmt, db=db_name)
 
     def ensure_accounts_on_existing_pg(self) -> None:
         """Bootstrapped host: verify (and only verify) the three accounts exist
@@ -400,9 +441,12 @@ class Stage:
         (cfg_dir / "config").mkdir(parents=True, exist_ok=True)
         (cfg_dir / "secrets").mkdir(parents=True, exist_ok=True)
         _write_policy(self.cfg, d.policy_file)
+        # external_url 是 deployer 外部探活的唯一来源（cmd/deployer 与
+        # probes.go 都从 profile.conf 取），缺了它切流后的复验必然失败。
         d.profile_file.write_text(
             "# acceptance profile (student-ops Caddyfile.tmpl档位)\n"
-            "tls_mode=http\ncors_mode=open\n", encoding="utf-8")
+            "tls_mode=http\ncors_mode=open\n"
+            f"external_url={self.cfg.deployer.entry_url}\n", encoding="utf-8")
         # secrets: generated when PG is stage-created; otherwise bootstrapped.
         pw = self.state.get("account_passwords")
         if pw:
@@ -413,7 +457,11 @@ class Stage:
                 target = Path(d.secrets_dir) / name
                 if not target.exists():
                     target.write_text(pw[role] + "\n", encoding="utf-8")
-                    os.chmod(target, 0o400)
+                    # 生产由 bootstrap.sh 安装成 0400 10001:10001；单机 stage 上
+                    # 运维不是 root，无法把文件 chown 给容器 uid。容器以
+                    # user 10001:10001 + cap_drop ALL 运行，故这里给只读权限
+                    # （目录本身仍是 0700 stage-owned）。
+                    os.chmod(target, 0o444)
             os.chmod(Path(d.secrets_dir), 0o700)
         # config revisions: derived from the operator-provided template.
         template = Path(os.environ.get(
@@ -442,10 +490,41 @@ class Stage:
                 "example with {{DB_HOST}}/{{DB_PORT}}/{{DB_NAME}}/{{DB_USER}} "
                 "placeholders)", "SHIPMATE_APP_CONFIG_TEMPLATE")
         self._write_backup_env()
+        self._render_stage_templates()
         # fixture DBs for the failure variants exist regardless of whether the
         # config directory itself is stage-owned or bootstrapped.
         for db_name in ("acceptance_readyz_fail", "acceptance_write_fail"):
             self._ensure_database(db_name)
+
+    def _render_stage_templates(self) -> None:
+        """把 student-ops/templates 渲染成 stage-owned 副本。
+
+        生产模板里是绝对路径 `/etc/student-app/config|secrets`，单机 stage 上
+        这些路径不存在（`make stage` 不写宿主根目录），migrator/槽位 compose
+        会因 bind mount 缺失直接失败。仅当 `SHIPMATE_TEMPLATES_DIR` 位于 stage
+        目录内时渲染；生产姿态（模板由 bootstrap.sh 安装）完全不碰。
+        """
+        d = self.cfg.deployer
+        target = Path(d.templates_dir)
+        if not str(target).startswith(str(self.cfg.stage_dir)):
+            return
+        source = Path(os.environ.get(
+            "SHIPMATE_SOURCE_TEMPLATES_DIR",
+            self.cfg.workspace / "student-ops" / "templates"))
+        if not source.is_dir():
+            raise EnvNotProvisioned(
+                f"source templates missing: {source}", "SHIPMATE_SOURCE_TEMPLATES_DIR")
+        target.mkdir(parents=True, exist_ok=True)
+        subs = {"/etc/student-app": str(d.conf_dir)}
+        if str(self.cfg.docker.network) != "student-app-db":
+            subs["name: student-app-db"] = f"name: {self.cfg.docker.network}"
+        for name in ("compose.slot.yaml", "compose.migrate.yaml", "Caddyfile.tmpl"):
+            text = (source / name).read_text(encoding="utf-8")
+            for old, new in subs.items():
+                text = text.replace(old, new)
+            (target / name).write_text(text, encoding="utf-8")
+        self.state["templates"] = {"dir": str(target), "source": str(source)}
+        self._save_state()
 
     def _write_backup_env(self) -> None:
         """Stage-owned `backup.env` + age keypair so the deployer's pre-expand
@@ -455,16 +534,17 @@ class Stage:
         env_file = Path(d.conf_dir) / "backup.env"
         key_file = Path(d.secrets_dir) / "age.key"
         key_file.parent.mkdir(parents=True, exist_ok=True)
+        keygen = self.cfg.age_keygen_bin
         if not key_file.exists():
-            gen = run(["age-keygen", "-o", str(key_file)], timeout=60)
+            gen = run([keygen, "-o", str(key_file)], timeout=60)
             if not gen.ok:
                 raise EnvNotProvisioned(
-                    f"age-keygen failed: {gen.stderr[:200]}", "SHIPMATE_AGE_BIN")
+                    f"{keygen} failed: {gen.stderr[:200]}", "SHIPMATE_AGE_KEYGEN_BIN")
             os.chmod(key_file, 0o400)
-        derive = run(["age-keygen", "-y", str(key_file)], timeout=60)
+        derive = run([keygen, "-y", str(key_file)], timeout=60)
         if not derive.ok or not derive.stdout.strip().startswith("age1"):
             raise EnvNotProvisioned(
-                f"age-keygen -y failed: {derive.stderr[:200]}", "SHIPMATE_AGE_BIN")
+                f"{keygen} -y failed: {derive.stderr[:200]}", "SHIPMATE_AGE_KEYGEN_BIN")
         recipient = derive.stdout.strip()
         remote = self.cfg.stage_dir / "backups" / "remote"
         staging = self.cfg.stage_dir / "backups" / "staging"
@@ -486,6 +566,9 @@ class Stage:
             f"STAGING_ROOT={staging}",
             f"BACKUP_LAST_DIR={last_dir}",
             f"LAST_BACKUP_JSON={last_json}",
+            # scripts/lib/common.sh 在 notifier 缺位时把告警落到 $STATE_DIR/alerts-undelivered；
+            # 指到 stage-owned 状态目录，别去碰宿主的 /var/lib/student-deployer。
+            f"STATE_DIR={Path(d.state_dir)}",
         ]
         env_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
         os.chmod(env_file, 0o600)
@@ -505,6 +588,7 @@ class Stage:
         if not created.ok:
             raise EnvNotProvisioned(
                 f"fixture database {db_name} creation failed: {created.stderr[:200]}")
+        self._grant_privilege_baseline(self.cfg, db_name)
 
     @staticmethod
     def migrations_tree_sha(mig_dir: Path) -> str:
@@ -532,7 +616,10 @@ class Stage:
         cfg = self.cfg
         st = self.state.get("app_image") or {}
         ref = f"{cfg.docker.app_image_name}:{cfg.docker.app_image_tag}"
-        if not (st.get("digest") and dc.image_exists(ref)):
+        if not (st.get("digest") and dc.image_exists(ref)
+                and self.state.get("build_identity")):
+            # 候选镜像必须与 prod.json 的 source_sha/build_run_id 同源：应用会在
+            # /version 回读 SOURCE_SHA，deployer 逐字段比对，缺一即 ERR_CANDIDATE_REJECTED。
             self._build_app_image(ref)
         # Derived artifacts are keyed off the image that just resolved: a resumed
         # stage (`make stage` twice, or an interrupted first run) must still
@@ -540,6 +627,27 @@ class Stage:
         # sets, otherwise DATA01/DEP silently run without them.
         self._build_expand_overlay()
         self._write_release_requests()
+
+    def _build_identity(self) -> dict:
+        """候选镜像与 prod.json 共用的构建身份（`-ldflags -X ...sourceSHA`）。
+
+        `SHIPMATE_SOURCE_SHA` 必须是真实的 40 位 hex（缺省时按 stage 生成，
+        不使用 `0*40` 占位：应用会把该值回显到 /version，deployer 逐字段比对）。
+        """
+        ident = self.state.get("build_identity") or {}
+        if ident:
+            return ident
+        sha = os.environ.get("SHIPMATE_SOURCE_SHA", "").strip()
+        if not re.fullmatch(r"[0-9a-f]{40}", sha):
+            sha = hashlib.sha256(
+                f"{self.cfg.stage_dir}:{time.time()}".encode()).hexdigest()[:40]
+        run_id = os.environ.get("SHIPMATE_BUILD_RUN_ID", "").strip()
+        if not run_id.isdigit():
+            run_id = str(int(time.time()))
+        ident = {"source_sha": sha, "build_run_id": run_id}
+        self.state["build_identity"] = ident
+        self._save_state()
+        return ident
 
     def _build_app_image(self, ref: str) -> None:
         """Build + push the real candidate image from student-app/."""
@@ -551,7 +659,16 @@ class Stage:
                 f"student-app Dockerfile missing under {cfg.student_app_dir} "
                 "(student-app module not implemented yet)", "SHIPMATE_STAGE_DIR")
         self.ensure_registry()
-        build = dc.build_image(cfg.student_app_dir, ref, timeout=2400)
+        # CI 内网/受限网络：Dockerfile 默认 GOPROXY 是 proxy.golang.org，
+        # 宿主只能到达镜像源时用 SHIPMATE_APP_BUILD_GOPROXY 指定可达代理。
+        ident = self._build_identity()
+        buildargs = {"APP_ID": "student-app",
+                     "SOURCE_SHA": ident["source_sha"],
+                     "BUILD_ID": ident["build_run_id"]}
+        goproxy = os.environ.get("SHIPMATE_APP_BUILD_GOPROXY", "")
+        if goproxy:
+            buildargs["GOPROXY_URL"] = goproxy
+        build = dc.build_image(cfg.student_app_dir, ref, args=buildargs, timeout=2400)
         if not build.ok:
             self.ev.snapshot_text("stage", "stage-app-build.log", build.combined())
             raise EnvNotProvisioned("student-app image build failed — see "
@@ -693,11 +810,12 @@ class Stage:
         app = self.state.get("app_image") or {}
         exp = self.state.get("expand_image") or {}
         base_target = int(app.get("target_version", 0) or 0)
+        ident = self._build_identity()
         base_fields = {
             "schema_version": 1,
             "app_id": "student-app",
-            "source_sha": os.environ.get("SHIPMATE_SOURCE_SHA", "0" * 40),
-            "build_run_id": os.environ.get("SHIPMATE_BUILD_RUN_ID", "0"),
+            "source_sha": ident["source_sha"],
+            "build_run_id": ident["build_run_id"],
             "image": f"{self.cfg.docker.app_image_name}@{app.get('digest', '')}",
             "config_revision": d.base_config_revision,
             "migration_mode": "none",
@@ -926,38 +1044,48 @@ def _new_session_token() -> str:
 
 
 def _write_policy(cfg: Config, path: Path) -> None:
-    policy = {
-        "schema_version": 1,
-        "app_id": "student-app",
-        "app_repo_id": cfg.github.app_repo_id or "000000",
-        "ops_repo_id": cfg.github.ops_repo_id or "000000",
-        "release_workflow_id": cfg.github.release_workflow_id or "0",
-        "allowed_image_prefixes": [cfg.docker.app_image_name],
-        "allowed_config_revisions": [
-            cfg.deployer.base_config_revision,
-            cfg.deployer.failure_config_revision,
-            "prod-cfg-smoke-fail",
-            "prod-cfg-write-fail",
-        ],
-        "min_free_disk_mb": int(os.environ.get("SHIPMATE_PREFLIGHT_MIN_FREE_MB", "2048")),
-        "journal_dir": str(cfg.deployer.state_dir),
-        "events_file": str(cfg.deployer.events_file),
-        "timings_file": str(cfg.deployer.timings_file),
-    }
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(policy, indent=2), encoding="utf-8")
+    """宿主策略必须与 internal/schema 的 host-policy 定义逐键一致（严格解码
+    拒绝未知/缺失键），生成逻辑见 harness/hostpolicy.py。"""
+    hostpolicy.write(cfg, path)
 
 
 def _render_app_config(template: Path, cfg: Config, *, db_name: str,
                        db_port: Optional[str] = None) -> str:
+    """渲染应用配置。
+
+    两种模板都支持：带 `{{DB_HOST}}/{{DB_PORT}}/{{DB_NAME}}/{{DB_USER}}`
+    占位符的模板，以及 `student-app/config/example.yaml` 这类直接写死
+    `host: db` 的示例配置。后者若不改写就会让 migrator/serve 连到不存在的
+    主机（示例值面向 compose.dev，不是验收网络）。
+    """
     text = Path(template).read_text(encoding="utf-8")
+    port = db_port or "5432"
     replacements = {
         "{{DB_HOST}}": cfg.docker.pg_container,
-        "{{DB_PORT}}": db_port or "5432",
+        "{{DB_PORT}}": port,
         "{{DB_NAME}}": db_name,
         "{{DB_USER}}": "app_rw",
     }
     for k, v in replacements.items():
         text = text.replace(k, v)
-    return text
+    if "{{DB_HOST}}" in Path(template).read_text(encoding="utf-8"):
+        return text
+    # 无占位符：按 db 块逐键改写（严格 YAML 解析器不在验收依赖里）。
+    out = []
+    in_db = False
+    for line in text.splitlines():
+        if line.startswith("db:"):
+            in_db = True
+            out.append(line)
+            continue
+        if in_db and line and not line[0].isspace():
+            in_db = False
+        if in_db:
+            for key, value in (("host", cfg.docker.pg_container), ("port", port),
+                               ("name", db_name)):
+                if line.strip().startswith(f"{key}:"):
+                    indent = line[: len(line) - len(line.lstrip())]
+                    line = f"{indent}{key}: {value}"
+                    break
+        out.append(line)
+    return "\n".join(out) + ("\n" if text.endswith("\n") else "")

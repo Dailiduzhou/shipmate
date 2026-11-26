@@ -118,6 +118,9 @@ class GithubConfig:
     base_branch: str = "main"
     pr_checks_workflow: str = "ci.yaml"
     release_seed: Path = Path("")         # optional pre-recorded approved release chain (release factory seed mode)
+    # 授权 Release 源：auto（seed 优先，其次真实 GitHub）| seed | github | fixture。
+    # fixture 是显式选择的 stage-owned GitHub Releases 替身，绝不隐式降级。
+    release_mode: str = "auto"
     api_timeout_s: int = 30
 
 
@@ -254,6 +257,7 @@ class Config:
             approver_token=_env("SHIPMATE_GH_APPROVER_TOKEN", ""),
             pr_checks_workflow=_env("SHIPMATE_PR_CHECKS_WORKFLOW", "ci.yaml"),
             release_seed=Path(_env("SHIPMATE_RELEASE_SEED", "")),
+            release_mode=_env("SHIPMATE_RELEASE_MODE", "auto"),
             api_timeout_s=_env_int("SHIPMATE_GH_TIMEOUT", 30),
         )
 
@@ -309,6 +313,8 @@ class Config:
         self.gitleaks_bin = _env("SHIPMATE_GITLEAKS_BIN", "gitleaks")
         self.gitleaks_image = _env("SHIPMATE_GITLEAKS_IMAGE", "")  # optional docker fallback image
         self.age_bin = _env("SHIPMATE_AGE_BIN", "age")
+        # age-keygen 是独立二进制（age 发行包附带），与 age 分开探测/覆盖。
+        self.age_keygen_bin = _env("SHIPMATE_AGE_KEYGEN_BIN", "age-keygen")
         self.migration_lint = self.workspace / "scripts/migration-lint.py"
         self.backup_db_sh = self.workspace / "scripts/backup-db.sh"
         self.restore_verify_sh = self.workspace / "scripts/restore-verify.sh"
