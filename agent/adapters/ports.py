@@ -50,6 +50,35 @@ class ToolCall:
 
 
 @dataclass(frozen=True)
+class BuildOutcome:
+    """``sandbox.build`` 结果：构建/契约 Smoke 退出状态与脱敏限长日志摘要。"""
+
+    ok: bool
+    summary: str
+    # 固定枚举："workflow_permission" | "platform_unavailable" | None（普通代码构建失败）
+    error_kind: str | None = None
+
+
+@dataclass(frozen=True)
+class ProposalSubmitResult:
+    """``proposal.submit`` 成功结果：受管 PR 编号与新 ``head_sha``。"""
+
+    pr_number: int
+    head_sha: str
+    summary: str
+
+
+@dataclass(frozen=True)
+class CiStatus:
+    """``ci.read`` 结果：分级 CI 状态与脱敏诊断（失败步骤/日志切片）。"""
+
+    state: str  # "success" | "failure" | "pending"
+    head_sha: str
+    diagnostics: str = ""
+    workflow_permission_error: bool = False
+
+
+@dataclass(frozen=True)
 class ModelTurn:
     """单轮模型输出：要么调用一个工具，要么产出最终文本。"""
 
@@ -72,6 +101,29 @@ class ModelClient(Protocol):
     """星源 AgentEngine 模型客户端端口（Token 计量由 usage_tokens 回传）。"""
 
     def complete(self, messages: Sequence[ModelMessage], tools: Sequence[dict[str, Any]]) -> ModelTurn: ...
+
+
+class BuildExecutor(Protocol):
+    """独立无特权构建执行器：消费不可变 ``snapshot_id``，离线构建 + 契约验证。"""
+
+    def build(self, snapshot_id: str, preset: str, timeout_s: int) -> BuildOutcome: ...
+
+
+class BrokerClient(Protocol):
+    """devops-broker MCP 四动作白名单客户端（服务端维护仓库/配额/session 归属）。
+
+    ``sandbox.build`` 动作由平台绑定层映射到注入的 ``BuildExecutor``；
+    本端口承载四动作契约面（repo.read / sandbox.build / proposal.submit / ci.read）。
+    """
+
+    def repo_read(self, paths: Sequence[str]) -> dict[str, bytes]: ...
+
+    def sandbox_build(self, snapshot_id: str, preset: str) -> BuildOutcome: ...
+
+    def proposal_submit(self, base_sha: str, expected_head_sha: str, title: str,
+                        diff: str) -> ProposalSubmitResult: ...
+
+    def ci_read(self) -> CiStatus: ...
 
 
 TraceSink = Callable[[dict[str, Any]], None]
@@ -97,6 +149,7 @@ class PolicyProtectedPath(RuntimeError):
 
 
 __all__ = [
-    "ExecResult", "SandboxProvider", "ToolCall", "ModelTurn", "ModelMessage",
-    "ModelClient", "TraceSink", "ToolSchemaError", "BudgetExhausted", "PolicyProtectedPath",
+    "ExecResult", "SandboxProvider", "ToolCall", "BuildOutcome", "ProposalSubmitResult",
+    "CiStatus", "ModelTurn", "ModelMessage", "ModelClient", "BuildExecutor",
+    "BrokerClient", "TraceSink", "ToolSchemaError", "BudgetExhausted", "PolicyProtectedPath",
 ]

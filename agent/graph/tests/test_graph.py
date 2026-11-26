@@ -1,0 +1,443 @@
+"""agent.graph 编排图离线单元测试（确定性、预算硬上限、受保护路径透传、零认证材料）。
+
+全部使用注入的确定性假件（FakeModel/FakeSandbox/FakeBuilder/FakeBroker/FakeClock），
+不访问网络、不启动容器、不引入第三方依赖。
+"""
+
+from __future__ import annotations
+
+import json
+import unittest
+
+from agent.adapters.ports import (
+    BuildOutcome,
+    CiStatus,
+    ExecResult,
+    ModelTurn,
+    PolicyProtectedPath,
+    ProposalSubmitResult,
+    ToolCall,
+)
+from agent.graph import (
+    BUDGET_EXHAUSTED,
+    CI_PENDING,
+    PLATFORM_UNAVAILABLE,
+    PROTECTED_PATH,
+    SUCCESS,
+    TOOL_VIOLATION,
+    WORKFLOW_PERMISSION,
+    BudgetConfig,
+    GraphRuntime,
+    Ports,
+    State,
+    scan_hits,
+    write_human_todo,
+)
+from agent.graph.human_todo import render_human_todo
+
+DIFF = (
+    "diff --git a/Dockerfile b/Dockerfile\n"
+    "new file mode 100644\n"
+    "--- /dev/null\n"
+    "+++ b/Dockerfile\n"
+    "@@ -0,0 +1,3 @@\n"
+    "+FROM golang:1.23 AS build\n"
+    "+FROM gcr.io/distroless/static\n"
+    "+COPY --from=build /app /app\n"
+)
+
+BASE_SHA = "a" * 40
+HEAD_SHA = "b" * 40
+NEW_HEAD_SHA = "c" * 40
+
+
+# ---- 确定性假件 ----
+
+class FakeModel:
+    def __init__(self, turns):
+        self._turns = list(turns)
+        self.calls = []
+
+    def complete(self, messages, tools):
+        self.calls.append(tuple(messages))
+        if not self._turns:
+            raise AssertionError("unexpected extra model call: budget ledger let the graph run too far")
+        return self._turns.pop(0)
+
+
+class FakeSandbox:
+    def __init__(self, snapshot_id="snap-0001"):
+        self.files: dict[str, bytes] = {}
+        self.snapshot_id = snapshot_id
+        self.snapshots = 0
+        self.destroyed = False
+        self.executed: list[str] = []
+
+    def exec_command(self, command, timeout_s):
+        self.executed.append(command)
+        return ExecResult(exit_code=0, output="", truncated=False)
+
+    def read_file(self, rel_path):
+        return self.files.get(rel_path)
+
+    def write_file(self, rel_path, content):
+        self.files[rel_path] = content
+
+    def list_files(self, rel_dir="."):
+        return tuple(sorted(self.files))
+
+    def export_snapshot(self):
+        self.snapshots += 1
+        return self.snapshot_id
+
+    def destroy(self):
+        self.destroyed = True
+
+
+class FakeBuilder:
+    def __init__(self, outcomes, on_build=None):
+        self._outcomes = list(outcomes)
+        self.calls = []
+        self._on_build = on_build
+
+    def build(self, snapshot_id, preset, timeout_s):
+        self.calls.append((snapshot_id, preset, timeout_s))
+        if self._on_build is not None:
+            self._on_build()
+        if not self._outcomes:
+            raise AssertionError("unexpected extra build: budget ledger let the graph run too far")
+        return self._outcomes.pop(0)
+
+
+class FakeBroker:
+    def __init__(self, files=None, submit_result=None, submit_error=None,
+                 ci=None, read_error=None):
+        self.files = files if files is not None else REPO_FILES
+        self.submit_result = submit_result or ProposalSubmitResult(
+            pr_number=7, head_sha=NEW_HEAD_SHA, summary="managed PR created")
+        self.submit_error = submit_error
+        self._ci = ci if ci is not None else [CiStatus(state="success", head_sha=NEW_HEAD_SHA)]
+        self.read_error = read_error
+        self.read_calls = 0
+        self.submit_calls = []
+        self.ci_calls = 0
+        self.sandbox_build_calls = 0
+
+    def repo_read(self, paths):
+        self.read_calls += 1
+        if self.read_error is not None:
+            raise self.read_error
+        return dict(self.files)
+
+    def sandbox_build(self, snapshot_id, preset):
+        # 生产由平台绑定层映射到注入的 BuildExecutor；图内不直接调用该动作。
+        self.sandbox_build_calls += 1
+        raise NotImplementedError("sandbox.build is delegated to the BuildExecutor port")
+
+    def proposal_submit(self, base_sha, expected_head_sha, title, diff):
+        self.submit_calls.append({
+            "base_sha": base_sha,
+            "expected_head_sha": expected_head_sha,
+            "title": title,
+            "diff": diff,
+        })
+        if self.submit_error is not None:
+            raise self.submit_error
+        return self.submit_result
+
+    def ci_read(self):
+        self.ci_calls += 1
+        if callable(self._ci):
+            return self._ci()
+        return self._ci.pop(0)
+
+
+class FakeClock:
+    def __init__(self, value=1000.0):
+        self.value = float(value)
+
+    def __call__(self):
+        return self.value
+
+
+REPO_FILES = {
+    "go.mod": b"module example.com/demo\n\ngo 1.23\n",
+    "main.go": b"package main\n\nfunc main() {}\n",
+}
+
+
+def shell_turn(usage=120):
+    return ModelTurn(tool_call=ToolCall(name="shell", arguments={"unified_diff": DIFF}),
+                     usage_tokens=usage)
+
+
+def scenario(model_turns, build_outcomes, *, files=None, submit_result=None,
+             submit_error=None, ci=None, read_error=None, config=None, clock=None,
+             skills=("containerize-go-http",), on_build=None):
+    """装配固定场景并运行一次；返回 (state, ports, sandbox, traces)。"""
+    traces: list = []
+    sandbox = FakeSandbox()
+    model = FakeModel(model_turns)
+    builder = FakeBuilder(build_outcomes, on_build=on_build)
+    broker = FakeBroker(files=files, submit_result=submit_result, submit_error=submit_error,
+                        ci=ci, read_error=read_error)
+    ports = Ports(model=model, sandbox=sandbox, builder=builder, broker=broker,
+                  trace=lambda event: traces.append(event))
+    state = State(session_id="sess-1", repo="student-app", base_sha=BASE_SHA,
+                  expected_head_sha=HEAD_SHA, title="containerize demo")
+    runtime = GraphRuntime(ports, config=config or BudgetConfig(),
+                           clock=clock or FakeClock(), skills=skills)
+    return runtime.run(state), ports, sandbox, traces
+
+
+class NormalProgressionTest(unittest.TestCase):
+    def test_success_walks_every_phase_once(self):
+        state, ports, sandbox, traces = scenario([shell_turn()], [BuildOutcome(ok=True, summary="build ok")])
+
+        self.assertEqual(state.termination, SUCCESS)
+        self.assertEqual(state.visited_phases,
+                         ["analyze", "propose", "sandbox_build", "proposal_submit", "ci_read"])
+        self.assertEqual((state.rounds_used, state.builds_used, state.tokens_used), (0, 1, 120))
+        self.assertIsNone(state.human_todo_md)
+        self.assertFalse(sandbox.destroyed, "success must keep the sandbox")
+
+        # 分析走真实确定性分析器（键名与结构，不含文件正文）
+        self.assertEqual(state.analysis["language_stack"], ["go"])
+        self.assertEqual(state.context["repo_files_count"], 2)
+        self.assertEqual(state.context["skills"], ["containerize-go-http"])
+        self.assertIn("language_stack", state.context["analysis"])
+
+        # 提案 diff 写入沙箱并冻结快照，构建消费同一 snapshot_id
+        self.assertEqual(sandbox.files["proposal.diff"], DIFF)
+        self.assertEqual(sandbox.snapshots, 1)
+        self.assertEqual(ports.builder.calls[0][0], sandbox.snapshot_id)
+        self.assertEqual(state.snapshot_id, sandbox.snapshot_id)
+
+        # Broker 收到会话绑定的 base/head 与 diff（错误透传通道）
+        self.assertEqual(ports.broker.submit_calls[0]["base_sha"], BASE_SHA)
+        self.assertEqual(ports.broker.submit_calls[0]["expected_head_sha"], HEAD_SHA)
+        self.assertEqual(ports.broker.submit_calls[0]["diff"], DIFF)
+        self.assertEqual(state.proposal.pr_number, 7)
+
+        # TraceSink 收到的正是脱敏后的同一事件流
+        self.assertEqual(traces, state.trace)
+        self.assertEqual([e["node"] for e in state.trace],
+                         ["analyze", "propose", "sandbox_build", "proposal_submit",
+                          "ci_read", "finalize"])
+
+
+class BudgetLedgerTest(unittest.TestCase):
+    def test_build_budget_exhaustion_escalates_with_human_todo(self):
+        config = BudgetConfig(max_builds=6)
+        state, ports, sandbox, _ = scenario(
+            [shell_turn(usage=10) for _ in range(6)],
+            [BuildOutcome(ok=False, summary="compile error: main.go:3") for _ in range(6)],
+            config=config,
+        )
+
+        self.assertEqual(state.termination, BUDGET_EXHAUSTED)
+        self.assertEqual(state.builds_used, 6)
+        self.assertEqual(state.rounds_used, 0)
+        self.assertEqual(ports.builder.calls.__len__(), 6)
+        self.assertEqual(ports.broker.submit_calls, [])
+        self.assertEqual(state.visited_phases, ["analyze"] + ["propose", "sandbox_build"] * 6)
+        self.assertTrue(sandbox.destroyed)
+        self.assertIn("sandbox.build 次数：`6 / 6`", state.human_todo_md)
+        self.assertIn("`budget_exhausted`", state.human_todo_md)
+
+    def test_ci_round_budget_exhaustion(self):
+        config = BudgetConfig(max_rounds=3, max_builds=6)
+        failures = [CiStatus(state="failure", head_sha=NEW_HEAD_SHA,
+                             diagnostics="pr-checks failed: go test ./...") for _ in range(3)]
+        state, ports, sandbox, _ = scenario(
+            [shell_turn() for _ in range(3)],
+            [BuildOutcome(ok=True, summary="ok") for _ in range(3)],
+            ci=failures, config=config,
+        )
+
+        self.assertEqual(state.termination, BUDGET_EXHAUSTED)
+        self.assertEqual(state.rounds_used, 3)
+        self.assertEqual(state.builds_used, 3)
+        self.assertEqual(len(ports.broker.submit_calls), 3)
+        self.assertEqual(ports.broker.ci_calls, 3)
+        self.assertEqual(len(state.ci_results), 3)
+        self.assertTrue(sandbox.destroyed)
+        self.assertIn("CI 自修轮数：`3 / 3`", state.human_todo_md)
+        self.assertEqual(len(state.context["ci_diagnostics"]), 3)
+
+    def test_wallclock_budget_exhaustion_blocks_next_dispatch(self):
+        clock = FakeClock(1000.0)
+
+        def slow_build():
+            clock.value += 1300.0  # 超过 20 分钟上限
+
+        config = BudgetConfig(max_wallclock_s=1200)
+        state, ports, sandbox, _ = scenario(
+            [shell_turn()],
+            [BuildOutcome(ok=True, summary="ok")],
+            config=config, clock=clock, on_build=slow_build,
+        )
+
+        self.assertEqual(state.termination, BUDGET_EXHAUSTED)
+        self.assertGreater(state.elapsed_s, 1200)
+        self.assertEqual(ports.broker.submit_calls, [])
+        self.assertEqual(state.visited_phases, ["analyze", "propose", "sandbox_build"])
+        self.assertTrue(sandbox.destroyed)
+        self.assertIn("墙钟耗时", state.human_todo_md)
+
+    def test_token_budget_exhaustion(self):
+        config = BudgetConfig(max_tokens=1000)
+        state, ports, _, _ = scenario([shell_turn(usage=5000)], [], config=config)
+
+        self.assertEqual(state.termination, BUDGET_EXHAUSTED)
+        self.assertEqual(state.tokens_used, 5000)
+        self.assertEqual(state.builds_used, 0)
+        self.assertEqual(ports.builder.calls, [])
+        self.assertIn("模型 Token：`5000 / 1000`", state.human_todo_md)
+
+
+class FailurePassthroughTest(unittest.TestCase):
+    def test_protected_path_error_is_passed_through_and_escalated(self):
+        exc = PolicyProtectedPath([
+            ".github/workflows/ci.yaml",
+            "CODEOWNERS",
+        ])
+        state, ports, sandbox, _ = scenario(
+            [shell_turn()], [BuildOutcome(ok=True, summary="ok")], submit_error=exc,
+        )
+
+        self.assertEqual(state.termination, PROTECTED_PATH)
+        self.assertEqual(state.protected_paths, [".github/workflows/ci.yaml", "CODEOWNERS"])
+        self.assertIn("docs/proposals/*.md", state.escalation_detail)
+        self.assertEqual(len(ports.broker.submit_calls), 1)
+        self.assertEqual(ports.broker.submit_calls[0]["diff"], DIFF)
+        self.assertTrue(sandbox.destroyed)
+        self.assertIn("`CODEOWNERS`", state.human_todo_md)
+        self.assertIn("ERR_POLICY_PROTECTED_PATH", state.escalation_detail)
+
+    def test_platform_failure_from_broker_submit(self):
+        state, _, sandbox, _ = scenario(
+            [shell_turn()], [BuildOutcome(ok=True, summary="ok")],
+            submit_error=RuntimeError("Broker request rejected (HTTP 503)"),
+        )
+        self.assertEqual(state.termination, PLATFORM_UNAVAILABLE)
+        self.assertIn("HTTP 503", state.escalation_detail)
+        self.assertTrue(sandbox.destroyed)
+
+    def test_platform_failure_from_repo_read(self):
+        state, ports, _, _ = scenario(
+            [], [], read_error=RuntimeError("broker unreachable"),
+        )
+        self.assertEqual(state.termination, PLATFORM_UNAVAILABLE)
+        self.assertEqual(ports.builder.calls, [])
+        self.assertEqual(state.visited_phases, ["analyze"])
+
+    def test_workflow_permission_error_stops_self_heal(self):
+        state, ports, _, _ = scenario(
+            [shell_turn()],
+            [BuildOutcome(ok=False, summary="workflow scope", error_kind="workflow_permission")],
+        )
+        self.assertEqual(state.termination, WORKFLOW_PERMISSION)
+        self.assertEqual(state.builds_used, 1)
+        self.assertEqual(ports.broker.submit_calls, [])
+
+    def test_unknown_tool_is_rejected(self):
+        turn = ModelTurn(tool_call=ToolCall(name="write_file", arguments={}), usage_tokens=10)
+        state, ports, _, _ = scenario([turn], [])
+        self.assertEqual(state.termination, TOOL_VIOLATION)
+        self.assertEqual(ports.builder.calls, [])
+
+    def test_ci_pending_hands_off_to_notifier_wake(self):
+        state, _, _, _ = scenario(
+            [shell_turn()], [BuildOutcome(ok=True, summary="ok")],
+            ci=[CiStatus(state="pending", head_sha=NEW_HEAD_SHA)],
+        )
+        self.assertEqual(state.termination, CI_PENDING)
+        self.assertIn("ksadk_resume", state.escalation_detail)
+
+
+class DeterminismTest(unittest.TestCase):
+    def _budget_run(self):
+        config = BudgetConfig(max_builds=2)
+        state, _, _, _ = scenario(
+            [shell_turn(usage=10), shell_turn(usage=10)],
+            [BuildOutcome(ok=False, summary="boom"), BuildOutcome(ok=False, summary="boom")],
+            config=config,
+        )
+        return state
+
+    def test_same_input_same_output(self):
+        first, second = self._budget_run(), self._budget_run()
+        record1 = json.dumps(first.to_record(), sort_keys=True, ensure_ascii=False)
+        record2 = json.dumps(second.to_record(), sort_keys=True, ensure_ascii=False)
+        self.assertEqual(record1, record2)
+        self.assertEqual(first.human_todo_md, second.human_todo_md)
+        self.assertEqual(first.trace, second.trace)
+
+    def test_record_excludes_diff_payload(self):
+        record = json.dumps(self._budget_run().to_record(), sort_keys=True, ensure_ascii=False)
+        self.assertNotIn("FROM golang:1.23 AS build", record, "diff 正文不得进入 Checkpoint/Trace")
+        self.assertNotIn("unified_diff", record)
+
+
+class ZeroAuthMaterialTest(unittest.TestCase):
+    def test_context_trace_and_human_todo_are_redacted(self):
+        files = {
+            "go.mod": b"module example.com/demo\n\ngo 1.23\n",
+            "main.go": b"package main\n\nfunc main() {}\n",
+            "README.md": b"demo token ghp_0123456789abcdefghijklmn\n",
+        }
+        failing_ci = [
+            CiStatus(state="failure", head_sha=NEW_HEAD_SHA,
+                     diagnostics="panic: AKIAABCDEFGHIJKLMNOP password hunter2secretvalue")
+            for _ in range(3)
+        ]
+        state, ports, sandbox, traces = scenario(
+            [shell_turn() for _ in range(4)],
+            [BuildOutcome(ok=False, summary="build failed: Authorization: Bearer abcdefghijklmnopqrstuvwx"),
+             BuildOutcome(ok=True, summary="ok"),
+             BuildOutcome(ok=True, summary="ok"),
+             BuildOutcome(ok=True, summary="ok")],
+            files=files, ci=failing_ci,
+            config=BudgetConfig(max_rounds=3, max_builds=6),
+        )
+
+        self.assertEqual(state.termination, BUDGET_EXHAUSTED)
+        self.assertEqual(scan_hits(state.context), [])
+        self.assertEqual(scan_hits(state.trace), [])
+        self.assertEqual(scan_hits(state.human_todo_md or ""), [])
+        self.assertEqual(scan_hits(state.to_record()), [])
+        self.assertEqual(traces, state.trace, "sink must receive the sanitized events")
+
+        # 模型上下文同样零认证材料
+        for messages in ports.model.calls:
+            for message in messages:
+                self.assertEqual(scan_hits(message.content), [])
+
+        # 构建摘要已在落账前打码，原始凭据形态不出现
+        self.assertNotIn("abcdefghijklmnopqrstuvwx", json.dumps(state.build_results))
+        self.assertNotIn("hunter2secretvalue", json.dumps(state.ci_results))
+
+        # diff 正文只存在于沙箱，不进入 Trace/human-todo
+        self.assertEqual(sandbox.files["proposal.diff"], DIFF)
+        self.assertNotIn("distroless", json.dumps(state.trace))
+
+
+class HumanTodoFileTest(unittest.TestCase):
+    def test_render_is_deterministic_and_writes_utf8(self):
+        state = State(session_id="sess-1", base_sha=BASE_SHA, expected_head_sha=HEAD_SHA,
+                      title="t")
+        state.termination = BUDGET_EXHAUSTED
+        state.escalation_detail = "预算上限触发：synthetic"
+        text = render_human_todo(state, BudgetConfig())
+        self.assertEqual(text, render_human_todo(state, BudgetConfig()))
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            path = f"{tmp}/human-todo.md"
+            write_human_todo(path, text)
+            with open(path, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), text)
+
+
+if __name__ == "__main__":
+    unittest.main()

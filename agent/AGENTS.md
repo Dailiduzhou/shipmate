@@ -44,6 +44,16 @@
   - 模型单任务 Token 上限：按配置硬截断
 - **止损升级**：达到任一预算上限，或遇到 GitHub Workflow 权限报错、平台不可达、需修改受保护控制路径时，立即停止循环、吊销会话、销毁沙箱并输出结构化人工待办 `human-todo.md`（对受保护文件的修改建议仅写为 `docs/proposals/*.md` 补丁）。
 
+### 2.1 离线骨架与测试入口
+
+当前实现为纯标准库的可测试骨架（`agent/graph/{state,runtime,nodes,ports,human_todo,sanitize}.py`），全部外部能力经 `agent/adapters/ports.py` 的 Protocol 注入（`ModelClient` / `SandboxProvider` / `BuildExecutor` / `BrokerClient` / `TraceSink`），不 import `langgraph`/`ksadk`；接入星源 AgentEngine 时由平台绑定层替换端口实现，节点函数与预算账本语义不变。
+
+- 预算账本每节点执行前后各校验一次（`GraphRuntime._budget_reason`）：墙钟 / Token / 自修轮数 / 构建次数任一超限即 Fail-Closed 终止；
+- 失败终态统一走 `_finalize`：销毁沙箱、渲染 `human-todo.md`、把每个脱敏事件推送 `TraceSink`（与 `State.trace` 逐条一致）；
+- `State.to_record()` 是持久化 Checkpoint 载荷，**不含 diff 正文与认证材料**（diff 只写入沙箱 `proposal.diff`）。
+
+离线测试：`python3 -B -m unittest discover -s agent/graph -p 'test_*.py'` 与 `-s agent/skills`（共 28 例：正常推进、四类预算耗尽、受保护路径错误透传、Workflow 权限止损、CI pending 交接、确定性、上下文/Trace/human-todo 零认证材料）。
+
 ### 3. `agent/skills/`：经审查只读流程规程
 - 首版固化两个纯文本只读 Skill：`containerize-go-http`（对齐 `student-app` 多阶段加固、三探针、`SIGTERM`、`expand` 迁移规范）与 `fix-ci-failure`（消费 `ci.read` 诊断并在沙箱修复编译/Lint/单测/迁移兼容报错，严禁弱化测试断言）。
 - 仓库自带的脚本或自定义 Skill 一律按不可信代码隔离在沙箱内看待，绝不自动挂载至 `AgentEngine`。
