@@ -81,6 +81,42 @@ shipmate/                                  # 工作区根（对应控制面主�
 | **Deployer** | `INITIAL_DEPLOY_FAILED` | 空白环境首次部署失败，无历史 `previous` 槽位可回退 | 销毁失败候选容器，保留日志并告警 |
 | **Deployer** | `ManualRequired` | 回滚时 `previous` 旧槽位亦不健康，自动收敛无法恢复服务 | 冻结自动轮询变更，发送 `P0_CRITICAL` 人工值守告警 |
 
+#### 2.1 模块细分错误码（上表之外的模块内分类，随模块代码集中定义）
+
+上表是跨域公共字典；下列码由各模块在自身 `codes.go`/`errcodes.go` 中集中定义，用于把「哪一步失败」精确写进 `deploy-events.jsonl`、告警 `err_code` 与进程退出码，**不替代**上表的对外语义。
+
+| 所属域 | 错误码 | 触发条件 | 系统标准处置 |
+| --- | --- | --- | --- |
+| **Broker** | `ERR_POLICY_PATCH_INVALID` | 补丁不是 `100644` 普通 UTF-8 文本、超大、二进制或路径形状非法 | HTTP 400，写 `rejected` 审计，不创建任何远端 Git 对象 |
+| **Broker** | `ERR_REQUEST_INVALID` | 请求体缺少补丁/必填字段等入参语义错误 | HTTP 400 拒绝 |
+| **Broker** | `ERR_REPO_SUBMIT_FAILED` | Git Data API 建 Blob/Tree/Commit/引用/PR 任一步失败 | Fail-Closed：不部分提交，`rejected` 审计 + 502 |
+| **Broker** | `ERR_SUBMIT_CAS_CONFLICT` / `ERR_HEAD_CAS_MISMATCH` | 分支引用与 `expected_head_sha` 不符（并发提交保护） | 409/502 拒绝，要求重新读取基线后再提案 |
+| **Broker** | `ERR_UPSTREAM_UNAVAILABLE` | GitHub API 不可用或返回异常 | 502/503 拒绝，调用方可重试，绝不本地兜底构造 |
+| **Broker** | `ERR_MCP_METHOD_NOT_FOUND` | MCP 方法/工具不在四动作白名单 | JSON-RPC 错误 + `rejected` 审计 |
+| **Broker** | `ERR_REPO_READ_FAILED` | 仓库读取适配器失败（哈希不符、截断 tree、symlink、超限、重定向） | 502，响应零内容外泄 |
+| **Broker** | `ERR_QUOTA_EXCEEDED` | 会话配额或速率超限 | 429/403 拒绝 |
+| **Notifier** | `ERR_SESSION_CLOSED` | Webhook 命中的会话已关闭/超预算 | 丢弃该事件，记录结构化日志，不唤醒 |
+| **Notifier** | `ERR_SESSION_HEAD_REWIND` | 事件 `head_sha` 早于会话当前基线（回退/重放） | 丢弃并记录，不唤醒 |
+| **Deployer** | `ERR_CANDIDATE_REJECTED` (`8`) | 切流前候选未就绪（healthy/`/readyz`/`/version`/`/internal/smoke` 任一失败） | 中止并销毁候选槽位，活跃旧槽位零中断 |
+| **Deployer** | `ERR_CANDIDATE_ROLLED_BACK` (`7`) | 切流后观察窗口判定候选故障，已自动切回 `N-1` | 恢复 `Caddyfile.prev`、销毁失败候选、写 `failed_release_ids` 并告警 |
+| **Deployer** | `ERR_PREFLIGHT_FAILED` (`9`) | 非活跃槽位端口占用、磁盘/Inode 余量不足、镜像摘要不可达 | 切流前止损，不触碰在线容器 |
+| **Deployer** | `ERR_BACKUP_GATE_FAILED` (`10`) | 发布前快速备份门禁失败或备份脚本 SHA256 与 host-policy 固化值不符 | 硬阻断发布（`expand` 迁移绝不越过备份门禁） |
+| **Deployer** | `ERR_MIGRATION_FAILED` (`11`) | 迁移容器以 `41–44` 之外的未知退出码失败 | 隔离该 `release_id`，告警，不拉起候选槽位 |
+| **Deployer** | `ERR_MANIFEST_FETCH_FAILED` (`12`) | 清单拉取（含抖动退避与 ETag 条件请求）失败 | 本轮跳过，Timer 下轮重试，不改变线上状态 |
+| **Deployer** | `ERR_HOST_LOCK_BUSY` (`13`) | `flock` 排他锁超时未获取 | 直接退出，不并发写 WAL/state |
+| **Deployer** | `ERR_STATE_DAMAGED` | `state.json`/`journal.json` 严格解码失败（含被篡改） | 停止一切副作用并告警；不猜测状态、不自动修复 |
+| **Deployer** | `ERR_SLOT_CONFIG_MISSING` | 宿主缺少 `manifest.config_revision` 对应配置文件 | 拒绝启动候选槽位，发布中止 |
+| **Notifier/告警** | `PRE_CUTOVER_BLOCKED` | 切流前门禁（迁移/校验/授权）阻断 | `P1_HIGH` 告警，线上零变更 |
+| **Notifier/告警** | `AUTO_ROLLBACK_COMPLETED` | 观察窗口自动回滚完成 | 告警并附回退耗时与失败 `release_id` |
+| **Notifier/告警** | `ERR_BACKUP_FAILED` | 定时/发布前备份失败（`backup-db.sh` 非零退出） | `P1_HIGH` 告警；发布前门禁场景直接阻断发布 |
+| **Notifier/告警** | `ERR_HOST_DISK_USAGE_HIGH` / `ERR_HOST_INODE_USAGE_HIGH` | 磁盘/Inode 余量低于阈值 | 告警，避免镜像/日志/备份写满宿主 |
+| **Notifier/告警** | `ERR_TLS_CERT_EXPIRING` | 证书有效期 `< 14` 天 | 告警提示续期，不改动线上路由 |
+| **Notifier/告警** | `ERR_CONTAINER_OOM` | 槽位容器内存超限（`512m`）被 OOM kill | 告警；若发生在观察窗口则按候选故障回滚 |
+| **Notifier/告警** | `ERR_WAKE_DELIVERY_FAILED` | CI 自修唤醒重试预算耗尽 | 停止重试并转为人类告警 |
+| **Notifier/告警** | `ERR_ALERT_SPOOL_FAILED` | 告警外发失败且落盘兜底也失败 | 进程非零退出（CLI 退出码 `5`），由宿主守护告警 |
+
+> 凡可能触发人类告警的码，必须在 `student-ops/runbooks/<code>.md` 提供值守手册；该对应关系由 `internal/events` 的覆盖测试强制（缺手册即测试失败），避免「告警指向不存在的手册」。
+
 ---
 
 ## 三、分阶段实施路线与十道硬性门禁

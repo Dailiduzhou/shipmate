@@ -124,6 +124,44 @@ const (
 // 排障手册绑定与标准步骤名
 // ---------------------------------------------------------------------------
 
+// AlertCodes 返回可能进入人类告警载荷的 err_code 全集（notifier 的告警域 +
+// Deployer 运营码）。每一码必须在 student-ops/runbooks/<code>.md 提供值守手册；
+// 该对应关系由 events_test.go 强制，避免告警指向不存在的手册。
+func AlertCodes() []string {
+	return []string{
+		ErrCodeAuthInvalid,
+		ErrCodeSchemaStrict,
+		ErrCodeAuditUnavailable,
+		ErrCodePolicyProtectedPath,
+		ErrCodeMigrationBundleMismatch,
+		ErrCodeMigrationLockBusy,
+		ErrCodeMigrationDriftOrTamper,
+		ErrCodeMigrationSQLFailed,
+		ErrCodeManifestUnauthorized,
+		ErrCodeDependencyDBDown,
+		CodeInitialDeployFailed,
+		CodeManualRequired,
+		// 运营/宿主与告警域码（notifier、Deployer 细分码）。
+		"PRE_CUTOVER_BLOCKED",
+		"AUTO_ROLLBACK_COMPLETED",
+		"ERR_BACKUP_FAILED",
+		"ERR_BACKUP_GATE_FAILED",
+		"ERR_HOST_DISK_USAGE_HIGH",
+		"ERR_HOST_INODE_USAGE_HIGH",
+		"ERR_TLS_CERT_EXPIRING",
+		"ERR_CONTAINER_OOM",
+		"ERR_WAKE_DELIVERY_FAILED",
+		"ERR_ALERT_SPOOL_FAILED",
+		"ERR_STATE_DAMAGED",
+		"ERR_CANDIDATE_REJECTED",
+		"ERR_CANDIDATE_ROLLED_BACK",
+		"ERR_PREFLIGHT_FAILED",
+		"ERR_MANIFEST_FETCH_FAILED",
+		"ERR_HOST_LOCK_BUSY",
+		"ERR_SLOT_CONFIG_MISSING",
+	}
+}
+
 // RunbookPath 返回错误码一一对应的排障手册相对路径
 // （student-ops/runbooks/<ERR_CODE>.md）。错误码非法（含路径穿越字符）时返回空串，
 // 调用方必须跳过绑定而不是拼接任意路径。

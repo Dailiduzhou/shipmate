@@ -363,3 +363,27 @@ func TestTrimToLimit(t *testing.T) {
 		t.Fatalf("zero limit wrong: %q", got)
 	}
 }
+
+// TestAlertCodesHaveRunbooks 强制「告警码 → 值守手册」的零漂移对应关系：
+// internal/events.AlertCodes() 中每一码都必须在 student-ops/runbooks/<code>.md 有手册。
+func TestAlertCodesHaveRunbooks(t *testing.T) {
+	for _, code := range AlertCodes() {
+		rel := RunbookPath(code)
+		if rel == "" {
+			t.Fatalf("alert code %q is not a valid error code", code)
+		}
+		path := filepath.Join("..", "..", "student-ops", rel)
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("alert code %q has no runbook at %s: %v", code, path, err)
+		}
+	}
+}
+
+// TestRunbookPathRejectsTraversal 保证错误码不会拼出越界路径。
+func TestRunbookPathRejectsTraversal(t *testing.T) {
+	for _, bad := range []string{"", "../../etc/passwd", "ERR/X", "ERR X", strings.Repeat("A", 65)} {
+		if got := RunbookPath(bad); got != "" {
+			t.Fatalf("RunbookPath(%q) = %q, want empty", bad, got)
+		}
+	}
+}
