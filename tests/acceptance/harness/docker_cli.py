@@ -191,7 +191,10 @@ def psql(cfg: Config, sql: str, *, db: Optional[str] = None,
     args = ["exec", "-i"]
     if password is not None:
         args += ["-e", f"PGPASSWORD={password}"]
-    args += [container, "psql", "-v", "ON_ERROR_STOP=1", "-X"]
+    args += [container, "psql", "-v", "ON_ERROR_STOP=1", "-X",
+             # tuples-only + unaligned: every caller parses single scalar
+             # answers (`endswith("1")`, rolname regex) off stdout.
+             "-tA"]
     if user:
         args += ["-U", user]
     if db:

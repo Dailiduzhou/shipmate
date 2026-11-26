@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import socket
 import tempfile
@@ -529,11 +530,22 @@ class Stage:
         """Build the real candidate image from student-app/ and record its
         registry digest; then derive the expand-overlay image for DATA01."""
         cfg = self.cfg
+        st = self.state.get("app_image") or {}
+        ref = f"{cfg.docker.app_image_name}:{cfg.docker.app_image_tag}"
+        if not (st.get("digest") and dc.image_exists(ref)):
+            self._build_app_image(ref)
+        # Derived artifacts are keyed off the image that just resolved: a resumed
+        # stage (`make stage` twice, or an interrupted first run) must still
+        # materialise the DATA01 expand overlay and the release-request field
+        # sets, otherwise DATA01/DEP silently run without them.
+        self._build_expand_overlay()
+        self._write_release_requests()
+
+    def _build_app_image(self, ref: str) -> None:
+        """Build + push the real candidate image from student-app/."""
+        cfg = self.cfg
         key = "app_image"
         st = self.state.get(key) or {}
-        ref = f"{cfg.docker.app_image_name}:{cfg.docker.app_image_tag}"
-        if st.get("digest") and dc.image_exists(ref):
-            return
         if not (cfg.student_app_dir / "Dockerfile").exists():
             raise EnvNotProvisioned(
                 f"student-app Dockerfile missing under {cfg.student_app_dir} "
@@ -555,9 +567,6 @@ class Stage:
                    "target_version": self.highest_migration_version(mig_dir)})
         self.state[key] = st
         self._save_state()
-        # expand overlay for DATA01: append a synthetic additive migration
-        self._build_expand_overlay()
-        self._write_release_requests()
 
     def extract_image_dir(self, image_ref: str, container_dir: str,
                           dest: Path) -> list[str]:
