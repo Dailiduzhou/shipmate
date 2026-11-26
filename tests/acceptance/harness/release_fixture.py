@@ -31,7 +31,7 @@ from urllib.parse import parse_qs, urlparse
 class ReleaseFixture:
     def __init__(self, owner: str = "shipmate-fixture", repo: str = "student-ops",
                  ops_repo_id: int = 424242, workflow_id: int = 7,
-                 attempt: int = 1, head_branch: str = "main"):
+                 attempt: int = 1, head_branch: str = "main", port: int = 17871):
         self.owner = owner
         self.repo = repo
         self.ops_repo_id = ops_repo_id
@@ -39,11 +39,14 @@ class ReleaseFixture:
         self.attempt = attempt
         self.head_branch = head_branch
         self.valid_run_ids: set[int] = {1001}   # approval runs the fixture will vouch for
+        self.runs: dict[int, dict] = {}         # run_id -> WorkflowRun payload (fixture mode)
         self.approve_success: bool = True       # conclusion of approve-production job
         self.releases: list[dict] = []          # oldest -> newest
         self.assets: dict[str, tuple[bytes, str]] = {}  # url -> (body, etag)
         self.prod_records: dict[str, dict] = {}  # ref -> prod record dict
         self.ops_commit: str = "f" * 40
+        self.port = port          # 0 = 由内核分配（离线单测避免与在跑的套件抢端口）
+        self._bound_port: Optional[int] = None
         self._server: Optional[HTTPServer] = None
         self._lock = threading.Lock()
 
@@ -66,6 +69,34 @@ class ReleaseFixture:
             self.assets[self._asset_path(asset_id)] = (
                 body, hashlib.sha256(body).hexdigest())
 
+    def register_run(self, run_id: int, *, run_number: int, head_sha: str,
+                     attempt: int = 1, workflow_id: Optional[int] = None,
+                     event: str = "push", head_branch: str = "main",
+                     status: str = "completed", conclusion: str = "success") -> None:
+        """Publish one Workflow Run.
+
+        `internal/releaseauth.Verifier.verifyApprovalChain` requires the run
+        number to equal `manifest.generation`, the run's `head_sha` to equal
+        `manifest.ops_commit`, and the owning repository/workflow to match the
+        host policy — so every fixture-mode release registers its own run here
+        instead of relying on the single legacy 1001/run_number=1 shape.
+        """
+        with self._lock:
+            self.valid_run_ids.add(int(run_id))
+            self.runs[int(run_id)] = {
+                "id": int(run_id),
+                "status": status,
+                "conclusion": conclusion,
+                "head_sha": head_sha,
+                "head_branch": head_branch,
+                "workflow_id": int(workflow_id if workflow_id is not None
+                                   else self.workflow_id),
+                "run_attempt": attempt,
+                "run_number": int(run_number),
+                "event": event,
+                "repository": {"id": self.ops_repo_id},
+            }
+
     def register_prod_record(self, ref: str, prod: dict) -> None:
         with self._lock:
             self.prod_records[ref] = prod
@@ -81,16 +112,14 @@ class ReleaseFixture:
         # fixture verdict into a transport rejection instead of a policy one.
         return self.base_url() + self._asset_path(asset_id)
 
-    def _base_port(self) -> int:
-        return 17871
-
     # ------------------------------------------------------------------
     def start(self) -> str:
         if self._server is not None:
             return self.base_url()
         self._server = _ReusableHTTPServer(
-            ("127.0.0.1", self._base_port()),
+            ("127.0.0.1", self.port),
             functools.partial(_fixture_handler, self))
+        self._bound_port = int(self._server.server_address[1])
         threading.Thread(target=self._server.serve_forever, daemon=True).start()
         return self.base_url()
 
@@ -99,9 +128,14 @@ class ReleaseFixture:
             self._server.shutdown()
             self._server.server_close()
             self._server = None
+            self._bound_port = None
 
     def base_url(self) -> str:
-        return f"http://127.0.0.1:{self._base_port()}"
+        """资产 URL 在注册时就要固化，因此 `base_url()` 会按需启动服务：
+        port=0 时端口由内核分配，只有真正 listen 之后才能确定。"""
+        if self._bound_port is None:
+            self.start()
+        return f"http://127.0.0.1:{self._bound_port}"
 
 
 class _ReusableHTTPServer(HTTPServer):
@@ -187,6 +221,10 @@ class _fixture_handler(BaseHTTPRequestHandler):
             if run_id not in f.valid_run_ids:
                 self._send(404, {"message": "Not Found"})
                 return
+            recorded = f.runs.get(run_id)
+            if recorded is not None:
+                self._send(200, recorded)
+                return
             self._send(200, {
                 "id": run_id,
                 "status": "completed",
@@ -230,5 +268,6 @@ class _fixture_handler(BaseHTTPRequestHandler):
         self._send(404, {"message": "fixture: unknown repo path", "path": "/".join(seg)})
 
 
-def make_release_fixture(ops_repo_id: int = 424242, workflow_id: int = 7) -> ReleaseFixture:
-    return ReleaseFixture(ops_repo_id=ops_repo_id, workflow_id=workflow_id)
+def make_release_fixture(ops_repo_id: int = 424242, workflow_id: int = 7,
+                         port: int = 17871) -> ReleaseFixture:
+    return ReleaseFixture(ops_repo_id=ops_repo_id, workflow_id=workflow_id, port=port)
