@@ -451,7 +451,8 @@ func (e *Executor) Reconcile(ctx context.Context) (OrphanCleanupResults, error) 
 }
 
 func newJobID() JobID {
-	buf := make([]byte, 24)
+	// 32 字节 = 64 位 hex：同时满足审计载荷的 FieldDigest 白名单形态。
+	buf := make([]byte, 32)
 	if _, err := rand.Read(buf); err != nil {
 		panic("builder: crypto/rand unavailable: " + err.Error())
 	}

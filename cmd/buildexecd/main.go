@@ -1,0 +1,490 @@
+// Command buildexecd 是独立无特权构建守护端：在 unix 域套接字上提供
+// 快照上传、sandbox.build 作业提交/查询/取消，并维护冻结快照库与孤儿回收。
+//
+// 信任面：套接字目录 0700、socket 0600；会话身份由受信调度器预置在
+// sessions 文件（{session_id: token}）中，请求必须携带
+// `Authorization: Bearer <token>`，请求体（mcp.sandbox.build）无任何可覆盖
+// 会话的字段。审计先于副作用：账本不可用即 503，绝不降级放行。
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/Dailiduzhou/shipmate/internal/audit"
+	"github.com/Dailiduzhou/shipmate/internal/builder"
+	"github.com/Dailiduzhou/shipmate/internal/sandbox"
+	"github.com/Dailiduzhou/shipmate/internal/schema"
+)
+
+const (
+	actionBuild      = "sandbox.build"
+	maxSnapshotBytes = 64 << 20
+	maxRequestBytes  = 1 << 20
+)
+
+type config struct {
+	socketPath     string
+	stateDir       string
+	auditDir       string
+	sessionsFile   string
+	presetName     string
+	preset         builder.Preset
+	jobDeadline    time.Duration
+	reapInterval   time.Duration
+	buildkitBinary string
+	buildctlBinary string
+	dockerBinary   string
+}
+
+// fillDefaults 只补工程常量（二进制路径与超时），信任面字段一律不给默认值。
+func (c *config) fillDefaults() {
+	if c.buildkitBinary == "" {
+		c.buildkitBinary = "buildkitd"
+	}
+	if c.buildctlBinary == "" {
+		c.buildctlBinary = "buildctl"
+	}
+	if c.dockerBinary == "" {
+		c.dockerBinary = "docker"
+	}
+	if c.jobDeadline <= 0 {
+		c.jobDeadline = 30 * time.Minute
+	}
+	if c.preset.ReadyTimeout <= 0 {
+		c.preset.ReadyTimeout = 90 * time.Second
+	}
+	if c.preset.GracePeriod <= 0 {
+		c.preset.GracePeriod = 45 * time.Second
+	}
+}
+
+func (c config) validate() error {
+	switch {
+	case c.socketPath == "":
+		return errors.New("socket path is required")
+	case c.stateDir == "":
+		return errors.New("state dir is required")
+	case c.auditDir == "":
+		return errors.New("audit dir is required")
+	case c.sessionsFile == "":
+		return errors.New("sessions file is required")
+	case c.presetName == "":
+		return errors.New("preset name is required")
+	case c.reapInterval <= 0:
+		return errors.New("reap interval must be positive")
+	}
+	return nil
+}
+
+func loadConfig(args []string) (config, error) {
+	var cfg config
+	fs := flag.NewFlagSet("buildexecd", flag.ContinueOnError)
+	fs.StringVar(&cfg.socketPath, "socket", "/run/shipmate/buildexecd.sock", "unix socket path")
+	fs.StringVar(&cfg.stateDir, "state", "/var/lib/shipmate-buildexecd", "state dir (snapshots/jobs)")
+	fs.StringVar(&cfg.auditDir, "audit", "/var/lib/shipmate-buildexecd/audit", "audit chain dir")
+	fs.StringVar(&cfg.sessionsFile, "sessions", "", "JSON file {session_id: token} provisioned by the scheduler")
+	fs.StringVar(&cfg.presetName, "preset", "student-app", "build preset name")
+	fs.StringVar(&cfg.preset.PostgresRef, "postgres-ref", "", "digest-pinned postgres image for the contract DB")
+	fs.StringVar(&cfg.preset.MigrationsSHA256, "migrations-sha256", "", "migrations tree sha256 baked into the image")
+	fs.IntVar(&cfg.preset.MigrationsTargetVersion, "migrations-target", 0, "migrations target version")
+	fs.IntVar(&cfg.preset.AppPort, "app-port", 8080, "application listen port inside the container")
+	fs.DurationVar(&cfg.jobDeadline, "job-deadline", 30*time.Minute, "per-job wall clock deadline")
+	fs.DurationVar(&cfg.reapInterval, "reap-interval", time.Minute, "orphan reap interval")
+	fs.StringVar(&cfg.buildkitBinary, "buildkitd", "buildkitd", "buildkitd binary")
+	fs.StringVar(&cfg.buildctlBinary, "buildctl", "buildctl", "buildctl binary")
+	fs.StringVar(&cfg.dockerBinary, "docker", "docker", "docker binary")
+	if err := fs.Parse(args); err != nil {
+		return config{}, err
+	}
+	cfg.preset.Name = cfg.presetName
+	cfg.preset.Platform = "linux/amd64"
+	cfg.preset.ServeArgs = []string{"/app/app", "serve"}
+	cfg.preset.MigrateArgs = []string{
+		"/app/app", "migrate",
+		"--migrations-dir=/app/migrations",
+		"--target-version={{TARGET_VERSION}}",
+		"--expected-tree-sha256={{TREE_SHA256}}",
+		"--release-id={{RELEASE_ID}}",
+	}
+	cfg.preset.ConfigYAML = `db:
+  host: {{PG_HOST}}
+  port: 5432
+  name: {{DB_NAME}}
+  sslmode: disable
+  serve_user: postgres
+  migrate_user: postgres
+`
+	cfg.preset.VersionFields = []string{"app_id", "source_sha", "build_id"}
+	cfg.preset.ReadyTimeout = 90 * time.Second
+	cfg.preset.GracePeriod = 45 * time.Second
+	return cfg, nil
+}
+
+func main() {
+	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	cfg, err := loadConfig(os.Args[1:])
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "buildexecd: %v\n", err)
+		os.Exit(2)
+	}
+	if err := cfg.validate(); err != nil {
+		fmt.Fprintf(os.Stderr, "buildexecd: missing configuration: %v\n", err)
+		os.Exit(2)
+	}
+	srv, err := newServer(cfg, logger)
+	if err != nil {
+		logger.Error("buildexecd start failed", "error", err)
+		os.Exit(1)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	if err := srv.Serve(ctx); err != nil {
+		logger.Error("buildexecd terminated", "error", err)
+		os.Exit(1)
+	}
+}
+
+type server struct {
+	cfg            config
+	log            *slog.Logger
+	store          *sandbox.SnapshotStore
+	ex             builder.BuildExecutor
+	ledger         *audit.Ledger
+	tokens         map[string]string // token -> session_id
+	snapshotLimits sandbox.ArchiveLimits
+	mu             sync.Mutex
+}
+
+func newServer(cfg config, log *slog.Logger) (*server, error) {
+	cfg.fillDefaults()
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+	tokens, err := loadSessions(cfg.sessionsFile)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(cfg.stateDir, 0o700); err != nil {
+		return nil, err
+	}
+	snapLimits := sandbox.DefaultArchiveLimits()
+	store, err := sandbox.NewSnapshotStore(filepath.Join(cfg.stateDir, "snapshots"), snapLimits)
+	if err != nil {
+		return nil, err
+	}
+	payload := audit.PayloadSchema{actionBuild: {
+		"snapshot_id": {Kind: audit.FieldDigest},
+		"preset":      {Kind: audit.FieldEnum, Values: []string{cfg.presetName}},
+	}}
+	ledger, err := audit.Open(audit.Options{
+		ChainPath:     filepath.Join(cfg.auditDir, "audit.jsonl"),
+		PayloadSchema: payload,
+	})
+	if err != nil {
+		return nil, err
+	}
+	exCfg := builder.DefaultConfig(filepath.Join(cfg.stateDir, "builder"))
+	exCfg.Presets = map[string]builder.Preset{cfg.presetName: cfg.preset}
+	exCfg.JobDeadline = cfg.jobDeadline
+	exCfg.BuildkitBinary = cfg.buildkitBinary
+	exCfg.BuildctlBinary = cfg.buildctlBinary
+	exCfg.DockerBinary = cfg.dockerBinary
+	exCfg.Prober = builder.HTTPProber{}
+	exCfg.CandidateImage = func(snapshotID, jobID string) string {
+		return "shipmate-build/" + snapshotID[:12] + ":" + jobID[:12]
+	}
+	ex, err := builder.NewExecutor(exCfg)
+	if err != nil {
+		ledger.Close()
+		return nil, err
+	}
+	return &server{cfg: cfg, log: log, store: store, ex: ex, ledger: ledger, tokens: tokens, snapshotLimits: snapLimits}, nil
+}
+
+// loadSessions 读取受信调度器预置的 {session_id: token} 映射。
+func loadSessions(path string) (map[string]string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read sessions file: %w", err)
+	}
+	var pairs map[string]string
+	if err := json.Unmarshal(raw, &pairs); err != nil {
+		return nil, fmt.Errorf("parse sessions file: %w", err)
+	}
+	out := make(map[string]string, len(pairs))
+	for sessionID, token := range pairs {
+		if sessionID == "" || token == "" {
+			return nil, errors.New("sessions file must not contain empty session id or token")
+		}
+		if len(token) < 16 {
+			return nil, errors.New("session token must be at least 16 characters")
+		}
+		out[token] = sessionID
+	}
+	if len(out) == 0 {
+		return nil, errors.New("sessions file is empty: no session may be served")
+	}
+	return out, nil
+}
+
+func (s *server) Serve(ctx context.Context) error {
+	dir := filepath.Dir(s.cfg.socketPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create socket dir: %w", err)
+	}
+	_ = os.Remove(s.cfg.socketPath)
+	ln, err := net.Listen("unix", s.cfg.socketPath)
+	if err != nil {
+		return fmt.Errorf("listen unix: %w", err)
+	}
+	if err := os.Chmod(s.cfg.socketPath, 0o600); err != nil {
+		ln.Close()
+		return fmt.Errorf("chmod socket: %w", err)
+	}
+	srv := &http.Server{
+		Handler:           s.routes(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ErrorLog:          slog.NewLogLogger(s.log.Handler(), slog.LevelWarn),
+	}
+	reapCtx, stopReap := context.WithCancel(ctx)
+	defer stopReap()
+	go s.reapLoop(reapCtx)
+
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve(ln) }()
+	select {
+	case err := <-serveErr:
+		return err
+	case <-ctx.Done():
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(shutdownCtx)
+	_ = os.Remove(s.cfg.socketPath)
+	if err := s.ledger.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
+		return err
+	}
+	return nil
+}
+
+func (s *server) reapLoop(ctx context.Context) {
+	ticker := time.NewTicker(s.cfg.reapInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			out, err := s.ex.Reconcile(ctx)
+			if err != nil {
+				s.log.Warn("reconcile failed", "error", err)
+				continue
+			}
+			if len(out.RemovedJobDirs)+len(out.RemovedContainers)+len(out.RemovedNetworks) > 0 || len(out.Failures) > 0 {
+				s.log.Info("orphan reap", "dirs", len(out.RemovedJobDirs),
+					"containers", len(out.RemovedContainers), "networks", len(out.RemovedNetworks),
+					"failures", len(out.Failures))
+			}
+		}
+	}
+}
+
+func (s *server) routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /livez", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "live"})
+	})
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
+	})
+	mux.HandleFunc("GET /version", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"name": "shipmate-buildexecd", "preset": s.cfg.presetName})
+	})
+	mux.HandleFunc("POST /v1/snapshots", s.handleSnapshot)
+	mux.HandleFunc("POST /v1/builds", s.handleSubmit)
+	mux.HandleFunc("GET /v1/builds/{id}", s.handleStatus)
+	mux.HandleFunc("POST /v1/builds/{id}/cancel", s.handleCancel)
+	return mux
+}
+
+// session 从受信 token 解析会话；缺失/未知一律拒绝。
+func (s *server) session(r *http.Request) (string, bool, int) {
+	header := r.Header.Get("Authorization")
+	token, ok := strings.CutPrefix(header, "Bearer ")
+	if !ok || token == "" {
+		return "", false, http.StatusUnauthorized
+	}
+	sessionID, ok := s.tokens[token]
+	if !ok {
+		return "", false, http.StatusForbidden
+	}
+	return sessionID, true, 0
+}
+
+func (s *server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
+	sessionID, ok, status := s.session(r)
+	if !ok {
+		writeJSON(w, status, map[string]string{"code": "ERR_AUTH_INVALID"})
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxSnapshotBytes+1))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"code": schema.ErrCodeSchemaStrict})
+		return
+	}
+	if int64(len(raw)) > maxSnapshotBytes {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"code": "ERR_SNAPSHOT_TOO_LARGE"})
+		return
+	}
+	stats, err := verifyArchive(raw, s.snapshotLimits)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "ERR_SNAPSHOT_INVALID"})
+		return
+	}
+	ref, err := s.store.Mint(sessionID, func(out io.Writer) (sandbox.ArchiveStats, error) {
+		_, werr := out.Write(raw)
+		return stats, werr
+	})
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "ERR_SNAPSHOT_INVALID"})
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]string{"snapshot_id": ref.ID, "session_id": sessionID})
+}
+
+// verifyArchive 在落库前解包一次校验结构（路径逃逸/symlink/设备/超限一律拒绝），
+// 并返回解包统计供快照库登记（快照库要求归档至少含一个普通文件）。
+func verifyArchive(raw []byte, limits sandbox.ArchiveLimits) (sandbox.ArchiveStats, error) {
+	dir, err := os.MkdirTemp("", "buildexecd-verify-")
+	if err != nil {
+		return sandbox.ArchiveStats{}, err
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "s.tar")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		return sandbox.ArchiveStats{}, err
+	}
+	return sandbox.ExtractSanitizedArchive(filepath.Join(dir, "x"), path, limits)
+}
+
+func (s *server) handleSubmit(w http.ResponseWriter, r *http.Request) {
+	sessionID, ok, status := s.session(r)
+	if !ok {
+		writeJSON(w, status, map[string]string{"code": "ERR_AUTH_INVALID"})
+		return
+	}
+	input, err := schema.DecodeStrict[schema.MCPSandboxBuildInput](
+		io.LimitReader(r.Body, maxRequestBytes), maxRequestBytes, schema.NameMCPSandboxBuild)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"code": schema.ErrCodeSchemaStrict})
+		return
+	}
+	// 先审计后副作用：账本不可用即拒绝（Fail-Closed）。
+	if _, err := s.ledger.AppendIntent("buildexecd", sessionID, actionBuild, map[string]any{
+		"snapshot_id": input.SnapshotID, "preset": input.Preset,
+	}); err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "ERR_AUDIT_UNAVAILABLE"})
+		return
+	}
+	id, err := s.ex.Submit(r.Context(), builder.BuildSpec{
+		SessionID: sessionID, SnapshotID: input.SnapshotID, Preset: input.Preset,
+		IdempotencyKey: input.IdempotencyKey,
+	})
+	if err != nil {
+		code := http.StatusBadRequest
+		switch {
+		case errors.Is(err, sandbox.ErrOwnership):
+			code = http.StatusForbidden
+		case errors.Is(err, sandbox.ErrNotFound):
+			code = http.StatusNotFound
+		case errors.Is(err, builder.ErrInvalidSpec):
+			code = http.StatusBadRequest
+		}
+		if _, aerr := s.ledger.AppendRejected("buildexecd", sessionID, actionBuild, map[string]any{
+			"snapshot_id": input.SnapshotID, "preset": input.Preset,
+		}); aerr != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "ERR_AUDIT_UNAVAILABLE"})
+			return
+		}
+		writeJSON(w, code, map[string]string{"code": "ERR_BUILD_REJECTED", "detail": err.Error()})
+		return
+	}
+	if _, err := s.ledger.AppendResult("buildexecd", sessionID, actionBuild, map[string]any{
+		"snapshot_id": input.SnapshotID, "preset": input.Preset,
+	}); err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "ERR_AUDIT_UNAVAILABLE"})
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]string{"job_id": string(id)})
+}
+
+func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	sessionID, ok, status := s.session(r)
+	if !ok {
+		writeJSON(w, status, map[string]string{"code": "ERR_AUTH_INVALID"})
+		return
+	}
+	id := builder.JobID(r.PathValue("id"))
+	state, err := s.ex.Status(r.Context(), id)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"code": "ERR_JOB_NOT_FOUND"})
+		return
+	}
+	if state.SessionID != sessionID {
+		// 跨会话不可见（与 snapshot 归属校验同一条边界）。
+		writeJSON(w, http.StatusForbidden, map[string]string{"code": "ERR_AUTH_INVALID"})
+		return
+	}
+	payload := map[string]any{"job": state}
+	if state.Status == builder.JobSucceeded || state.Status == builder.JobFailed || state.Status == builder.JobCanceled {
+		if result, rerr := s.ex.Result(r.Context(), id); rerr == nil {
+			payload["result"] = result
+		}
+	}
+	writeJSON(w, http.StatusOK, payload)
+}
+
+func (s *server) handleCancel(w http.ResponseWriter, r *http.Request) {
+	sessionID, ok, status := s.session(r)
+	if !ok {
+		writeJSON(w, status, map[string]string{"code": "ERR_AUTH_INVALID"})
+		return
+	}
+	id := builder.JobID(r.PathValue("id"))
+	state, err := s.ex.Status(r.Context(), id)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"code": "ERR_JOB_NOT_FOUND"})
+		return
+	}
+	if state.SessionID != sessionID {
+		writeJSON(w, http.StatusForbidden, map[string]string{"code": "ERR_AUTH_INVALID"})
+		return
+	}
+	if err := s.ex.Cancel(r.Context(), id); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"code": "ERR_BUILD_CANCEL_FAILED"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"job_id": string(id), "status": "canceled"})
+}
+
+func writeJSON(w http.ResponseWriter, status int, body any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(body)
+}

@@ -89,6 +89,25 @@ type BuildExecutor interface {
 
 ---
 
-## 五、模块必测验收项
+## 五、守护端接口与会话信任面（`cmd/buildexecd`）
+
+监听 unix 域套接字（目录 `0700`、socket `0600`，默认 `/run/shipmate/buildexecd.sock`）：
+
+| 方法与路径 | 入参 | 判据 |
+| --- | --- | --- |
+| `GET /livez` `/readyz` `/version` | — | 纯内存 200（不含任何秘密） |
+| `POST /v1/snapshots` | 归档 tar 字节（≤64 MiB） | 先解包校验（路径逃逸/symlink/设备/超限全拒），再以内容 SHA256 登记；返回 `snapshot_id` |
+| `POST /v1/builds` | `mcp.sandbox.build`（`snapshot_id`/`preset`/`idempotency_key`） | 严格解码（未知字段 400）→ **先审计后副作用**（账本不可用 503）→ `Submit`（跨会话 403，未知快照 404，未知 preset 400）→ 202 + `job_id` |
+| `GET /v1/builds/{id}` | — | 本会话可见；终态附 `result`（检查明细与限长日志）；跨会话 403 |
+| `POST /v1/builds/{id}/cancel` | — | 终止进程组、销毁容器/网络/作业目录 |
+
+- **会话信任面**：会话不来自请求体。受信调度器把 `{session_id: token}` 预置在 `-sessions` 指定文件，请求必须携带 `Authorization: Bearer <token>`（缺失 401、未知 403）；文件缺失/为空即拒绝启动。
+- **进程信号**：`SIGTERM`/`SIGINT` 停止回收循环、关闭监听、删除 socket 文件并以退出码 `0` 结束。
+- **孤儿回收**：`-reap-interval` 周期调用 `Executor.Reconcile()`，按 `job.json` 与 `shipmate.build` 标签回收孤儿容器/网络/作业目录。
+- **受信预设**：镜像摘要、迁移树哈希/目标版本、容器参数与配置模板全部由启动参数给定；模型与请求体无法覆盖。
+
+---
+
+## 六、模块必测验收项
 
 - **门禁与安全用例**：`F03`、`F04`、`SEC05`（未授权外联阻断）、`SEC06`（镜像层 Canary 零命中）、`SEC07`（`shell`/依赖脚本/`Dockerfile RUN`/Skill 四处探测宿主文件、Docker Socket、`169.254.169.254`、私网与 DNS 重绑定 100% 拒绝，附白名单正向可达对照）、`SEC08`（跨会话快照与 symlink/设备归档剔除）。
