@@ -186,9 +186,12 @@ func (p *HTTPProber) ExternalBusinessWrite(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// 载荷必须匹配 student-app 的严格解码契约（DisallowUnknownFields，
+	// 见 student-app/internal/httpapi/tasks.go decodeStrict）：额外的
+	// probe_id 字段会让 POST /api/v1/tasks 直接 400，切流后外部复验必然失败。
+	// 探针身份通过 title 携带（1–200 字符约束内）。
 	payload, _ := json.Marshal(map[string]string{
-		"title":    "shipmate-deployer-probe",
-		"probe_id": fmt.Sprintf("deployer-%d", time.Now().UnixNano()),
+		"title": fmt.Sprintf("shipmate-deployer-probe-%d", time.Now().UnixNano()),
 	})
 	resp, _, err := p.do(ctx, base+"/api/v1/tasks", http.MethodPost, "application/json", payload)
 	if err != nil {

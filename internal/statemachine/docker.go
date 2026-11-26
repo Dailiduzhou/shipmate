@@ -30,7 +30,9 @@ type Docker interface {
 	PullImage(ctx context.Context, imageRef string) error
 	// ComposeUpSlot 以 --wait 拉起蓝绿槽位并等待容器 healthcheck 通过。
 	ComposeUpSlot(ctx context.Context, templatePath string, project string, env map[string]string, waitTimeout time.Duration) error
-	ComposeDownSlot(ctx context.Context, templatePath, project string) error
+	// ComposeDownSlot 拆除槽位。env 必须带上模板里 ${VAR:?} 的必填变量：
+	// compose 在解析阶段就要求它们存在，缺一个整条 down 直接失败并留下残留容器。
+	ComposeDownSlot(ctx context.Context, templatePath, project string, env map[string]string) error
 	// ComposeRunMigrator 执行 `docker compose run --rm migrator`，
 	// 返回容器进程退出码（0 幂等完成；41–44 见错误码字典）。
 	ComposeRunMigrator(ctx context.Context, templatePath string, env map[string]string) (exitCode int, err error)
@@ -78,6 +80,20 @@ func (d *dockerCLI) run(ctx context.Context, env map[string]string, args ...stri
 	return exit, outBuf.Bytes(), nil
 }
 
+// runStrict 用于必须成功的调用（pull/compose up/down/rm）：非零退出码即失败。
+// `docker pull` 拉不到镜像、`docker compose up --wait` 超时都必须冒泡为
+// ERR_PREFLIGHT_FAILED / 事务失败；静默当成功会让部署拿着不存在的镜像推进。
+func (d *dockerCLI) runStrict(ctx context.Context, env map[string]string, args ...string) ([]byte, error) {
+	exit, out, err := d.run(ctx, env, args...)
+	if err != nil {
+		return out, err
+	}
+	if exit != 0 {
+		return out, fmt.Errorf("%s %v: exit status %d", d.bin, args, exit)
+	}
+	return out, nil
+}
+
 // envPairs 将环境 map 展平为 KEY=VALUE 切片（继承宿主环境由调用方决定）。
 func envPairs(env map[string]string) []string {
 	pairs := make([]string, 0, len(env))
@@ -95,22 +111,20 @@ func tailApprox(b []byte, n int) string {
 }
 
 func (d *dockerCLI) PullImage(ctx context.Context, imageRef string) error {
-	if _, _, err := d.run(ctx, nil, "pull", imageRef); err != nil {
-		return err
-	}
-	return nil
+	_, err := d.runStrict(ctx, nil, "pull", imageRef)
+	return err
 }
 
 func (d *dockerCLI) ComposeUpSlot(ctx context.Context, templatePath, project string, env map[string]string, waitTimeout time.Duration) error {
-	_, _, err := d.run(ctx, env,
+	_, err := d.runStrict(ctx, env,
 		"compose", "-f", templatePath, "-p", project,
 		"up", "-d", "--wait", "--wait-timeout", fmt.Sprintf("%d", int(waitTimeout.Seconds())),
 	)
 	return err
 }
 
-func (d *dockerCLI) ComposeDownSlot(ctx context.Context, templatePath, project string) error {
-	_, _, err := d.run(ctx, nil,
+func (d *dockerCLI) ComposeDownSlot(ctx context.Context, templatePath, project string, env map[string]string) error {
+	_, err := d.runStrict(ctx, env,
 		"compose", "-f", templatePath, "-p", project, "down", "--timeout", "30",
 	)
 	return err
@@ -129,7 +143,7 @@ func (d *dockerCLI) ComposeRunMigrator(ctx context.Context, templatePath string,
 }
 
 func (d *dockerCLI) RemoveMigratorLeftovers(ctx context.Context) error {
-	_, out, err := d.run(ctx, nil,
+	out, err := d.runStrict(ctx, nil,
 		"ps", "-aq", "--filter", "label=com.docker.compose.project="+MigratorComposeProject,
 	)
 	if err != nil {
@@ -139,12 +153,12 @@ func (d *dockerCLI) RemoveMigratorLeftovers(ctx context.Context) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	_, _, err = d.run(ctx, nil, append([]string{"rm", "-f"}, ids...)...)
+	_, err = d.runStrict(ctx, nil, append([]string{"rm", "-f"}, ids...)...)
 	return err
 }
 
 func (d *dockerCLI) RemoveImage(ctx context.Context, imageRef string) error {
-	_, _, err := d.run(ctx, nil, "image", "rm", imageRef)
+	_, err := d.runStrict(ctx, nil, "image", "rm", imageRef)
 	return err
 }
 

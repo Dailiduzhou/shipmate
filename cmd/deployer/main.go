@@ -5,8 +5,9 @@
 // status（只读状态快照，JSON）。
 //
 // 退出码：0 成功/幂等/策略性跳过；1 内部错误；2 用法错误；3+ 见 internal/releaseauth.ExitCodeOf。
-// 所有命令共用主机排他锁 /var/lock/student-deployer.lock；apply/rollback/reconcile
-// 获锁后先执行 Reconcile() 收敛 WAL，再处理新事务。
+// apply/rollback/reconcile 共用主机排他锁 /var/lock/student-deployer.lock（并发
+// 写命令以 ERR_HOST_LOCK_BUSY/13 快速失败），获锁后先执行 Reconcile() 收敛 WAL
+// 再处理新事务；status 为只读快照、不持锁，用 journal_in_progress 暴露在途事务。
 package main
 
 import (

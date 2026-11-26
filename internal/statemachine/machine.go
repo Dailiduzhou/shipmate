@@ -383,11 +383,12 @@ func (m *Machine) deployTransaction(ctx context.Context, st *State, res *release
 		return nil, err
 	}
 	pStart := m.now()
-	if err := m.preflight(targetSlot); err != nil {
+	preflightDetail, pfErr := m.preflight(targetSlot)
+	if pfErr != nil {
 		_ = m.Events.Emit(m.now(), manifest.ReleaseID, StepPreflightCheck, EventStatusFailed, m.now().Sub(pStart),
-			releaseauth.ErrCodePreflightFailed, err.Error())
+			releaseauth.ErrCodePreflightFailed, pfErr.Error())
 		_ = j.finish(m.Paths.JournalFile, m.now())
-		return &Result{Code: releaseauth.ErrCodePreflightFailed, Message: err.Error()}, nil
+		return &Result{Code: releaseauth.ErrCodePreflightFailed, Message: pfErr.Error()}, nil
 	}
 	if err := m.Docker.PullImage(ctx, manifest.Image); err != nil {
 		_ = m.Events.Emit(m.now(), manifest.ReleaseID, StepPullImage, EventStatusFailed, m.now().Sub(pStart),
@@ -396,7 +397,7 @@ func (m *Machine) deployTransaction(ctx context.Context, st *State, res *release
 		return &Result{Code: releaseauth.ErrCodePreflightFailed, Message: "image pull failed: " + err.Error()}, nil
 	}
 	_ = m.Events.Emit(m.now(), manifest.ReleaseID, StepPreflightCheck, EventStatusSuccess, m.now().Sub(pStart), "",
-		fmt.Sprintf("disk/inode ok, target slot %s local port %d free", targetSlot, targetSlot.Port()))
+		fmt.Sprintf("disk ok%s, target slot %s local port %d free", preflightDetail, targetSlot, targetSlot.Port()))
 	_ = m.Events.Emit(m.now(), manifest.ReleaseID, StepPullImage, EventStatusSuccess, 0, "",
 		"pulled exact digest "+manifest.Image)
 
@@ -469,9 +470,16 @@ func (m *Machine) migrationGate(ctx context.Context, st *State, j *Journal, mani
 		return &Result{Code: releaseauth.ErrCodeMigrationFailed, Message: err.Error()}
 	}
 	if exitCode != 0 {
-		errCode, _ := releaseauth.MigrationExitCodeToErrCode(exitCode)
+		errCode, contracted := releaseauth.MigrationExitCodeToErrCode(exitCode)
 		// 先落盘再动作：崩溃窗口内 reconcile 仍可凭 journal 隔离该 release。
-		j.MigrationExitCode = exitCode
+		// 只持久化契约内的 41–44：journal 的 migration_exit_code 只允许
+		// {0,41,42,43,44}，把 compose/app 的意外退出码（如 1）写进去会让
+		// 下一次 LoadJournal 直接 ERR_STATE_DAMAGED —— 一次失败迁移就能把宿主
+		// 锁死到人工删 journal。意外退出码按 ERR_MIGRATION_FAILED 归类，
+		// 隔离动作仍由后面的 quarantine（落 state）保证不重试。
+		if contracted {
+			j.MigrationExitCode = exitCode
+		}
 		if err := j.Save(m.Paths.JournalFile, m.now()); err != nil {
 			// 保存失败时仍继续走隔离路径，保留内存态裁定。
 		}
@@ -776,9 +784,21 @@ func (m *Machine) pruneDisplacedImage(ctx context.Context, displaced string, kee
 		"pruned displaced image "+displaced+" (active/previous digests preserved)")
 }
 
+// teardownEnv 供 `compose down` 解析模板：槽位模板的 ${APP_IMAGE:?} /
+// ${SLOT_PORT:?} / ${CONFIG_REVISION:?} 在解析期求值，缺值会让 down 失败并
+// 留下残留容器。down 不读取镜像与配置文件内容，CONFIG_REVISION 仅需非空。
+func teardownEnv(j *Journal) map[string]string {
+	return map[string]string{
+		EnvAppImage:       j.TargetImage,
+		EnvSlotPort:       fmt.Sprintf("%d", j.TargetSlot.Port()),
+		EnvConfigRevision: "teardown",
+	}
+}
+
 // teardownCandidate 清理候选槽位容器（compose down，幂等）。
 func (m *Machine) teardownCandidate(ctx context.Context, j *Journal) {
-	if err := m.Docker.ComposeDownSlot(ctx, m.Paths.SlotTemplate, j.TargetSlot.ComposeProject()); err != nil {
+	if err := m.Docker.ComposeDownSlot(ctx, m.Paths.SlotTemplate, j.TargetSlot.ComposeProject(),
+		teardownEnv(j)); err != nil {
 		_ = m.Events.Emit(m.now(), j.ReleaseID, StepTeardownCandidate, EventStatusFailed, 0,
 			releaseauth.ErrCodeCandidateRolledBack, "compose down candidate failed (non-fatal): "+err.Error())
 		return
@@ -802,23 +822,46 @@ func (m *Machine) quarantine(ctx context.Context, st *State, releaseID, errCode,
 	}
 }
 
-// preflight：磁盘/Inode 余量 + 非活跃槽位端口空闲（DEP03）。
-func (m *Machine) preflight(target Slot) error {
+// inodeShortfall 判断 inode 是否真的不足。btrfs（以及部分无 inode 限额的
+// 文件系统）不在 Statfs 里报 inode 总量（Files==0），此时 inode 不是可耗尽
+// 资源，按最小余量判死会让正常宿主永远无法发布。仅当文件系统声明了 inode
+// 总数时才执行余量校验（其余情况如实标记为 n/a，不当作 ok）。
+func inodeShortfall(fs *syscall.Statfs_t, min uint64) (free uint64, short bool) {
+	if fs.Files == 0 {
+		return 0, false
+	}
+	free = uint64(fs.Ffree)
+	return free, free < min
+}
+
+// preflightResources 只做磁盘/Inode 余量判定（不含端口探测）。
+func (m *Machine) preflightResources() (string, error) {
 	var fs syscall.Statfs_t
 	if err := syscall.Statfs(m.Paths.DiskCheckRoot, &fs); err != nil {
-		return fmt.Errorf("statfs %s: %w", m.Paths.DiskCheckRoot, err)
+		return "", fmt.Errorf("statfs %s: %w", m.Paths.DiskCheckRoot, err)
 	}
 	freeBytes := uint64(fs.Bavail) * uint64(fs.Bsize)
 	if freeBytes < m.MinFreeBytes {
-		return fmt.Errorf("disk free %d bytes below required %d on %s", freeBytes, m.MinFreeBytes, m.Paths.DiskCheckRoot)
+		return "", fmt.Errorf("disk free %d bytes below required %d on %s", freeBytes, m.MinFreeBytes, m.Paths.DiskCheckRoot)
 	}
-	freeInodes := uint64(fs.Ffree)
-	if freeInodes < m.MinFreeInodes {
-		return fmt.Errorf("inode free %d below required %d on %s", freeInodes, m.MinFreeInodes, m.Paths.DiskCheckRoot)
+	detail := fmt.Sprintf(", inode ok (min %d)", m.MinFreeInodes)
+	if fs.Files == 0 {
+		detail = ", inode n/a (filesystem reports no inode limit)"
+	} else if freeInodes, short := inodeShortfall(&fs, m.MinFreeInodes); short {
+		return "", fmt.Errorf("inode free %d below required %d on %s", freeInodes, m.MinFreeInodes, m.Paths.DiskCheckRoot)
+	}
+	return detail, nil
+}
+
+// preflight：磁盘/Inode 余量 + 非活跃槽位端口空闲（DEP03）。
+func (m *Machine) preflight(target Slot) (string, error) {
+	detail, err := m.preflightResources()
+	if err != nil {
+		return "", err
 	}
 	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", target.Port()))
 	if err != nil {
-		return fmt.Errorf("target slot %s port %d not free: %w", target, target.Port(), err)
+		return "", fmt.Errorf("target slot %s port %d not free: %w", target, target.Port(), err)
 	}
-	return ln.Close()
+	return detail, ln.Close()
 }
