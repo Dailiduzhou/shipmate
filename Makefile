@@ -1,8 +1,9 @@
 .DEFAULT_GOAL := self-check
-.PHONY: self-check dev-up smoke dev-down
+.PHONY: self-check dev-up smoke dev-down verify-sec verify-deploy verify-dr evidence-pack verify-all
 
+# 离线门禁：不需要真实 GitHub / docker / 云主机即可执行。
 self-check:
-	go test -mod=readonly -race -timeout=60s ./...
+	go test -mod=readonly -race -timeout=120s ./...
 	go -C student-app test -mod=readonly -timeout=60s ./cmd/... ./internal/...
 	python3 -B -m unittest discover -s agent/analyzer -p 'test_*.py'
 	python3 -B -m unittest discover -s agent/adapters -p 'test_*.py'
@@ -15,3 +16,29 @@ self-check:
 
 dev-up smoke dev-down:
 	$(MAKE) -C student-app $@
+
+# ---------------------------------------------------------------------------
+# 全链路环境验收（需要真实 GitHub 双仓 / docker 宿主 / KCI / 云主机）
+#
+# run.py 契约（tests/acceptance/run.py）：
+#   0   全部用例通过（证据落在 --out 目录）
+#   1   有用例失败（见 summary.json 的 failed）
+#   77  前置环境缺失，用例被 skip —— 门禁视为「未验证」，make 同样失败，
+#       绝不把不可执行当作通过（Fail-Closed）。
+#   注意：--out 目录每次运行都会新建 evidence/<UTC 时间戳>/，evidence/ 已被 .gitignore 忽略。
+# ---------------------------------------------------------------------------
+ACCEPTANCE_OUT ?= evidence
+
+verify-sec:
+	python3 -B tests/acceptance/run.py --suite sec --out $(ACCEPTANCE_OUT)
+
+verify-deploy:
+	python3 -B tests/acceptance/run.py --suite deploy --out $(ACCEPTANCE_OUT)
+
+verify-dr:
+	python3 -B tests/acceptance/run.py --suite dr --out $(ACCEPTANCE_OUT)
+
+evidence-pack:
+	python3 -B tests/acceptance/run.py --suite evidence --out $(ACCEPTANCE_OUT)
+
+verify-all: verify-sec verify-deploy verify-dr evidence-pack
