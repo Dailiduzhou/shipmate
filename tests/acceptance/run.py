@@ -2,6 +2,7 @@
 """验收套件统一驱动（对应根 Makefile 的 verify-sec / verify-deploy / verify-dr / evidence-pack）。
 
 用法：
+    python3 tests/acceptance/run.py --stage [--out DIR]            # 一次性准备 acceptance 宿主
     python3 tests/acceptance/run.py --suite {sec,deploy,dr,evidence} [--case ID ...] [--out DIR]
 
 退出码（Fail-Closed：不可执行 ≠ 通过）：
@@ -77,7 +78,9 @@ def runtime_gaps(cfg: Config, needs: set[str]) -> dict[str, str]:
         gaps["buildexecd_running"] = (
             f"buildexecd daemon not listening on unix socket {cfg.buildexecd.socket_path}")
     # Deployer is invoked per case, but a built binary does not provision its host.
-    if "deployer" in needs and not (cfg.stage_dir / "host").exists():
+    # SEC09/SEC10 stand up their own stage-owned deployer home and only need the
+    # binary; DEP/DATA/OPS drive the staged host and declare the `host` need.
+    if "host" in needs and not (cfg.stage_dir / "host").exists():
         gaps["deployer_host"] = (
             f"deployer host layout missing at {cfg.stage_dir / 'host'} "
             "(requires a staged Linux/docker host per AGENTS.md)")
@@ -85,7 +88,12 @@ def runtime_gaps(cfg: Config, needs: set[str]) -> dict[str, str]:
 
 
 def discover(suite: str) -> list:
-    """按 CASE['suite'] 收集 case 模块（模块名升序 = 执行顺序）。"""
+    """按 CASE['suite'] 收集 case 模块。
+
+    执行顺序为 `CASE['order']`（缺省 1000）后按模块名升序；需要让有状态
+    副作用的用例（如 DATA01 的 expand 迁移）排在其他用例之后的套件显式声明
+    order，而不是靠文件名前缀。
+    """
     out = []
     seen = {}
     for path in sorted((HERE / "cases").glob("*.py")):
@@ -104,8 +112,9 @@ def discover(suite: str) -> list:
         if key in seen:
             raise SystemExit(f"duplicate case ID {key}: {seen[key]} and {path.name}")
         seen[key] = path.name
-        out.append(mod)
-    return out
+        out.append((int(case.get("order", 1000)), path.name, mod))
+    out.sort(key=lambda item: (item[0], item[1]))
+    return [mod for _, _, mod in out]
 
 
 def build_context(cfg: Config, res: CaseResult, ev: EvidenceStore, stage: Stage):
@@ -297,15 +306,64 @@ def pack_evidence(out_dir: Path) -> tuple[int, dict]:
     return index["exit_code"], index
 
 
+def setup_stage(out_dir: Path) -> int:
+    """Stand the acceptance host up once: binaries、PKI、PG 三账号、本地
+    registry、候选镜像 + expand overlay、宿主 fixture、backup.env/age key，
+    最后写 `$SHIPMATE_STAGE_DIR/host` 标记。后续 verify-* 复用这套 stage。"""
+    cfg = Config()
+    cfg.evidence_root = out_dir.resolve()
+    ev = EvidenceStore(cfg.evidence_root, "stage")
+    stage = Stage(cfg, ev)
+    stage.setup_dirs()
+    failed = stage.build_binaries()
+    if failed:
+        print(json.dumps({"stage": "failed", "build": failed},
+                         ensure_ascii=False, indent=2))
+        return 1
+    try:
+        stage.gen_pki()
+        stage.ensure_pg()
+        stage.ensure_registry()
+        stage.ensure_app_images()
+        stage.stage_host_files()
+    except EnvNotProvisioned as exc:
+        print(json.dumps({"stage": "unprovisioned", "reason": str(exc)},
+                         ensure_ascii=False, indent=2))
+        return 77
+    # Caddy needs a current config to reload into on the first switch. This
+    # placeholder has no reverse_proxy, so resolveActiveSlot() correctly sees
+    # a blank deployment plane; `make stage` does not start Caddy itself.
+    caddyfile = Path(cfg.deployer.conf_dir) / "Caddyfile"
+    if not caddyfile.exists():
+        caddyfile.parent.mkdir(parents=True, exist_ok=True)
+        caddyfile.write_text(":80 {\n\trespond 503\n}\n", encoding="utf-8")
+        caddyfile.chmod(0o644)
+    (cfg.stage_dir / "host").mkdir(parents=True, exist_ok=True)
+    print(json.dumps({
+        "stage": "ok",
+        "stage_dir": str(cfg.stage_dir),
+        "bin_dir": str(cfg.bin_dir),
+        "evidence_root": str(cfg.evidence_root),
+        "next": "python3 -B tests/acceptance/run.py --suite deploy",
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description="Shipmate acceptance driver")
-    ap.add_argument("--suite", required=True, choices=SUITES)
+    ap.add_argument("--suite", choices=SUITES)
+    ap.add_argument("--stage", action="store_true",
+                    help="一次性准备 acceptance 宿主（二进制/PG/registry/镜像/fixture）")
     ap.add_argument("--case", action="append", default=[],
                     help="case id（可重复；缺省跑整套）")
     ap.add_argument("--out", default="evidence", help="证据根目录（默认 evidence/）")
     args = ap.parse_args(argv)
     out_dir = Path(args.out).resolve()
 
+    if args.stage:
+        return setup_stage(out_dir)
+    if not args.suite:
+        ap.error("--suite is required unless --stage is used")
     if args.suite == "evidence":
         code, summary = pack_evidence(out_dir)
         print(json.dumps({"exit_code": code, **summary}, ensure_ascii=False, indent=2))

@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := self-check
-.PHONY: self-check dev-up smoke dev-down verify-sec verify-deploy verify-dr evidence-pack verify-all
+.PHONY: self-check dev-up smoke dev-down stage verify-sec verify-deploy verify-dr evidence-pack verify-all
 
 # 离线门禁：不需要真实 GitHub / docker / 云主机即可执行。
 self-check:
@@ -30,6 +30,12 @@ dev-up smoke dev-down:
 #   注意：--out 目录每次运行都会新建 evidence/<UTC 时间戳>/，evidence/ 已被 .gitignore 忽略。
 # ---------------------------------------------------------------------------
 ACCEPTANCE_OUT ?= evidence
+
+# 一次性准备 acceptance 宿主：构建四个守护端二进制、PKI、PG 三账号、本地
+# registry、候选镜像 + expand overlay、宿主 fixture 与 backup.env/age key，
+# 并写 $SHIPMATE_STAGE_DIR/host 标记。之后 verify-* 复用同一套 stage。
+stage:
+	python3 -B tests/acceptance/run.py --stage --out $(ACCEPTANCE_OUT)
 
 verify-sec:
 	python3 -B tests/acceptance/run.py --suite sec --out $(ACCEPTANCE_OUT)

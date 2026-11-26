@@ -56,7 +56,7 @@
 ## 三、容器加固与三阶段权限隔离 CI
 
 1. **`Dockerfile` 与 `compose.dev.yaml`**：
-   - 首行 `# syntax=docker/dockerfile:1`，多阶段构建，基础镜像固定 `@sha256:digest`，编译阶段使用 `--mount=type=cache` 与可选国内源 `ARG`；
+   - 不写 `# syntax=` 外部 frontend（buildexecd 的 buildkitd 运行在 `rootlesskit --net=none`，无法解析远端 frontend 镜像；内置 `dockerfile.v0` 已支持所需语法）；多阶段构建，基础镜像固定 `@sha256:digest`，编译阶段使用 `--mount=type=cache` 与可选国内源 `ARG`；
    - `.dockerignore` 仅放行构建所需 Go 源码、模块清单和 `.up.sql`；剔除测试及嵌套 Git/秘密/备份路径。
    - 运行阶段剔除编译器、缓存与 `.git`，指定 `USER 10001:10001`；`compose.dev.yaml` 仅依赖无秘密 `config/example.yaml` 跑通本地 PostgreSQL 16 + `migrate` + `serve`。
 2. **受保护验收测试 `tests/smoke/**`**：由 `CODEOWNERS` 保护，覆盖 HTTP 契约、业务读写与双版本迁移兼容断言。

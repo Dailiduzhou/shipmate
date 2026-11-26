@@ -1,10 +1,11 @@
 package events
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/Dailiduzhou/shipmate/internal/atomicfile"
 )
 
 // ---------------------------------------------------------------------------
@@ -208,55 +209,10 @@ const (
 // 通用原子文件写入（临时文件 + fsync + rename + 父目录 fsync）
 // ---------------------------------------------------------------------------
 
-// AtomicWriteFile 原子更新任意状态/WAL/配置文件：同目录创建临时文件 → 写入 →
-// f.Sync → Close → Chmod → os.Rename(tmp, path) → 打开父目录执行 dir.Sync()。
-// 任一步失败返回错误且不留临时文件残骸。journal.json、state.json、timings.json
-// 等所有“进程被强杀后必须可读回”的文件更新统一走本函数。
+// AtomicWriteFile 原子更新任意状态/WAL/配置文件：统一委托 internal/atomicfile
+// （同目录临时文件 → fsync → chmod → rename → 父目录 fsync，失败不留残骸）。
 func AtomicWriteFile(path string, data []byte, perm os.FileMode) error {
-	if path == "" {
-		return fmt.Errorf("events: AtomicWriteFile: empty path")
-	}
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".tmp-"+filepath.Base(path)+"-*")
-	if err != nil {
-		return fmt.Errorf("events: create temp in %s: %w", dir, err)
-	}
-	tmpName := tmp.Name()
-	cleanup := func(remove bool) {
-		tmp.Close()
-		if remove {
-			os.Remove(tmpName)
-		}
-	}
-	if _, err := tmp.Write(data); err != nil {
-		cleanup(true)
-		return fmt.Errorf("events: write temp %s: %w", tmpName, err)
-	}
-	if err := tmp.Sync(); err != nil {
-		cleanup(true)
-		return fmt.Errorf("events: fsync temp %s: %w", tmpName, err)
-	}
-	if err := tmp.Close(); err != nil {
-		os.Remove(tmpName)
-		return fmt.Errorf("events: close temp %s: %w", tmpName, err)
-	}
-	if err := os.Chmod(tmpName, perm); err != nil {
-		os.Remove(tmpName)
-		return fmt.Errorf("events: chmod temp %s: %w", tmpName, err)
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		os.Remove(tmpName)
-		return fmt.Errorf("events: rename %s -> %s: %w", tmpName, path, err)
-	}
-	d, err := os.Open(dir)
-	if err != nil {
-		return fmt.Errorf("events: open dir %s: %w", dir, err)
-	}
-	defer d.Close()
-	if err := d.Sync(); err != nil {
-		return fmt.Errorf("events: fsync dir %s: %w", dir, err)
-	}
-	return nil
+	return atomicfile.Write(path, data, perm)
 }
 
 // TrimToLimit 将文本截断至不超过 maxRunes 个 UTF-32 字符（含结尾省略号），
