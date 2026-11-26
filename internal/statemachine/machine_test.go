@@ -698,7 +698,7 @@ func TestManualRollbackWithoutPreviousFails(t *testing.T) {
 	st.ActiveReleaseID = "prod-r17-1"
 	st.ActiveGeneration = 17
 	st.ActiveSourceSHA = strings.Repeat("a", 40)
-	st.ActiveImage = "img-a"
+	st.ActiveImage = "ghcr.io/shipmate-demo/student-app@sha256:" + strings.Repeat("11", 32)
 	st.LastSuccessfulGeneration = 17
 	if err := st.Save(h.paths.StateFile, h.clk.Now()); err != nil {
 		t.Fatal(err)

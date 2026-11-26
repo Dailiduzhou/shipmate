@@ -33,7 +33,7 @@ const defsCommon = `"$defs": {
       "type": "string",
       "pattern": "^[a-z0-9]+(?:\\.[a-z0-9]+(?:-[a-z0-9]+)*)*(?::[0-9]{1,5})?(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*@sha256:[0-9a-f]{64}$"
     },
-    "utc_timestamp": { "type": "string", "format": "date-time" },
+    "utc_timestamp": { "type": "string", "format": "date-time", "pattern": "Z$" },
     "rel_path": {
       "type": "string",
       "minLength": 1,
@@ -191,24 +191,55 @@ const schemaDeployerState = `{
   "$id": "https://schemas.shipmate.dev/v1/deployer-state.json",
   "title": "Deployer state (state.json)",
   "type": "object",
+   ` + defsCommon + `
   "additionalProperties": false,
   "required": [
     "schema_version", "last_successful_generation", "failed_release_ids",
     "manual_required", "updated_at"
   ],
   "properties": {
-    "schema_version": { "const": 1 },
+    "schema_version": { "$ref": "#/$defs/schema_version" },
     "active_slot": { "enum": ["", "blue", "green"] },
-    "active_release_id": { "type": "string" },
-    "active_manifest_hash": { "type": "string" },
-    "active_image": { "type": "string" },
-    "active_source_sha": { "type": "string" },
+    "active_release_id": {
+      "anyOf": [
+        { "$ref": "#/$defs/release_id" },
+        { "const": "" }
+      ]
+    },
+    "active_manifest_hash": {
+      "anyOf": [
+        { "$ref": "#/$defs/sha256_hex" },
+        { "const": "" }
+      ]
+    },
+    "active_image": {
+      "anyOf": [
+        { "$ref": "#/$defs/image_digest_ref" },
+        { "const": "" }
+      ]
+    },
+    "active_source_sha": { "type": "string", "pattern": "^([0-9a-f]{40})?$" },
     "active_generation": { "type": "integer", "minimum": 0 },
     "previous_slot": { "enum": ["", "blue", "green"] },
-    "previous_release_id": { "type": "string" },
-    "previous_manifest_hash": { "type": "string" },
-    "previous_image": { "type": "string" },
-    "previous_source_sha": { "type": "string" },
+    "previous_release_id": {
+      "anyOf": [
+        { "$ref": "#/$defs/release_id" },
+        { "const": "" }
+      ]
+    },
+    "previous_manifest_hash": {
+      "anyOf": [
+        { "$ref": "#/$defs/sha256_hex" },
+        { "const": "" }
+      ]
+    },
+    "previous_image": {
+      "anyOf": [
+        { "$ref": "#/$defs/image_digest_ref" },
+        { "const": "" }
+      ]
+    },
+    "previous_source_sha": { "type": "string", "pattern": "^([0-9a-f]{40})?$" },
     "previous_generation": { "type": "integer", "minimum": 0 },
     "applied_schema_version": { "type": "integer", "minimum": 0 },
     "last_successful_generation": { "type": "integer", "minimum": 0 },
@@ -217,11 +248,11 @@ const schemaDeployerState = `{
     "failed_release_ids": {
       "type": "array",
       "maxItems": 256,
-      "items": { "type": "string" }
+      "items": { "$ref": "#/$defs/release_id" }
     },
     "manual_required": { "type": "boolean" },
     "manual_required_reason": { "type": "string" },
-    "updated_at": { "type": "string", "minLength": 10 }
+    "updated_at": { "$ref": "#/$defs/utc_timestamp" }
   }
 }`
 
@@ -257,6 +288,8 @@ const schemaHostPolicy = `{
     },
     "ops_scripts_sha256": {
       "type": "object",
+      "maxProperties": 32,
+      "propertyNames": { "$ref": "#/$defs/rel_path" },
       "additionalProperties": { "$ref": "#/$defs/sha256_hex" }
     }
   }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,7 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Dailiduzhou/shipmate/internal/events"
 	"github.com/Dailiduzhou/shipmate/internal/releaseauth"
+	"github.com/Dailiduzhou/shipmate/internal/schema"
 )
 
 func TestLoadStateStrictAndFresh(t *testing.T) {
@@ -208,13 +211,86 @@ func TestEventLogPersistsEventsAndTimings(t *testing.T) {
 	if !strings.Contains(lines[1], `"err_code":"ERR_MIGRATION_SQL_FAILED"`) {
 		t.Fatalf("failed events must carry err_code: %s", lines[1])
 	}
+	if !strings.Contains(lines[1], `"status":"failure"`) {
+		t.Fatalf("deployer failed status must map to contract failure: %s", lines[1])
+	}
+	for i, line := range lines {
+		if err := schema.Validate(schema.NameDeployEvent, []byte(line)); err != nil {
+			t.Fatalf("line %d violates deploy-event schema: %v: %s", i, err, line)
+		}
+	}
 
 	rawT, err := os.ReadFile(filepath.Join(dir, "timings.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(rawT), `"run_expand_migration"`) || !strings.Contains(string(rawT), `"total_ms":1820`) {
-		t.Fatalf("timings aggregation broken: %s", rawT)
+	var doc events.TimingsDoc
+	if err := json.Unmarshal(rawT, &doc); err != nil {
+		t.Fatalf("timings.json must be a TimingsDoc: %v", err)
+	}
+	rel := doc.Releases["prod-r18-1"]
+	if rel == nil || rel.TotalStepMS != 2130 || rel.FailureCount != 1 {
+		t.Fatalf("timings per-release aggregation broken: %s", rawT)
+	}
+	if step := rel.Steps[StepRunExpandMigration]; step == nil || step.DurationMS != 1820 || step.Status != events.StatusFailure {
+		t.Fatalf("timings step aggregation broken: %s", rawT)
+	}
+}
+
+// TestEventLogMapsInternalStatusesToContract 固化 deployer 内部状态到
+// deploy-events 契约状态的映射：skipped/info → success 且带消息前缀，
+// 主机级空 release_id → host，四行全部通过 Schema 复验。
+func TestEventLogMapsInternalStatusesToContract(t *testing.T) {
+	dir := t.TempDir()
+	el, err := NewEventLog(filepath.Join(dir, "deploy-events.jsonl"), filepath.Join(dir, "timings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := newFakeClock().Now()
+	cases := []struct {
+		releaseID string
+		status    string
+	}{
+		{"", EventStatusSkipped},
+		{"", EventStatusInfo},
+		{"prod-r18-1", EventStatusSkipped},
+		{"prod-r18-1", EventStatusInfo},
+	}
+	for _, c := range cases {
+		if err := el.Emit(now, c.releaseID, StepReleasePoll, c.status, time.Second, "", "poll"); err != nil {
+			t.Fatalf("emit %s/%q: %v", c.status, c.releaseID, err)
+		}
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "deploy-events.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != len(cases) {
+		t.Fatalf("expected %d events, got %d", len(cases), len(lines))
+	}
+	for i, line := range lines {
+		if err := schema.Validate(schema.NameDeployEvent, []byte(line)); err != nil {
+			t.Fatalf("line %d violates deploy-event schema: %v: %s", i, err, line)
+		}
+		if !strings.Contains(line, `"status":"success"`) {
+			t.Fatalf("skipped/info must map to success: %s", line)
+		}
+	}
+	if !strings.Contains(lines[0], `"release_id":"host"`) || !strings.Contains(lines[0], `"message":"[skipped] poll"`) {
+		t.Fatalf("host-level skipped mapping wrong: %s", lines[0])
+	}
+	if !strings.Contains(lines[1], `"message":"[info] poll"`) {
+		t.Fatalf("info mapping wrong: %s", lines[1])
+	}
+
+	rawT, err := os.ReadFile(filepath.Join(dir, "timings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawT), `"releases"`) || !strings.Contains(string(rawT), `"host"`) ||
+		!strings.Contains(string(rawT), `"prod-r18-1"`) {
+		t.Fatalf("timings must aggregate per release: %s", rawT)
 	}
 }
 

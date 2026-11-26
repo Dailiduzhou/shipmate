@@ -299,6 +299,11 @@ func TestValidateJournalAndCandidateFixture(t *testing.T) {
 		{"unknown_field", `"manual_required": false`, `"manual_required": false, "bypass": true`},
 		{"active_slot", `"active_slot": "green"`, `"active_slot": "purple"`},
 		{"failed_release_ids_type", `"failed_release_ids": ["prod-129845100-1"]`, `"failed_release_ids": "prod-129845100-1"`},
+		{"latest_image_no_digest", `"active_image": "ghcr.io/shipmate-demo/student-app@sha256:4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a"`, `"active_image": "ghcr.io/shipmate-demo/student-app:latest"`},
+		{"non_utc_timestamp", `"updated_at": "2026-11-25T10:16:02Z"`, `"updated_at": "2026-11-25T10:16:02+08:00"`},
+		{"bad_release_id", `"active_release_id": "prod-129845102-1"`, `"active_release_id": "Bad Release"`},
+		{"bad_failed_release_id", `"failed_release_ids": ["prod-129845100-1"]`, `"failed_release_ids": ["Bad Release"]`},
+		{"bad_manifest_hash", `"active_generation": 18`, `"active_manifest_hash": "not-a-hash", "active_generation": 18`},
 	} {
 		if err := Validate(NameDeployerState, []byte(strings.Replace(state, bad.old, bad.new, 1))); !IsStrictError(err, ReasonSchemaViolation) {
 			t.Fatalf("deployer state %s violation must be rejected, got %v", bad.name, err)
@@ -325,6 +330,39 @@ func TestValidateJournalAndCandidateFixture(t *testing.T) {
 	}
 	if err := Validate(NameCandidate, []byte(strings.Replace(candidate, `"schema_version": 1,`, `"schema_version": 1, "environment": "staging",`, 1))); !IsStrictError(err, ReasonSchemaViolation) {
 		t.Fatalf("candidate must not accept environment field, got %v", err)
+	}
+}
+
+// 初始空 state（仅必填字段）必须合法。
+func TestValidateDeployerStateInitialEmpty(t *testing.T) {
+	minimal := `{"schema_version":1,"last_successful_generation":0,"failed_release_ids":[],"manual_required":false,"updated_at":"2026-11-25T10:00:00Z"}`
+	if _, err := DecodeStrict[DeployerState](strings.NewReader(minimal), DefaultMaxBytes, NameDeployerState); err != nil {
+		t.Fatalf("initial empty state must be valid: %v", err)
+	}
+}
+
+// TestValidateHostPolicy 正例与负例（对齐 student-ops/policies/host-policy.json）。
+func TestValidateHostPolicy(t *testing.T) {
+	good := `{"schema_version":1,"app_id":"student-app","environment":"production","app_repo_id":"881029384","ops_repo_id":"881029385","release_workflow_id":"104211893","image_registry_prefixes":["ghcr.io/shipmate-demo/"],"allowed_config_revisions":["prod-cfg-v1","prod-cfg-v2"],"ops_scripts_sha256":{"scripts/backup-db.sh":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}}`
+	if _, err := DecodeStrict[map[string]any](strings.NewReader(good), DefaultMaxBytes, NameHostPolicy); err != nil {
+		t.Fatalf("valid host policy must decode: %v", err)
+	}
+	// 零值脚手架（bootstrap.sh 写入）通过结构校验，语义检查由 releaseauth 兜底。
+	scaffold := `{"schema_version":1,"app_id":"student-app","environment":"production","app_repo_id":"0","ops_repo_id":"0","release_workflow_id":"0","image_registry_prefixes":[],"allowed_config_revisions":[],"ops_scripts_sha256":{}}`
+	if err := Validate(NameHostPolicy, []byte(scaffold)); err != nil {
+		t.Fatalf("zero-value scaffold must pass structural validation: %v", err)
+	}
+	for _, bad := range []struct{ name, body string }{
+		{"missing required", `{"schema_version":1,"app_id":"student-app","environment":"production","app_repo_id":"881029384","ops_repo_id":"881029385","image_registry_prefixes":[],"allowed_config_revisions":[],"ops_scripts_sha256":{}}`},
+		{"non sha256 value", strings.Replace(good, `"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"`, `"not-a-hash"`, 1)},
+		{"non decimal release_workflow_id", strings.Replace(good, `"104211893"`, `"10a211893"`, 1)},
+		{"ops_scripts_key with ..", strings.Replace(good, `"scripts/backup-db.sh":`, `"../evil.sh":`, 1)},
+		{"ops_scripts_key absolute path", strings.Replace(good, `"scripts/backup-db.sh":`, `"/etc/passwd":`, 1)},
+		{"unknown field", strings.Replace(good, `"ops_scripts_sha256":{`, `"sql_url":"postgres://x","ops_scripts_sha256":{`, 1)},
+	} {
+		if err := Validate(NameHostPolicy, []byte(bad.body)); !IsStrictError(err, ReasonSchemaViolation) {
+			t.Fatalf("host policy %s must be rejected, got %v", bad.name, err)
+		}
 	}
 }
 

@@ -83,6 +83,19 @@ func TestVerifyRejectsMalformedAndInvalidPhase(t *testing.T) {
 		t.Fatalf("bad timestamp must be reported: %+v", rep)
 	}
 
+	// 时间戳带时区偏移（非 UTC Z）：哈希自洽但必须被拒。
+	rec2 := Record{}
+	json.Unmarshal([]byte(lines[0]), &rec2)
+	rec2.Timestamp = "2026-11-25T10:15:27+08:00"
+	canon2, _ := canonicalRecord(recordMap(rec2, false))
+	rec2.Hash = computeHash(rec2.PrevHash, canon2)
+	badBytes2, _ := json.Marshal(rec2)
+	save([]string{string(badBytes2), lines[1]})
+	rep, _ = VerifyFile(chain)
+	if rep.OK || rep.BrokenSeq != 1 || !strings.Contains(rep.Reason, "UTC") {
+		t.Fatalf("non-UTC offset timestamp must be rejected: %+v", rep)
+	}
+
 	// 记录携带未知字段（链行必须精确匹配记录契约）。
 	extra := strings.Replace(lines[0], `{"action"`, `{"extra":1,"action"`, 1)
 	save([]string{extra, lines[1]})

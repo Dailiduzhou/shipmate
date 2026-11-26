@@ -74,6 +74,9 @@ const maxMessageLen = 1024
 
 var stepRe = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 
+// releaseIDRe 与 internal/schema 的 $defs.release_id 模式一致。
+var releaseIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,127}$`)
+
 // Open 打开事件写入器：eventsPath 必填；timingsPath 为空时禁用聚合视图。
 // 已存在的 timings.json 会被载入以继续累计；损坏则直接以错误拒绝（Fail-Closed）。
 func Open(eventsPath, timingsPath string) (*Writer, error) {
@@ -133,6 +136,9 @@ func (w *Writer) Emit(e Event) error {
 	}
 	if !stepRe.MatchString(e.Step) {
 		return fmt.Errorf("events: invalid step %q", e.Step)
+	}
+	if !releaseIDRe.MatchString(e.ReleaseID) {
+		return fmt.Errorf("events: invalid release_id %q", e.ReleaseID)
 	}
 	switch e.Status {
 	case StatusSuccess:

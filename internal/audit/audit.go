@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -467,6 +468,12 @@ func verifyData(data []byte) (VerifyReport, error) {
 			report.OK = false
 			report.BrokenSeq = rec.Seq
 			report.Reason = "timestamp not RFC3339Nano UTC"
+			return report, nil
+		}
+		if !strings.HasSuffix(rec.Timestamp, "Z") {
+			report.OK = false
+			report.BrokenSeq = rec.Seq
+			report.Reason = "timestamp not UTC (must end with Z)"
 			return report, nil
 		}
 		prevHash = rec.Hash

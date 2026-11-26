@@ -88,21 +88,19 @@ func (r *Redactor) RedactString(s string) string {
 }
 
 // Redact 依次执行：Canary 字面量替换 → 规则正则替换 → ANSI/控制字符清洗。
-// 已打码占位符对后续规则保持稳定（幂等）。
+// 已打码占位符对后续规则保持稳定（幂等）。整个序列在单次 RLock 下完成，
+// 保证 Canary 快照与规则集在执行期间不被并发的 RegisterCanary 修改。
 func (r *Redactor) Redact(b []byte) []byte {
 	if len(b) == 0 {
 		return b
 	}
 	r.mu.RLock()
-	canaries := r.canaries
-	r.mu.RUnlock()
+	defer r.mu.RUnlock()
 
 	out := string(b)
-	for _, c := range canaries {
+	for _, c := range r.canaries {
 		out = strings.ReplaceAll(out, c, Placeholder(KindCanary))
 	}
-	r.mu.RLock()
-	defer r.mu.RUnlock()
 	for _, ru := range r.rules {
 		out = ru.re.ReplaceAllString(out, ru.repl)
 	}

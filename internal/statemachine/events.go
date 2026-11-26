@@ -1,12 +1,11 @@
 package statemachine
 
 import (
-	"encoding/json"
-	"os"
-	"path/filepath"
-	"sync"
+	"fmt"
+	"log/slog"
 	"time"
 
+	"github.com/Dailiduzhou/shipmate/internal/events"
 	"github.com/Dailiduzhou/shipmate/internal/releaseauth"
 )
 
@@ -37,7 +36,7 @@ const (
 	StepManualRollback         = "manual_rollback"
 )
 
-// 事件状态常量。
+// 事件状态常量（deployer 内部状态语义，落盘前映射为契约状态 success|failure）。
 const (
 	EventStatusSuccess = "success"
 	EventStatusFailed  = "failed"
@@ -45,103 +44,95 @@ const (
 	EventStatusInfo    = "info"
 )
 
-// Event 为 deploy-events.jsonl 单行结构（PRD §8.4）。
-type Event struct {
-	Timestamp  string `json:"timestamp"`
-	ReleaseID  string `json:"release_id"`
-	Step       string `json:"step"`
-	Status     string `json:"status"`
-	DurationMs int64  `json:"duration_ms"`
-	ErrCode    string `json:"err_code"`
-	Message    string `json:"message"`
-}
+// hostReleaseID 是尚未绑定 release 的主机级事件（如轮询阶段）在
+// deploy-events.jsonl 中的 release_id：Schema 要求 release_id 非空且匹配
+// ^[a-z0-9][a-z0-9._-]{0,127}$，空串不可落盘。
+const hostReleaseID = "host"
 
-// TimingAccumulator 为 timings.json 单步聚合。
-type TimingAccumulator struct {
-	Count   int   `json:"count"`
-	TotalMs int64 `json:"total_ms"`
-	LastMs  int64 `json:"last_ms"`
-}
+// Event 是 deploy-events.jsonl 单行结构（与 internal/events.Event 同一线格式）。
+type Event = events.Event
 
-// TimingLog 为 timings.json 顶层结构。
-type TimingLog struct {
-	SchemaVersion int                           `json:"schema_version"`
-	Steps         map[string]*TimingAccumulator `json:"steps"`
-	UpdatedAt     string                        `json:"updated_at"`
-}
-
-// EventLog 追加写 deploy-events.jsonl（每行 fsync）并维护 timings.json 聚合。
-// 这是 internal/events 契约的本地装配缝：foundation 交付后应替换为
-// events 包写入器（字段契约完全一致）。
+// EventLog 是 deploy-events.jsonl 与 timings.json 的薄适配层：Schema 校验、
+// fsync 落盘与 timings 聚合全部委托 internal/events.Writer（foundation 单点）。
 type EventLog struct {
-	mu          sync.Mutex
-	eventsPath  string
-	timingsPath string
-	timings     *TimingLog
+	writer *events.Writer
+	log    *slog.Logger
 }
 
-// NewEventLog 打开/初始化事件与计时日志（确保状态目录存在）。
+// NewEventLog 打开事件与计时日志（确保状态目录存在）。
 func NewEventLog(eventsPath, timingsPath string) (*EventLog, error) {
-	if dir := filepath.Dir(eventsPath); dir != "" {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return nil, err
-		}
+	writer, err := events.Open(eventsPath, timingsPath)
+	if err != nil {
+		return nil, err
 	}
-	el := &EventLog{eventsPath: eventsPath, timingsPath: timingsPath}
-	if raw, err := os.ReadFile(timingsPath); err == nil && len(raw) > 0 {
-		var tl TimingLog
-		if err := json.Unmarshal(raw, &tl); err == nil && tl.Steps != nil {
-			el.timings = &tl
-		}
-	}
-	if el.timings == nil {
-		el.timings = &TimingLog{SchemaVersion: 1, Steps: map[string]*TimingAccumulator{}}
-	}
-	return el, nil
+	return &EventLog{writer: writer, log: slog.Default()}, nil
 }
 
-// Emit 写一行事件（step 失败时 err_code 必填）并同步 timings.json。
+// Close 关闭底层写入器。
+func (el *EventLog) Close() error {
+	if el == nil || el.writer == nil {
+		return nil
+	}
+	return el.writer.Close()
+}
+
+// Emit 把 deployer 状态映射为契约状态后落盘：
+//
+//	success -> success
+//	failed  -> failure
+//	skipped -> success（message 加 "[skipped] " 前缀）
+//	info    -> success（message 加 "[info] " 前缀）
+//
+// skipped/info 若携带 err_code，则按 failure 落盘以保真错误，不放宽
+// 「success.err_code 必空」约束。空 releaseID 映射为 hostReleaseID。
 func (el *EventLog) Emit(now time.Time, releaseID, step, status string, duration time.Duration, errCode, message string) error {
-	ev := Event{
+	if el == nil || el.writer == nil {
+		return nil
+	}
+	if releaseID == "" {
+		releaseID = hostReleaseID
+	}
+	mapped := events.StatusSuccess
+	switch status {
+	case EventStatusSuccess:
+	case EventStatusFailed:
+		mapped = events.StatusFailure
+	case EventStatusSkipped:
+		message = "[skipped] " + message
+		if errCode != "" {
+			mapped = events.StatusFailure
+		}
+	case EventStatusInfo:
+		message = "[info] " + message
+		if errCode != "" {
+			mapped = events.StatusFailure
+		}
+	default:
+		return fmt.Errorf("statemachine: unknown event status %q for step %s", status, step)
+	}
+	// 契约要求 success 行 err_code 必空；deployer 的 isolate_failed_release 等
+	// 步骤在成功行上携带原始失败码作为上下文，改写入 message 保真而不放宽约束。
+	if mapped == events.StatusSuccess && errCode != "" {
+		if message == "" {
+			message = "(err_code=" + errCode + ")"
+		} else {
+			message += " (err_code=" + errCode + ")"
+		}
+		errCode = ""
+	}
+	err := el.writer.Emit(events.Event{
 		Timestamp:  now.UTC().Format(time.RFC3339Nano),
 		ReleaseID:  releaseID,
 		Step:       step,
-		Status:     status,
-		DurationMs: duration.Milliseconds(),
+		Status:     mapped,
+		DurationMS: duration.Milliseconds(),
 		ErrCode:    errCode,
 		Message:    message,
-	}
-	raw, err := json.Marshal(ev)
+	})
 	if err != nil {
-		return err
+		el.log.Warn("deploy event not persisted", "step", step, "status", mapped, "err_code", errCode, "error", err.Error())
 	}
-	el.mu.Lock()
-	defer el.mu.Unlock()
-	f, err := os.OpenFile(el.eventsPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	if _, err := f.Write(append(raw, '\n')); err != nil {
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		return err
-	}
-	acc, ok := el.timings.Steps[step]
-	if !ok {
-		acc = &TimingAccumulator{}
-		el.timings.Steps[step] = acc
-	}
-	acc.Count++
-	acc.TotalMs += ev.DurationMs
-	acc.LastMs = ev.DurationMs
-	el.timings.UpdatedAt = ev.Timestamp
-	tRaw, err := json.Marshal(el.timings)
-	if err != nil {
-		return err
-	}
-	return AtomicWriteFile(el.timingsPath, tRaw, 0o600)
+	return err
 }
 
 // emitFail 是 errs 便捷封装：req 秒级事件（失败必附 err_code）。

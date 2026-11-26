@@ -187,14 +187,16 @@ func TestEmitValidationAndFailures(t *testing.T) {
 		name string
 		ev   Event
 	}{
-		{"bad step", Event{Step: "Bad Step", Status: StatusSuccess, Message: "x"}},
-		{"empty step", Event{Status: StatusSuccess, Message: "x"}},
-		{"bad status", Event{Step: "ok_step", Status: "running", Message: "x"}},
-		{"success with err_code", Event{Step: "ok_step", Status: StatusSuccess, ErrCode: ErrCodeManifestUnauthorized, Message: "x"}},
-		{"failure without err_code", Event{Step: "ok_step", Status: StatusFailure, Message: "x"}},
-		{"failure with invalid err_code", Event{Step: "ok_step", Status: StatusFailure, ErrCode: "../evil", Message: "x"}},
-		{"negative duration", Event{Step: "ok_step", Status: StatusSuccess, DurationMS: -1, Message: "x"}},
-		{"bad timestamp", Event{Timestamp: "2026-13-99T00:00:00Z", Step: "ok_step", Status: StatusSuccess, Message: "x"}},
+		{"bad step", Event{ReleaseID: "r-1", Step: "Bad Step", Status: StatusSuccess, Message: "x"}},
+		{"empty step", Event{ReleaseID: "r-1", Status: StatusSuccess, Message: "x"}},
+		{"bad status", Event{ReleaseID: "r-1", Step: "ok_step", Status: "running", Message: "x"}},
+		{"success with err_code", Event{ReleaseID: "r-1", Step: "ok_step", Status: StatusSuccess, ErrCode: ErrCodeManifestUnauthorized, Message: "x"}},
+		{"failure without err_code", Event{ReleaseID: "r-1", Step: "ok_step", Status: StatusFailure, Message: "x"}},
+		{"failure with invalid err_code", Event{ReleaseID: "r-1", Step: "ok_step", Status: StatusFailure, ErrCode: "../evil", Message: "x"}},
+		{"negative duration", Event{ReleaseID: "r-1", Step: "ok_step", Status: StatusSuccess, DurationMS: -1, Message: "x"}},
+		{"bad timestamp", Event{ReleaseID: "r-1", Timestamp: "2026-13-99T00:00:00Z", Step: "ok_step", Status: StatusSuccess, Message: "x"}},
+		{"empty release_id", Event{Step: "ok_step", Status: StatusSuccess, Message: "x"}},
+		{"bad release_id", Event{ReleaseID: "Bad Release", Step: "ok_step", Status: StatusSuccess, Message: "x"}},
 	}
 	for _, tc := range cases {
 		if err := w.Emit(tc.ev); err == nil {
@@ -202,7 +204,7 @@ func TestEmitValidationAndFailures(t *testing.T) {
 		}
 	}
 	// 校验失败零副作用：此前成功写入一个事件，现仍只有一行。
-	if err := w.EmitStep("", StepReconcile, StatusSuccess, 0, "", "noop"); err != nil {
+	if err := w.EmitStep("r-ok", StepReconcile, StatusSuccess, 0, "", "noop"); err != nil {
 		t.Fatal(err)
 	}
 	data, _ := os.ReadFile(w.path)
