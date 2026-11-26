@@ -67,6 +67,12 @@ class DeployScenario:
             env["BACKUP_ENV_FILE"] = str(backup_env)
         if self.cfg.github.app_token or self.cfg.github.release_seed:
             env["STUDENT_DEPLOYER_GITHUB_TOKEN"] = self.cfg.github.app_token
+        # fixture mode: the SUT pulls the manifest through its real GitHub path,
+        # only the API origin is stage-owned (explicitly opted into by
+        # SHIPMATE_RELEASE_MODE=fixture).
+        if getattr(self.factory, "fixture_base_url", ""):
+            env["STUDENT_DEPLOYER_GITHUB_API"] = self.factory.fixture_base_url
+            env["STUDENT_DEPLOYER_GITHUB_TOKEN"] = "fixture-readonly-token"
         if os.environ.get("SHIPMATE_DEPLOYER_GITHUB_API"):
             env["STUDENT_DEPLOYER_GITHUB_API"] = os.environ["SHIPMATE_DEPLOYER_GITHUB_API"]
         observe = os.environ.get("SHIPMATE_DEPLOY_OBSERVE_WINDOW", "60")
@@ -142,13 +148,16 @@ class DeployScenario:
         return list(self.state().get("failed_release_ids") or [])
 
     def active_slot(self) -> Optional[str]:
-        return self.state().get("active")
+        # state.json 的键是 active_slot/active_release_id（internal/schema
+        # deployer-state）；旧实现读 "active"/"release_id" 恒为空，导致
+        # ensure_baseline 每次都以为部署面是空白、重新发布一次 baseline。
+        return self.state().get("active_slot") or None
 
     def active_generation(self) -> int:
         return int(self.state().get("last_successful_generation") or 0)
 
     def active_release_id(self) -> str:
-        return str(self.state().get("release_id") or "")
+        return str(self.state().get("active_release_id") or "")
 
     # ------------------------------------------------------------------
     # external-entry probes (through the real Caddy route)
@@ -194,10 +203,10 @@ class DeployScenario:
             self._baseline["reused"] = True
             return self._baseline
         st = self.state()
-        if st and st.get("active") and self.external_readyz_code() == 200:
-            self._baseline = {"release_id": st.get("release_id"),
+        if st and st.get("active_slot") and self.external_readyz_code() == 200:
+            self._baseline = {"release_id": st.get("active_release_id"),
                               "generation": st.get("last_successful_generation"),
-                              "slot": st.get("active"), "reused": True}
+                              "slot": st.get("active_slot"), "reused": True}
             return self._baseline
         release = self.factory.mint("baseline-init", case_id=f"{case_id}-factory")
         result = self.apply(release, case_id)
@@ -206,7 +215,7 @@ class DeployScenario:
                 f"baseline deployment failed (exit {result.exit_code}): "
                 + result.combined()[:500])
         info = {"release_id": release.release_id, "generation": release.generation,
-                "slot": self.state().get("active"), "reused": False,
+                "slot": self.state().get("active_slot"), "reused": False,
                 "scenario": "baseline-init"}
         ready = False
         deadline = time.monotonic() + 90
@@ -266,6 +275,12 @@ class DeployScenario:
         if check.ok and check.stdout.strip().endswith("1"):
             dc.psql_superuser(self.cfg,
                               f"DROP DATABASE IF EXISTS {target_db} WITH (FORCE);")
+        # CREATE DATABASE ... TEMPLATE 要求模板库无活动连接：在役槽位正连着
+        # student_app，必须先断开（随后由重启的候选/旧槽重新建连）。
+        dc.psql_superuser(
+            self.cfg,
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+            "WHERE datname = 'student_app' AND pid <> pg_backend_pid();")
         r = dc.psql_superuser(
             self.cfg,
             f"CREATE DATABASE {target_db} TEMPLATE student_app OWNER app_rw;")

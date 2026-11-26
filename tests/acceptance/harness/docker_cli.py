@@ -191,7 +191,8 @@ def psql(cfg: Config, sql: str, *, db: Optional[str] = None,
     args = ["exec", "-i"]
     if password is not None:
         args += ["-e", f"PGPASSWORD={password}"]
-    args += [container, "psql", "-v", "ON_ERROR_STOP=1", "-X",
+    # VERBOSITY=verbose 让 psql 在 stderr 里带上 SQLSTATE（42501 判定依赖它）。
+    args += [container, "psql", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=verbose", "-X",
              # tuples-only + unaligned: every caller parses single scalar
              # answers (`endswith("1")`, rolname regex) off stdout.
              "-tA"]
@@ -210,7 +211,13 @@ def psql_superuser(cfg: Config, sql: str, db: str = "postgres",
 
 
 def pg_sqlstate(result: ProcResult) -> str:
-    m = re.search(r"SQLSTATE\s+(\w+)", result.stderr or "")
+    """提取 SQLSTATE：兼容 psql `\\errverbose` 的 `SQLSTATE xxxxx` 与
+    `-v VERBOSITY=verbose` 的 `ERROR:  42501: ...` 两种形态。"""
+    stderr = result.stderr or ""
+    m = re.search(r"SQLSTATE\s+(\w+)", stderr)
+    if m:
+        return m.group(1)
+    m = re.search(r"ERROR:\s+([0-9A-Z]{5}):", stderr)
     return m.group(1) if m else ""
 
 
