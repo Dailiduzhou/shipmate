@@ -150,10 +150,24 @@ func runSandboxChild(ctx context.Context, in *localInstance, argv []string, budg
 	if rerr != nil {
 		return res, rerr
 	}
-	if res.ExitCode >= childExitUnshareFailed && res.ExitCode <= childExitExecFailed {
-		return res, fmt.Errorf("%w: %s", ErrIsolationSetup, lastSetupFailure(res.Stderr))
+	if err := childSetupFailure(res.ExitCode, res.Stderr); err != nil {
+		return res, err
 	}
 	return res, nil
+}
+
+// childSetupFailure 把隔离子进程的装配失败翻译为 ErrIsolationSetup：
+// 仅当退出码落在装配失败区（66..70）且 stderr 携带显式 SBXSETUPFAIL 标记时
+// 才归类为装配失败——目标命令自身恰好以 66..70 退出（且未打印标记）时保持
+// 原始观测返回，绝不误伤执行结论。
+func childSetupFailure(exitCode int, stderr []byte) error {
+	if exitCode < childExitUnshareFailed || exitCode > childExitExecFailed {
+		return nil
+	}
+	if !bytes.Contains(stderr, []byte(childSetupFailPrefix)) {
+		return nil
+	}
+	return fmt.Errorf("%w: %s", ErrIsolationSetup, lastSetupFailure(stderr))
 }
 
 func runFilePath(dir string, pid int) string {
@@ -483,17 +497,7 @@ func execInRoot(cfg childCfg) error {
 	if len(pathList) == 0 {
 		pathList = []string{"/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"}
 	}
-	var candidates []string
-	if strings.ContainsRune(cfg.Argv[0], '/') {
-		candidates = append(candidates, filepath.Join("/", cfg.Argv[0]))
-	} else {
-		for _, d := range pathList {
-			if d == "" {
-				continue
-			}
-			candidates = append(candidates, filepath.Join(d, cfg.Argv[0]))
-		}
-	}
+	candidates := execCandidates(cfg.Argv[0], pathList)
 	var target string
 	for _, c := range candidates {
 		if fi, err := os.Stat(c); err == nil && fi.Mode().IsRegular() && fi.Mode()&0o111 != 0 {
@@ -505,6 +509,29 @@ func execInRoot(cfg childCfg) error {
 		return fmt.Errorf("argv[0] %q not found in isolated PATH", sanitizeLine(cfg.Argv[0]))
 	}
 	return syscall.Exec(target, cfg.Argv, cfg.Env)
+}
+
+// execCandidates 解析 argv[0] 的候选执行路径（纯计算，便于确定性单测）：
+// 绝对路径原样（chroot 内解析），含 '/' 的相对路径以隔离 cwd（/workspace）为
+// 基准（不得错误抬升到 chroot 根），纯命令名按 PATH 逐目录拼接。
+func execCandidates(argv0 string, pathList []string) []string {
+	if argv0 == "" {
+		return nil
+	}
+	if filepath.IsAbs(argv0) {
+		return []string{filepath.Clean(argv0)}
+	}
+	if strings.ContainsRune(argv0, '/') {
+		return []string{"./" + filepath.Clean(argv0)}
+	}
+	out := make([]string, 0, len(pathList))
+	for _, d := range pathList {
+		if d == "" {
+			continue
+		}
+		out = append(out, filepath.Join(d, argv0))
+	}
+	return out
 }
 
 // probeModeBody 为内核能力探测体：实测 unshare + uid_map + tmpfs + 映射生效。

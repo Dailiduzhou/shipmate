@@ -85,6 +85,14 @@ type localInstance struct {
 	prov      *LocalProvider
 }
 
+// compile-time: 本地后端完整实现工厂、孤儿自愈与工作区目录暴露契约。
+var (
+	_ SandboxProvider = (*LocalProvider)(nil)
+	_ Reconciler      = (*LocalProvider)(nil)
+	_ Instance        = (*localInstance)(nil)
+	_ WorkspaceAware  = (*localInstance)(nil)
+)
+
 // NewLocalProvider 构造本地后端。store 必须已就绪（共享快照库）；
 // RootDir 为空直接 ErrInvalidSpec（禁止隐式默认路径）。
 func NewLocalProvider(cfg LocalProviderConfig, store *SnapshotStore) (*LocalProvider, error) {
@@ -122,6 +130,17 @@ func NewLocalProvider(cfg LocalProviderConfig, store *SnapshotStore) (*LocalProv
 
 // Store 暴露关联快照库（apiserver 组装用）。
 func (p *LocalProvider) Store() *SnapshotStore { return p.store }
+
+// Instance 按 ID 返回在册实例（守护端 exec/destroy 前查用）；不存在 ErrNotFound。
+func (p *LocalProvider) Instance(id string) (Instance, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	inst, ok := p.byID[id]
+	if !ok {
+		return nil, fmt.Errorf("%w: instance %s", ErrNotFound, id)
+	}
+	return inst, nil
+}
 
 func (p *LocalProvider) sandboxBase() string { return filepath.Join(p.cfg.RootDir, "sandboxes") }
 
@@ -258,6 +277,11 @@ func (in *localInstance) hardDestroy(ctx context.Context) (CleanupResult, error)
 
 func (in *localInstance) ID() string        { return in.id }
 func (in *localInstance) SessionID() string { return in.sessionID }
+
+// WorkspaceDir 暴露宿主侧工作区绝对路径（WorkspaceAware 实现）：守护端平面在实例
+// 创建后把已通过 ExtractSanitizedArchive 校验的归档解包进工作区专用；KCI 等远端
+// 后端不实现该方法，平面按 Fail-Closed 拒绝。
+func (in *localInstance) WorkspaceDir() string { return in.workspace }
 
 // Destroy 从 Provider 登记表移除并硬终止进程组与工作区（运行态清零核验）。
 func (in *localInstance) Destroy(ctx context.Context) (CleanupResult, error) {

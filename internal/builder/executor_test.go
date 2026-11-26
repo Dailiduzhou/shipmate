@@ -60,6 +60,8 @@ func (f *fakeRunner) Run(ctx context.Context, argv []string, _ sandbox.ExecBudge
 			return sandbox.ExecResult{Stdout: []byte("0")}, nil
 		case strings.Contains(sub, "inspect -f {{range .NetworkSettings.Networks}}"):
 			return sandbox.ExecResult{Stdout: []byte("172.18.0.9")}, nil
+		case strings.Contains(sub, "inspect -f {{.Config.User}}"):
+			return sandbox.ExecResult{Stdout: []byte("10001:10001|true|true|[ALL]|[no-new-privileges:true]")}, nil
 		case strings.Contains(sub, "run --rm") && strings.Contains(sub, "/app/app migrate") && f.migrateExit != 0:
 			return sandbox.ExecResult{ExitCode: f.migrateExit}, nil
 		case strings.Contains(sub, "kill -s TERM"):
@@ -226,7 +228,7 @@ func TestSubmitRunsContractChecksWithHardenedFlags(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, kind := range []CheckKind{CheckMigrate, CheckLivez, CheckReadyz, CheckVersion, CheckSmoke, CheckSigterm} {
+	for _, kind := range []CheckKind{CheckMigrate, CheckHardening, CheckLivez, CheckReadyz, CheckVersion, CheckSmoke, CheckSigterm} {
 		found := false
 		for _, check := range result.Checks {
 			if check.Check == kind && check.Passed {
@@ -271,6 +273,9 @@ func TestSubmitRunsContractChecksWithHardenedFlags(t *testing.T) {
 		{"--tmpfs", "/tmp:noexec,nosuid,nodev"},
 		{"--read-only", ""},
 		{"--init", ""},
+		{"--memory", "512m"},
+		{"--cpus", "1.0"},
+		{"--pids-limit", "128"},
 	} {
 		if !containsPair(appRun, want[0], want[1]) {
 			t.Fatalf("candidate argv missing %q %q: %v", want[0], want[1], appRun)

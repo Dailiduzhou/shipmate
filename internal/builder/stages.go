@@ -97,6 +97,7 @@ func (e *Executor) checksStage(j *job) error {
 	}
 	if res, err := docker("run", "-d", "--name", pgName, "--network", network,
 		"--label", label, "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+		"--memory", "512m", "--memory-swap", "512m", "--cpus", "1.0", "--pids-limit", "128",
 		"--env-file", pgEnv, p.PostgresRef); err != nil {
 		return err
 	} else if res.ExitCode != 0 {
@@ -116,6 +117,7 @@ func (e *Executor) checksStage(j *job) error {
 	migrateArgv := append([]string{"run", "--rm", "--network", network, "--label", label,
 		"--user", "10001:10001", "--read-only", "--tmpfs", "/tmp:noexec,nosuid,nodev",
 		"--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+		"--memory", "512m", "--memory-swap", "512m", "--cpus", "1.0", "--pids-limit", "128",
 		"--mount", "type=bind,src=" + cfgPath + ",dst=/run/config/app.yaml,ro",
 		"--mount", "type=bind,src=" + secretsDir + ",dst=/run/secrets,ro",
 		"--env-file", appEnv, j.image}, renderArgs(p.MigrateArgs, j)...)
@@ -134,6 +136,7 @@ func (e *Executor) checksStage(j *job) error {
 	appArgv := append([]string{"run", "-d", "--name", appName, "--network", network, "--label", label,
 		"--user", "10001:10001", "--read-only", "--tmpfs", "/tmp:noexec,nosuid,nodev",
 		"--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--init",
+		"--memory", "512m", "--memory-swap", "512m", "--cpus", "1.0", "--pids-limit", "128",
 		"--mount", "type=bind,src=" + cfgPath + ",dst=/run/config/app.yaml,ro",
 		"--mount", "type=bind,src=" + secretsDir + ",dst=/run/secrets,ro",
 		"--env-file", appEnv, j.image}, p.ServeArgs...)
@@ -143,6 +146,15 @@ func (e *Executor) checksStage(j *job) error {
 		return fmt.Errorf("start candidate container: exit %d", res.ExitCode)
 	}
 	j.setApp(appName)
+
+	hardeningStart := time.Now()
+	if err := e.verifyHardening(j, docker, appName); err != nil {
+		j.addCheck(CheckHardening, false,
+			"user=10001:10001 readonly_rootfs init cap_drop=ALL no-new-privileges", err.Error(), hardeningStart)
+		return err
+	}
+	j.addCheck(CheckHardening, true,
+		"user=10001:10001 readonly_rootfs init cap_drop=ALL no-new-privileges", "ok", hardeningStart)
 
 	ip, err := e.inspectIP(j, docker, appName)
 	if err != nil {
@@ -241,6 +253,38 @@ func renderArgs(args []string, j *job) []string {
 		out = append(out, replacer.Replace(arg))
 	}
 	return out
+}
+
+// verifyHardening 实测候选容器运行态：docker run 的加固 flag 若被运行时忽略，
+// 仅检查 argv 会假绿，因此在探针前用 docker inspect 复核实际生效值。
+func (e *Executor) verifyHardening(j *job, docker func(...string) (sandbox.ExecResult, error), name string) error {
+	const format = "{{.Config.User}}|{{.HostConfig.ReadonlyRootfs}}|{{.HostConfig.Init}}|{{.HostConfig.CapDrop}}|{{.HostConfig.SecurityOpt}}"
+	res, err := docker("inspect", "-f", format, name)
+	if err != nil {
+		return err
+	}
+	line := strings.TrimSpace(string(res.Stdout))
+	if res.ExitCode != 0 || line == "" {
+		return fmt.Errorf("inspect hardening: exit %d", res.ExitCode)
+	}
+	parts := strings.Split(line, "|")
+	if len(parts) != 5 {
+		return fmt.Errorf("inspect hardening: unexpected output shape")
+	}
+	user, readOnly, init, capDrop, securityOpt := parts[0], parts[1], parts[2], parts[3], parts[4]
+	switch {
+	case user != "10001:10001":
+		return fmt.Errorf("hardening: container user is %q", user)
+	case readOnly != "true":
+		return fmt.Errorf("hardening: root filesystem is writable")
+	case init != "true":
+		return fmt.Errorf("hardening: --init not in effect")
+	case !strings.Contains(capDrop, "ALL"):
+		return fmt.Errorf("hardening: capabilities not dropped")
+	case !strings.Contains(securityOpt, "no-new-privileges"):
+		return fmt.Errorf("hardening: no-new-privileges not in effect")
+	}
+	return nil
 }
 
 func (e *Executor) inspectIP(j *job, docker func(...string) (sandbox.ExecResult, error), name string) (string, error) {

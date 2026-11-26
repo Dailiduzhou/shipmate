@@ -398,9 +398,36 @@ func ensureDirEntries(tw *tar.Writer, stats *ArchiveStats, emitted map[string]st
 	return nil
 }
 
+// ExtractSanitizedInto 把归档清洗解包进一个已存在且必须为空的导出目录
+// （Provider 新建的工作区即此类目录：目录本身由 Provider 持有，内容必须全新）。
+// 剔除语义与 ExtractSanitizedArchive 完全一致；目录内容必须为空这一前置由
+// 本入口强制核验（拒绝任何复用），解包失败时同样清空本次物化产物。
+func ExtractSanitizedInto(dstDir, archivePath string, limits ArchiveLimits) (ArchiveStats, error) {
+	entries, err := os.ReadDir(dstDir)
+	if err != nil {
+		return ArchiveStats{}, fmt.Errorf("extract: open destination dir: %w", err)
+	}
+	if len(entries) != 0 {
+		return ArchiveStats{}, fmt.Errorf("extract: destination %q is not empty", dstDir)
+	}
+	return extractSanitized(dstDir, archivePath, limits)
+}
+
 // ExtractSanitizedArchive 在调用方持有的私有宿主父目录下创建全新的 0700 dstDir。
 // 不复用既有目录；仅物化普通文件和目录，失败时清理本次创建的目录。
 func ExtractSanitizedArchive(dstDir, archivePath string, limits ArchiveLimits) (_ ArchiveStats, retErr error) {
+	var stats ArchiveStats
+	if limits.MaxTotalBytes <= 0 {
+		limits = DefaultArchiveLimits()
+	}
+	if err := os.Mkdir(dstDir, 0o700); err != nil {
+		return stats, fmt.Errorf("extract: create private destination: %w", err)
+	}
+	return extractSanitized(dstDir, archivePath, limits)
+}
+
+// extractSanitized 为两种入口共用的清洗解包核心（目标目录必须已存在）。
+func extractSanitized(dstDir, archivePath string, limits ArchiveLimits) (_ ArchiveStats, retErr error) {
 	var stats ArchiveStats
 	if limits.MaxTotalBytes <= 0 {
 		limits = DefaultArchiveLimits()
@@ -410,9 +437,6 @@ func ExtractSanitizedArchive(dstDir, archivePath string, limits ArchiveLimits) (
 		return stats, err
 	}
 	defer f.Close()
-	if err := os.Mkdir(dstDir, 0o700); err != nil {
-		return stats, fmt.Errorf("extract: create private destination: %w", err)
-	}
 	defer func() {
 		if retErr != nil {
 			retErr = errors.Join(retErr, os.RemoveAll(dstDir))

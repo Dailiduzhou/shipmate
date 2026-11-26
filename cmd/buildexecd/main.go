@@ -46,9 +46,11 @@ type config struct {
 	preset         builder.Preset
 	jobDeadline    time.Duration
 	reapInterval   time.Duration
+	snapshotTTL    time.Duration
 	buildkitBinary string
 	buildctlBinary string
 	dockerBinary   string
+	sandbox        sandboxConfig
 }
 
 // fillDefaults 只补工程常量（二进制路径与超时），信任面字段一律不给默认值。
@@ -65,12 +67,16 @@ func (c *config) fillDefaults() {
 	if c.jobDeadline <= 0 {
 		c.jobDeadline = 30 * time.Minute
 	}
+	if c.snapshotTTL <= 0 {
+		c.snapshotTTL = 24 * time.Hour
+	}
 	if c.preset.ReadyTimeout <= 0 {
 		c.preset.ReadyTimeout = 90 * time.Second
 	}
 	if c.preset.GracePeriod <= 0 {
 		c.preset.GracePeriod = 45 * time.Second
 	}
+	c.sandbox.fillDefaults()
 }
 
 func (c config) validate() error {
@@ -88,11 +94,16 @@ func (c config) validate() error {
 	case c.reapInterval <= 0:
 		return errors.New("reap interval must be positive")
 	}
+	if err := c.sandbox.validate(); err != nil {
+		return err
+	}
 	return nil
 }
 
 func loadConfig(args []string) (config, error) {
 	var cfg config
+	// Flag.Var 会在出现 -sandbox-template 时直接写入 map，必须先实体化。
+	cfg.sandbox.Templates = sandboxTemplateFlag{}
 	fs := flag.NewFlagSet("buildexecd", flag.ContinueOnError)
 	fs.StringVar(&cfg.socketPath, "socket", "/run/shipmate/buildexecd.sock", "unix socket path")
 	fs.StringVar(&cfg.stateDir, "state", "/var/lib/shipmate-buildexecd", "state dir (snapshots/jobs)")
@@ -105,9 +116,15 @@ func loadConfig(args []string) (config, error) {
 	fs.IntVar(&cfg.preset.AppPort, "app-port", 8080, "application listen port inside the container")
 	fs.DurationVar(&cfg.jobDeadline, "job-deadline", 30*time.Minute, "per-job wall clock deadline")
 	fs.DurationVar(&cfg.reapInterval, "reap-interval", time.Minute, "orphan reap interval")
+	fs.DurationVar(&cfg.snapshotTTL, "snapshot-retention", 24*time.Hour, "snapshot store retention before reaping unreferenced archives")
 	fs.StringVar(&cfg.buildkitBinary, "buildkitd", "buildkitd", "buildkitd binary")
 	fs.StringVar(&cfg.buildctlBinary, "buildctl", "buildctl", "buildctl binary")
 	fs.StringVar(&cfg.dockerBinary, "docker", "docker", "docker binary")
+	fs.StringVar(&cfg.sandbox.Backend, "sandbox-backend", "local", "sandbox backend (only local is wired)")
+	fs.StringVar(&cfg.sandbox.RootDir, "sandbox-root", "", "sandbox provider root dir")
+	fs.Var(&cfg.sandbox.Templates, "sandbox-template", "sandbox template name=src1,src2 (repeatable)")
+	fs.IntVar(&cfg.sandbox.MaxInstances, "sandbox-max-instances", 8, "max concurrent sandbox instances")
+	fs.DurationVar(&cfg.sandbox.DefaultTTL, "sandbox-ttl", 4*time.Hour, "idle sandbox instance TTL")
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
 	}
@@ -136,6 +153,12 @@ func loadConfig(args []string) (config, error) {
 }
 
 func main() {
+	// 本地隔离后端以 os.Executable() 复跑 `self __sbx-child <cfg|__probe__>`
+	// 进入命名空间/chroot 进程体；必须在 flag 解析之前分发，否则 Linux 上
+	// 平台探测与每次 Exec 都会因未知子命令失败。
+	if len(os.Args) > 2 && os.Args[1] == "__sbx-child" {
+		os.Exit(sandbox.RunChildMode(os.Args[2]))
+	}
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	cfg, err := loadConfig(os.Args[1:])
 	if err != nil {
@@ -164,6 +187,7 @@ type server struct {
 	log            *slog.Logger
 	store          *sandbox.SnapshotStore
 	ex             builder.BuildExecutor
+	sb             *sandboxPlane
 	ledger         *audit.Ledger
 	tokens         map[string]string // token -> session_id
 	snapshotLimits sandbox.ArchiveLimits
@@ -187,10 +211,17 @@ func newServer(cfg config, log *slog.Logger) (*server, error) {
 	if err != nil {
 		return nil, err
 	}
-	payload := audit.PayloadSchema{actionBuild: {
-		"snapshot_id": {Kind: audit.FieldDigest},
-		"preset":      {Kind: audit.FieldEnum, Values: []string{cfg.presetName}},
-	}}
+	payload := audit.PayloadSchema{
+		actionBuild: {
+			"snapshot_id": {Kind: audit.FieldDigest},
+			"preset":      {Kind: audit.FieldEnum, Values: []string{cfg.presetName}},
+		},
+		// 沙箱面只记录动作名与对象标识；argv/stdout 绝不入链。
+		actionSandboxCreate:   {},
+		actionSandboxExec:     {},
+		actionSandboxSnapshot: {},
+		actionSandboxDestroy:  {},
+	}
 	ledger, err := audit.Open(audit.Options{
 		ChainPath:     filepath.Join(cfg.auditDir, "audit.jsonl"),
 		PayloadSchema: payload,
@@ -199,6 +230,7 @@ func newServer(cfg config, log *slog.Logger) (*server, error) {
 		return nil, err
 	}
 	exCfg := builder.DefaultConfig(filepath.Join(cfg.stateDir, "builder"))
+	exCfg.SnapshotStore = store
 	exCfg.Presets = map[string]builder.Preset{cfg.presetName: cfg.preset}
 	exCfg.JobDeadline = cfg.jobDeadline
 	exCfg.BuildkitBinary = cfg.buildkitBinary
@@ -213,7 +245,12 @@ func newServer(cfg config, log *slog.Logger) (*server, error) {
 		ledger.Close()
 		return nil, err
 	}
-	return &server{cfg: cfg, log: log, store: store, ex: ex, ledger: ledger, tokens: tokens, snapshotLimits: snapLimits}, nil
+	sb, err := newSandboxPlane(cfg.sandbox, store, ledger, tokens)
+	if err != nil {
+		ledger.Close()
+		return nil, err
+	}
+	return &server{cfg: cfg, log: log, store: store, ex: ex, sb: sb, ledger: ledger, tokens: tokens, snapshotLimits: snapLimits}, nil
 }
 
 // loadSessions 读取受信调度器预置的 {session_id: token} 映射。
@@ -283,6 +320,10 @@ func (s *server) Serve(ctx context.Context) error {
 }
 
 func (s *server) reapLoop(ctx context.Context) {
+	// 启动孤儿回收：先于任何周期 tick 清理沙箱与构建面的崩溃遗留。
+	s.sandboxReap(ctx)
+	s.builderReap(ctx)
+	s.snapshotReap()
 	ticker := time.NewTicker(s.cfg.reapInterval)
 	defer ticker.Stop()
 	for {
@@ -290,17 +331,55 @@ func (s *server) reapLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			out, err := s.ex.Reconcile(ctx)
-			if err != nil {
-				s.log.Warn("reconcile failed", "error", err)
-				continue
-			}
-			if len(out.RemovedJobDirs)+len(out.RemovedContainers)+len(out.RemovedNetworks) > 0 || len(out.Failures) > 0 {
-				s.log.Info("orphan reap", "dirs", len(out.RemovedJobDirs),
-					"containers", len(out.RemovedContainers), "networks", len(out.RemovedNetworks),
-					"failures", len(out.Failures))
-			}
+			s.sandboxReap(ctx)
+			s.builderReap(ctx)
+			s.snapshotReap()
 		}
+	}
+}
+
+// snapshotReap 回收超过保留期且不被有效会话引用的冻结快照。
+func (s *server) snapshotReap() {
+	if s.cfg.snapshotTTL <= 0 {
+		return
+	}
+	reaped, err := s.store.ReapOlderThan(time.Now().Add(-s.cfg.snapshotTTL))
+	if err != nil {
+		s.log.Warn("snapshot retention reap failed", "error", err)
+		return
+	}
+	if len(reaped) > 0 {
+		s.log.Info("snapshot retention reap", "reaped", len(reaped))
+	}
+}
+
+func (s *server) builderReap(ctx context.Context) {
+	out, err := s.ex.Reconcile(ctx)
+	if err != nil {
+		s.log.Warn("builder reconcile failed", "error", err)
+		return
+	}
+	if len(out.RemovedJobDirs)+len(out.RemovedContainers)+len(out.RemovedNetworks) > 0 || len(out.Failures) > 0 {
+		s.log.Info("builder reap", "dirs", len(out.RemovedJobDirs),
+			"containers", len(out.RemovedContainers), "networks", len(out.RemovedNetworks),
+			"failures", len(out.Failures))
+	}
+}
+
+func (s *server) sandboxReap(ctx context.Context) {
+	rep, err := s.sb.reconcile(ctx)
+	if err != nil {
+		s.log.Warn("sandbox reconcile failed", "error", err)
+		return
+	}
+	idle, ierr := s.sb.reapIdle(time.Now())
+	if ierr != nil {
+		s.log.Warn("sandbox idle reap failed", "error", ierr)
+	}
+	destroyed := append(append([]string{}, rep.DestroyedInstanceIDs...), idle.DestroyedInstanceIDs...)
+	failures := append(append([]string{}, rep.Failures...), idle.Failures...)
+	if len(destroyed) > 0 || len(failures) > 0 {
+		s.log.Info("sandbox reap", "destroyed", len(destroyed), "failures", len(failures))
 	}
 }
 
@@ -319,6 +398,7 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("POST /v1/builds", s.handleSubmit)
 	mux.HandleFunc("GET /v1/builds/{id}", s.handleStatus)
 	mux.HandleFunc("POST /v1/builds/{id}/cancel", s.handleCancel)
+	s.sb.routes(mux)
 	return mux
 }
 

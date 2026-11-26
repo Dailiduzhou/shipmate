@@ -44,7 +44,9 @@ var (
 
 // Config 是 Executor 的完整依赖装配（零默认猜测：缺项即构造失败）。
 type Config struct {
-	RootDir              string
+	RootDir string
+	// SnapshotStore 是守护面与执行面共享的不可变快照库；为空时在 RootDir 下创建。
+	SnapshotStore        *sandbox.SnapshotStore
 	Presets              map[string]Preset
 	JobBudget            sandbox.ExecBudget
 	JobDeadline          time.Duration

@@ -205,6 +205,13 @@ type SandboxProvider interface {
 	Destroy(ctx context.Context, id string) (CleanupResult, error)
 }
 
+// WorkspaceAware 表示实例额外暴露宿主本地工作区目录；仅本地受控隔离后端实现。
+// 供把已通过 ExtractSanitizedInto 严格清洗校验的归档物化进实例工作区，
+// 该宿主路径绝不进入隔离区进程的可见挂载表或任何请求响应。
+type WorkspaceAware interface {
+	WorkspaceDir() string
+}
+
 // Reconciler 由支持孤儿自愈的后端实现；守护进程启动与周期回收时必须调用。
 type Reconciler interface {
 	Reconcile(ctx context.Context) (ReapReport, error)

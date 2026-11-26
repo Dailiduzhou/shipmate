@@ -82,10 +82,10 @@ type BuildExecutor interface {
 | `runner.go` | `Runner` 抽象 + `ExecRunner`（`exec.CommandContext` 固定 argv、最小 `PATH`、`Setpgid`） |
 | `netpolicy.go` | 拨号层阻断 loopback/私网/链路本地/CGNAT/IPv6 本地（防 DNS 重绑定）与受限传输 |
 | `executor.go` | `Submit/Status/Result/Cancel/Reconcile`：会话归属校验 → 解包冻结快照 → 异步作业 → 终结清理与孤儿回收 |
-| `stages.go` | `buildkitd --network=none` + `buildctl --output type=docker`；临时 PG16 + 一次性 `migrate` + 候选容器 + 六项契约检查 + `SIGTERM` 收敛 |
+| `stages.go` | `buildkitd --network=none` + `buildctl --output type=docker`；临时 PG16 + 一次性 `migrate` + 候选容器 + 契约检查（hardening/migrate/livez/readyz/version/smoke/sigterm）+ `SIGTERM` 收敛 |
 | `probe.go` | `Prober`/`HTTPProber`（禁重定向、1 MiB 上限）与 `/version` 字段与零环境回显断言 |
 
-硬不变量（`executor_test.go` 断言）：任何 argv 不含 `--privileged` 与 `docker.sock`；buildkitd 必带 `--network=none`；候选容器必带 `--user 10001:10001`、`--read-only`、`--tmpfs /tmp:noexec,nosuid,nodev`、`--cap-drop ALL`、`--security-opt no-new-privileges`、`--init`；迁移参数由受信预设渲染；终结后容器/网络/作业目录全部销毁；跨会话快照在 `store.Open` 处拒绝；作业按 `(session,snapshot,preset,idempotency_key)` 幂等。
+硬不变量（`executor_test.go` 断言）：任何 argv 不含 `--privileged` 与 `docker.sock`；buildkitd 必带 `--network=none`；候选容器（以及 `--read-only` 的迁移容器）必带 `--user 10001:10001`、`--read-only`、`--tmpfs /tmp:noexec,nosuid,nodev`、`--cap-drop ALL`、`--security-opt no-new-privileges`，候选容器另带 `--init`；临时 PG、迁移与候选容器一律带 `--memory 512m`、`--memory-swap 512m`、`--cpus 1.0`、`--pids-limit 128`；候选容器启动后以 `docker inspect` 实测 user/readonly/init/capdrop/no-new-privileges，任一不符即 `ERR_BUILD_CONTRACT_FAILED`；迁移参数由受信预设渲染；终结后容器/网络/作业目录全部销毁；跨会话快照在 `store.Open` 处拒绝；作业按 `(session,snapshot,preset,idempotency_key)` 幂等。
 
 ---
 
@@ -100,11 +100,17 @@ type BuildExecutor interface {
 | `POST /v1/builds` | `mcp.sandbox.build`（`snapshot_id`/`preset`/`idempotency_key`） | 严格解码（未知字段 400）→ **先审计后副作用**（账本不可用 503）→ `Submit`（跨会话 403，未知快照 404，未知 preset 400）→ 202 + `job_id` |
 | `GET /v1/builds/{id}` | — | 本会话可见；终态附 `result`（检查明细与限长日志）；跨会话 403 |
 | `POST /v1/builds/{id}/cancel` | — | 终止进程组、销毁容器/网络/作业目录 |
+| `POST /v1/sandboxes` | `?template=<name>` + 原始归档 tar 字节（≤64 MiB） | 严格解包校验后把已校验归档物化进新实例工作区，登记会话归属；返回 `{"sandbox_id","session_id"}`（归属/路径逃逸/后端隔离不可用分别 403/400/503） |
+| `POST /v1/sandboxes/{id}/exec` | `{"cmd":[...],"timeout_seconds":N}` | 固定 argv 在隔离区内执行，审计先于副作用；返回退出码/信号/输出/超限与截断等观测；跨会话 403 |
+| `POST /v1/sandboxes/{id}/snapshot` | `{}` | `Instance.ExportSnapshot` 冻结工作区并按会话归属登记共享 `SnapshotStore`；返回 201 `{"sandbox_id","snapshot_id"}`，可被 `POST /v1/builds` 直接消费；跨会话 403 |
+| `DELETE /v1/sandboxes/{id}` | — | 杀灭完整进程组并删除工作区，核验运行态清零后返回 `verified_zero_state` |
 
 - **会话信任面**：会话不来自请求体。受信调度器把 `{session_id: token}` 预置在 `-sessions` 指定文件，请求必须携带 `Authorization: Bearer <token>`（缺失 401、未知 403）；文件缺失/为空即拒绝启动。
 - **进程信号**：`SIGTERM`/`SIGINT` 停止回收循环、关闭监听、删除 socket 文件并以退出码 `0` 结束。
-- **孤儿回收**：`-reap-interval` 周期调用 `Executor.Reconcile()`，按 `job.json` 与 `shipmate.build` 标签回收孤儿容器/网络/作业目录。
+- **孤儿回收**：启动时先于任何请求、随后按 `-reap-interval` 周期调用沙箱 `LocalProvider.Reconcile()` + `ReapIdle()`（空闲 TTL 回收）、`Executor.Reconcile()`（按 `job.json` 与 `shipmate.build` 标签回收孤儿容器/网络/作业目录）与 `SnapshotStore.ReapOlderThan(-snapshot-retention，默认 24h)`（仅删除超期且无人引用的冻结快照）。
+- **子进程复跑入口**：本地隔离后端以 `os.Executable()` 复跑 `self __sbx-child <cfg|__probe__>`；`main()` 必须在 flag 解析前分发到 `sandbox.RunChildMode`，否则 Linux 上平台探测与每次 Exec 都会因未知子命令失败。
 - **受信预设**：镜像摘要、迁移树哈希/目标版本、容器参数与配置模板全部由启动参数给定；模型与请求体无法覆盖。
+- **沙箱配置参数**：`-sandbox-backend`（本构建仅允许 `local`）、`-sandbox-root`（必填，实例与工作区根）、`-sandbox-template name=src1,src2`（可重复，只读系统挂载白名单）、`-sandbox-max-instances`、`-sandbox-ttl`；模板源必须为宿主绝对路径且存在，缺项即启动失败。
 
 ---
 

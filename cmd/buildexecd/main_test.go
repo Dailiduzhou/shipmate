@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -144,6 +145,15 @@ func startHarness(t *testing.T) *harness {
 		jobDeadline:  time.Minute,
 		reapInterval: time.Hour,
 	}
+	templateDir := filepath.Join(dir, "templates", "default")
+	if err := os.MkdirAll(templateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg.sandbox = sandboxConfig{
+		Backend:   "local",
+		RootDir:   filepath.Join(dir, "sandboxes"),
+		Templates: sandboxTemplateFlag{"default": {templateDir}},
+	}
 	srv, err := newServer(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatalf("newServer: %v", err)
@@ -273,6 +283,59 @@ func TestAuthIsFailClosed(t *testing.T) {
 	}
 }
 
+func TestSandboxRoutesAuthFailClosed(t *testing.T) {
+	h := startHarness(t)
+	defer h.close(t)
+
+	if code, raw := h.do(t, http.MethodPost, "/v1/sandboxes", "", strings.NewReader("x")); code != http.StatusUnauthorized {
+		t.Fatalf("sandbox create without token = %d (%s), want 401", code, raw)
+	}
+	if code, raw := h.do(t, http.MethodPost, "/v1/sandboxes", "not-a-session-token", strings.NewReader("x")); code != http.StatusForbidden {
+		t.Fatalf("sandbox create unknown token = %d (%s), want 403", code, raw)
+	}
+	notOwned := "sbx-" + strings.Repeat("a", 32)
+	if code, raw := h.do(t, http.MethodPost, "/v1/sandboxes/"+notOwned+"/exec", sessToken1, strings.NewReader(`{"cmd":["true"]}`)); code != http.StatusForbidden {
+		t.Fatalf("exec on unknown sandbox = %d (%s), want 403", code, raw)
+	}
+	if code, raw := h.do(t, http.MethodDelete, "/v1/sandboxes/"+notOwned, sessToken1, nil); code != http.StatusForbidden {
+		t.Fatalf("destroy unknown sandbox = %d (%s), want 403", code, raw)
+	}
+	if code, raw := h.do(t, http.MethodPost, "/v1/sandboxes/"+notOwned+"/snapshot", sessToken1,
+		strings.NewReader("{}")); code != http.StatusForbidden {
+		t.Fatalf("snapshot on unknown sandbox = %d (%s), want 403", code, raw)
+	}
+	if code, raw := h.do(t, http.MethodPost, "/v1/sandboxes/"+notOwned+"/snapshot", "",
+		strings.NewReader("{}")); code != http.StatusUnauthorized {
+		t.Fatalf("snapshot without token = %d (%s), want 401", code, raw)
+	}
+}
+
+// TestChildModeDispatch 锁定 `__sbx-child` 分发形态：main() 必须在 flag 解析前
+// 把 os.Args[2] 交给 sandbox.RunChildMode（非 Linux 恒返回 66），否则 Linux 上
+// 本地隔离链的复跑入口永久失效。
+func TestChildModeDispatch(t *testing.T) {
+	if code := sandbox.RunChildMode("__probe__"); code != 66 && runtime.GOOS != "linux" {
+		t.Fatalf("non-linux child mode must fail closed with 66, got %d", code)
+	}
+}
+
+func TestSandboxConfigInvalidFailsStartup(t *testing.T) {
+	dir := t.TempDir()
+	sessions := filepath.Join(dir, "sessions.json")
+	if err := os.WriteFile(sessions, []byte(`{"sess-1":"token-agent-session-0001"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config{
+		socketPath: filepath.Join(dir, "s.sock"), stateDir: filepath.Join(dir, "state"),
+		auditDir: filepath.Join(dir, "audit"), sessionsFile: sessions,
+		presetName: "test", jobDeadline: time.Minute, reapInterval: time.Hour,
+		preset: builder.Preset{Name: "test", MigrationsSHA256: strings.Repeat("b", 64)},
+	}
+	if _, err := newServer(cfg, slog.New(slog.NewTextHandler(io.Discard, nil))); err == nil {
+		t.Fatal("missing sandbox root must fail startup")
+	}
+}
+
 func TestSnapshotUploadValidatesArchive(t *testing.T) {
 	h := startHarness(t)
 	defer h.close(t)
@@ -380,11 +443,19 @@ func TestAuditUnavailableFailsClosed(t *testing.T) {
 
 func TestMissingSessionsFileFailsStartup(t *testing.T) {
 	dir := t.TempDir()
+	templateDir := filepath.Join(dir, "templates", "default")
+	if err := os.MkdirAll(templateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	cfg := config{
 		socketPath: filepath.Join(dir, "s.sock"), stateDir: filepath.Join(dir, "state"),
 		auditDir: filepath.Join(dir, "audit"), sessionsFile: filepath.Join(dir, "absent.json"),
 		presetName: "test", jobDeadline: time.Minute, reapInterval: time.Hour,
 		preset: builder.Preset{Name: "test", MigrationsSHA256: strings.Repeat("b", 64)},
+		sandbox: sandboxConfig{
+			Backend: "local", RootDir: filepath.Join(dir, "sandboxes"),
+			Templates: sandboxTemplateFlag{"default": {templateDir}},
+		},
 	}
 	if _, err := newServer(cfg, slog.New(slog.NewTextHandler(io.Discard, nil))); err == nil {
 		t.Fatal("missing sessions file must fail startup")

@@ -248,6 +248,44 @@ func TestArchiveExtractRoundTrip(t *testing.T) {
 	}
 }
 
+func TestExtractSanitizedIntoRequiresEmptyDestination(t *testing.T) {
+	root := buildSampleTree(t)
+	raw, _ := packToBytes(t, root, DefaultArchiveLimits())
+	src := filepath.Join(t.TempDir(), "snap.tar")
+	if err := os.WriteFile(src, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	occupied := filepath.Join(t.TempDir(), "occupied")
+	if err := os.MkdirAll(occupied, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(occupied, "prev.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ExtractSanitizedInto(occupied, src, DefaultArchiveLimits()); err == nil {
+		t.Fatal("non-empty destination must be refused")
+	}
+
+	empty := filepath.Join(t.TempDir(), "empty")
+	if err := os.MkdirAll(empty, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stats, err := ExtractSanitizedInto(empty, src, DefaultArchiveLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.FileCount != 4 {
+		t.Fatalf("extract file count %d, want 4", stats.FileCount)
+	}
+	if b, err := os.ReadFile(filepath.Join(empty, "go.mod")); err != nil || string(b) != "module app\n" {
+		t.Fatalf("extracted content mismatch: %v %q", err, b)
+	}
+	if _, err := os.Lstat(filepath.Join(empty, "passwd-link")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("symlink must not be materialized")
+	}
+}
+
 func cmdServerMain() string { return filepath.FromSlash("cmd/server/main.go") }
 
 func TestArchiveExcludesGitPointer(t *testing.T) {

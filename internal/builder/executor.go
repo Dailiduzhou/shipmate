@@ -166,9 +166,13 @@ func NewExecutor(cfg Config) (*Executor, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
-	store, err := sandbox.NewSnapshotStore(filepath.Join(cfg.RootDir, "snapshots"), cfg.SnapshotLimits)
-	if err != nil {
-		return nil, fmt.Errorf("builder: open snapshot store: %w", err)
+	store := cfg.SnapshotStore
+	if store == nil {
+		var err error
+		store, err = sandbox.NewSnapshotStore(filepath.Join(cfg.RootDir, "snapshots"), cfg.SnapshotLimits)
+		if err != nil {
+			return nil, fmt.Errorf("builder: open snapshot store: %w", err)
+		}
 	}
 	if err := os.MkdirAll(filepath.Join(cfg.RootDir, "jobs"), 0o700); err != nil {
 		return nil, fmt.Errorf("builder: create jobs root: %w", err)
@@ -197,12 +201,13 @@ func (e *Executor) Submit(ctx context.Context, spec BuildSpec) (JobID, error) {
 	}
 
 	key := strings.Join([]string{spec.SessionID, spec.SnapshotID, spec.Preset, spec.IdempotencyKey}, "|")
+	// 预留、解包与登记处于同一临界区：并发重复提交只能在首个作业登记后
+	// 观察到 byKey，不能各自解包并启动第二份构建。
 	e.mu.Lock()
+	defer e.mu.Unlock()
 	if id, exists := e.byKey[key]; exists {
-		e.mu.Unlock()
 		return id, nil
 	}
-	e.mu.Unlock()
 
 	// 会话归属 + 归档完整性校验（跨会话引用在此失败，先于任何副作用）。
 	archive, _, err := e.store.Open(spec.SessionID, spec.SnapshotID)
@@ -230,10 +235,8 @@ func (e *Executor) Submit(ctx context.Context, spec BuildSpec) (JobID, error) {
 		ctx: jctx, cancel: cancel, done: make(chan struct{}),
 	}
 
-	e.mu.Lock()
 	e.jobs[id] = j
 	e.byKey[key] = id
-	e.mu.Unlock()
 	e.persist(j)
 
 	go e.run(j)

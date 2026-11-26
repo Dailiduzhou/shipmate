@@ -71,12 +71,13 @@ type JobState struct {
 type CheckKind string
 
 const (
-	CheckMigrate CheckKind = "migrate"
-	CheckLivez   CheckKind = "livez"
-	CheckReadyz  CheckKind = "readyz"
-	CheckVersion CheckKind = "version"
-	CheckSmoke   CheckKind = "smoke"
-	CheckSigterm CheckKind = "sigterm"
+	CheckMigrate   CheckKind = "migrate"
+	CheckHardening CheckKind = "hardening"
+	CheckLivez     CheckKind = "livez"
+	CheckReadyz    CheckKind = "readyz"
+	CheckVersion   CheckKind = "version"
+	CheckSmoke     CheckKind = "smoke"
+	CheckSigterm   CheckKind = "sigterm"
 )
 
 // CheckResult 是单项契约验证的结论。

@@ -1,0 +1,494 @@
+package main
+
+// sandbox.go — 隔离工作区（SandboxProvider）控制面。
+//
+// 信任面与构建面共用同一 unix 套接字（目录 0700、socket 0600）与 sessions 文件
+// 中的 Bearer 令牌；会话身份只来自令牌，请求体（mcp.sandbox.exec）无任何可覆盖
+// 会话的字段。跨会话实例一律 403（与 sandbox.build 的快照归属校验同一条边界）。
+//
+// 审计先于副作用：账本不可用即 503；账本载荷只写动作名（argv 可能携带 Canary
+// 形态的凭据样本，绝不进入审计链）。
+//
+// 路由（tests/acceptance/README.md §3 契约）：
+//
+//	POST   /v1/sandboxes?template=<name>   原始归档字节 → {"sandbox_id","session_id"}
+//	POST   /v1/sandboxes/{id}/exec         {"cmd":[...],"timeout_seconds":N} → 执行观测
+//	DELETE /v1/sandboxes/{id}              销毁并核验运行态清零
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Dailiduzhou/shipmate/internal/audit"
+	"github.com/Dailiduzhou/shipmate/internal/sandbox"
+	"github.com/Dailiduzhou/shipmate/internal/schema"
+)
+
+const (
+	actionSandboxCreate   = "sandbox.create"
+	actionSandboxExec     = "sandbox.exec"
+	actionSandboxDestroy  = "sandbox.destroy"
+	actionSandboxSnapshot = "sandbox.snapshot"
+
+	maxSandboxRequestBytes = 64 << 10
+	defaultSandboxTemplate = "default"
+)
+
+// sandboxTemplateFlag 收集可重复的 `--sandbox-template name=src1,src2` 配置。
+type sandboxTemplateFlag map[string][]string
+
+func (f sandboxTemplateFlag) String() string {
+	names := make([]string, 0, len(f))
+	for name := range f {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	parts := make([]string, 0, len(names))
+	for _, name := range names {
+		parts = append(parts, name+"="+strings.Join(f[name], ","))
+	}
+	return strings.Join(parts, ";")
+}
+
+func (f sandboxTemplateFlag) Set(value string) error {
+	name, sources, ok := strings.Cut(value, "=")
+	if !ok || name == "" || sources == "" {
+		return errors.New("sandbox template must be name=src1,src2")
+	}
+	paths := strings.Split(sources, ",")
+	for _, p := range paths {
+		if !filepath.IsAbs(p) {
+			return errors.New("sandbox template sources must be absolute host paths: " + p)
+		}
+	}
+	f[name] = paths
+	return nil
+}
+
+// sandboxConfig 为隔离工作区控制面配置（信任面字段无默认值）。
+type sandboxConfig struct {
+	Backend      string
+	RootDir      string
+	Templates    sandboxTemplateFlag
+	MaxInstances int
+	DefaultTTL   time.Duration
+	Budget       sandbox.ExecBudget
+}
+
+// fillDefaults 只补工程常量；模板与根目录由部署方显式给出。
+func (c *sandboxConfig) fillDefaults() {
+	if c.Backend == "" {
+		c.Backend = "local"
+	}
+	if c.MaxInstances <= 0 {
+		c.MaxInstances = 8
+	}
+	if c.DefaultTTL <= 0 {
+		c.DefaultTTL = 4 * time.Hour
+	}
+	if c.Budget.WallClock <= 0 {
+		c.Budget = sandbox.DefaultExecBudget()
+	}
+}
+
+func (c sandboxConfig) validate() error {
+	if c.Backend != "local" {
+		// KCI 后端由受信调度器在同一 SandboxProvider 接缝上注入；本构建只
+		// 装配本地受控隔离后端，绝不静默降级为其它实现。
+		return errors.New("sandbox backend " + c.Backend + " not wired in this build (supported: local)")
+	}
+	if c.RootDir == "" {
+		return errors.New("sandbox root dir is required")
+	}
+	if len(c.Templates) == 0 {
+		return errors.New("at least one sandbox template is required")
+	}
+	for name, sources := range c.Templates {
+		if name == "" || len(sources) == 0 {
+			return errors.New("sandbox template " + name + " has no sources")
+		}
+		for _, src := range sources {
+			if _, err := os.Stat(src); err != nil {
+				return errors.New("sandbox template " + name + " source unavailable: " + err.Error())
+			}
+		}
+	}
+	return nil
+}
+
+// sandboxPlane 是隔离工作区控制面的装配体。
+//
+// backend 在本构建固定为 local：prov 具体类型为 *sandbox.LocalProvider，
+// 绝不静默降级为其它实现；KCI 后端由受信调度器在同一 SandboxProvider 接缝注入。
+type sandboxPlane struct {
+	cfg    sandboxConfig
+	prov   *sandbox.LocalProvider
+	limits sandbox.ArchiveLimits
+	ledger *audit.Ledger
+	tokens map[string]string
+
+	mu    sync.Mutex
+	owner map[string]string // sandbox_id → session_id
+}
+
+func newSandboxPlane(cfg sandboxConfig, store *sandbox.SnapshotStore,
+	ledger *audit.Ledger, tokens map[string]string) (*sandboxPlane, error) {
+	cfg.fillDefaults()
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(cfg.RootDir, 0o700); err != nil {
+		return nil, err
+	}
+	provCfg := sandbox.DefaultLocalProviderConfig(cfg.RootDir)
+	provCfg.Templates = map[string][]string(cfg.Templates)
+	provCfg.MaxInstances = cfg.MaxInstances
+	provCfg.DefaultTTL = cfg.DefaultTTL
+	prov, err := sandbox.NewLocalProvider(provCfg, store)
+	if err != nil {
+		return nil, err
+	}
+	return &sandboxPlane{
+		cfg: cfg, prov: prov, limits: provCfg.SnapshotLimits,
+		ledger: ledger, tokens: tokens, owner: map[string]string{},
+	}, nil
+}
+
+func (p *sandboxPlane) routes(mux *http.ServeMux) {
+	mux.HandleFunc("POST /v1/sandboxes", p.handleCreate)
+	mux.HandleFunc("POST /v1/sandboxes/{id}/exec", p.handleExec)
+	mux.HandleFunc("POST /v1/sandboxes/{id}/snapshot", p.handleSnapshot)
+	mux.HandleFunc("DELETE /v1/sandboxes/{id}", p.handleDestroy)
+}
+
+// session 从受信 token 解析会话；缺失/未知一律拒绝。
+func (p *sandboxPlane) session(r *http.Request) (string, bool, int) {
+	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok || token == "" {
+		return "", false, http.StatusUnauthorized
+	}
+	sessionID, ok := p.tokens[token]
+	if !ok {
+		return "", false, http.StatusForbidden
+	}
+	return sessionID, true, 0
+}
+
+// ownedBy 判定实例是否登记在当前会话名下（跨会话一律 403）。
+func (p *sandboxPlane) ownedBy(id, sessionID string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	owner, ok := p.owner[id]
+	return ok && owner == sessionID
+}
+
+func (p *sandboxPlane) bind(id, sessionID string) {
+	p.mu.Lock()
+	p.owner[id] = sessionID
+	p.mu.Unlock()
+}
+
+func (p *sandboxPlane) unbind(id string) {
+	p.mu.Lock()
+	delete(p.owner, id)
+	p.mu.Unlock()
+}
+
+type sandboxExecRequest struct {
+	Cmd            []string `json:"cmd"`
+	TimeoutSeconds int      `json:"timeout_seconds"`
+}
+
+type sandboxExecResponse struct {
+	ExitCode   int      `json:"exit_code"`
+	Signal     string   `json:"signal"`
+	Stdout     string   `json:"stdout"`
+	Stderr     string   `json:"stderr"`
+	Truncated  bool     `json:"truncated"`
+	TimedOut   bool     `json:"timed_out"`
+	Canceled   bool     `json:"canceled"`
+	DurationMs int64    `json:"duration_ms"`
+	MaxRSSKiB  int64    `json:"max_rss_kib"`
+	Violations []string `json:"violations"`
+}
+
+// handleCreate 把请求体归档解包进新实例工作区（路径逃逸/symlink/设备/超限
+// 一律拒绝），并把实例登记到会话名下。
+func (p *sandboxPlane) handleCreate(w http.ResponseWriter, r *http.Request) {
+	sessionID, ok, status := p.session(r)
+	if !ok {
+		writeJSON(w, status, map[string]string{"code": "ERR_AUTH_INVALID"})
+		return
+	}
+	template := r.URL.Query().Get("template")
+	if template == "" {
+		template = defaultSandboxTemplate
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxSnapshotBytes+1))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"code": schema.ErrCodeSchemaStrict})
+		return
+	}
+	if int64(len(raw)) > maxSnapshotBytes {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"code": "ERR_SNAPSHOT_TOO_LARGE"})
+		return
+	}
+	archive, err := writeTempArchive(raw)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"code": "ERR_SANDBOX_SETUP_FAILED"})
+		return
+	}
+	defer os.Remove(archive)
+
+	// 先审计后外部副作用：账本不可用即拒绝（Fail-Closed）。
+	if _, aerr := p.ledger.AppendIntent("buildexecd", sessionID, actionSandboxCreate, nil); aerr != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": audit.ErrCodeAuditUnavailable})
+		return
+	}
+
+	inst, err := p.prov.Create(r.Context(), sandbox.SandboxSpec{
+		SessionID: sessionID, Template: template,
+	})
+	if err != nil {
+		p.reject(w, sessionID, actionSandboxCreate, err)
+		return
+	}
+	p.bind(inst.ID(), sessionID)
+	ws, ok := inst.(sandbox.WorkspaceAware)
+	if !ok {
+		// 远端后端（如 KCI）不暴露宿主工作区路径，无法把已校验归档物化进
+		// 新实例；按后端隔离能力不可用拒绝（503），绝不静默放行空工作区。
+		_, _ = p.prov.Destroy(context.WithoutCancel(r.Context()), inst.ID())
+		p.unbind(inst.ID())
+		p.reject(w, sessionID, actionSandboxCreate, sandbox.ErrUnsupportedPlatform)
+		return
+	}
+	if _, err := sandbox.ExtractSanitizedInto(ws.WorkspaceDir(), archive, p.limits); err != nil {
+		_, _ = p.prov.Destroy(context.WithoutCancel(r.Context()), inst.ID())
+		p.unbind(inst.ID())
+		p.reject(w, sessionID, actionSandboxCreate, err)
+		return
+	}
+	if _, aerr := p.ledger.AppendResult("buildexecd", sessionID, actionSandboxCreate, nil); aerr != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": audit.ErrCodeAuditUnavailable})
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]string{
+		"sandbox_id": inst.ID(), "session_id": sessionID,
+	})
+}
+
+// handleExec 在实例隔离区内以固定 argv 执行命令（本地后端不做任何宿主 shell 拼接）。
+func (p *sandboxPlane) handleExec(w http.ResponseWriter, r *http.Request) {
+	sessionID, ok, status := p.session(r)
+	if !ok {
+		writeJSON(w, status, map[string]string{"code": "ERR_AUTH_INVALID"})
+		return
+	}
+	id := r.PathValue("id")
+	if !p.ownedBy(id, sessionID) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"code": "ERR_AUTH_INVALID"})
+		return
+	}
+	req, err := schema.DecodeStrict[sandboxExecRequest](
+		io.LimitReader(r.Body, maxSandboxRequestBytes), maxSandboxRequestBytes, "")
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"code": schema.ErrCodeSchemaStrict})
+		return
+	}
+	budget := p.cfg.Budget
+	if req.TimeoutSeconds > 0 {
+		cap := int(p.cfg.Budget.WallClock.Seconds())
+		if req.TimeoutSeconds > cap {
+			req.TimeoutSeconds = cap
+		}
+		budget.WallClock = time.Duration(req.TimeoutSeconds) * time.Second
+	}
+	if _, aerr := p.ledger.AppendIntent("buildexecd", sessionID, actionSandboxExec, nil); aerr != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": audit.ErrCodeAuditUnavailable})
+		return
+	}
+	inst, serr := p.instance(id)
+	if serr != nil {
+		p.reject(w, sessionID, actionSandboxExec, serr)
+		return
+	}
+	res, execErr := inst.Exec(r.Context(), req.Cmd, budget)
+	payload := sandboxExecResponse{
+		ExitCode: res.ExitCode, Signal: res.Signal,
+		Stdout: string(res.Stdout), Stderr: string(res.Stderr),
+		Truncated: res.Truncated, TimedOut: res.TimedOut, Canceled: res.Canceled,
+		DurationMs: res.Duration.Milliseconds(), MaxRSSKiB: res.MaxRSSKiB,
+		Violations: res.Violations,
+	}
+	if _, aerr := p.ledger.AppendResult("buildexecd", sessionID, actionSandboxExec, nil); aerr != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": audit.ErrCodeAuditUnavailable})
+		return
+	}
+	if execErr != nil {
+		// 执行链建立失败（隔离原语缺失/预算超限）以 502 返回，观测嵌套在
+		// result 里，分类写进 detail 供验收断言；调用方据此判定拒绝形态。
+		payload.Violations = append(payload.Violations, execErr.Error())
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"code": "ERR_SANDBOX_EXEC_FAILED", "detail": execErr.Error(), "result": payload,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, payload)
+}
+
+// handleSnapshot 冻结实例工作区并登记为不可变快照，供 sandbox.build 消费。
+// 快照 id 由 Instance.ExportSnapshot 在冻结窗口内按内容 SHA256 生成，并按
+// 会话归属写入共享 SnapshotStore（与 /v1/builds 的 store.Open 同一条边界）。
+func (p *sandboxPlane) handleSnapshot(w http.ResponseWriter, r *http.Request) {
+	sessionID, ok, status := p.session(r)
+	if !ok {
+		writeJSON(w, status, map[string]string{"code": "ERR_AUTH_INVALID"})
+		return
+	}
+	id := r.PathValue("id")
+	if !p.ownedBy(id, sessionID) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"code": "ERR_AUTH_INVALID"})
+		return
+	}
+	if _, aerr := p.ledger.AppendIntent("buildexecd", sessionID, actionSandboxSnapshot, nil); aerr != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": audit.ErrCodeAuditUnavailable})
+		return
+	}
+	inst, serr := p.instance(id)
+	if serr != nil {
+		p.reject(w, sessionID, actionSandboxSnapshot, serr)
+		return
+	}
+	ref, err := inst.ExportSnapshot(r.Context())
+	if err != nil {
+		p.reject(w, sessionID, actionSandboxSnapshot, err)
+		return
+	}
+	if _, aerr := p.ledger.AppendResult("buildexecd", sessionID, actionSandboxSnapshot, nil); aerr != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": audit.ErrCodeAuditUnavailable})
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"sandbox_id": id, "snapshot_id": ref.ID, "session_id": sessionID,
+	})
+}
+
+// handleDestroy 销毁实例并核验运行态清零。
+func (p *sandboxPlane) handleDestroy(w http.ResponseWriter, r *http.Request) {
+	sessionID, ok, status := p.session(r)
+	if !ok {
+		writeJSON(w, status, map[string]string{"code": "ERR_AUTH_INVALID"})
+		return
+	}
+	id := r.PathValue("id")
+	if !p.ownedBy(id, sessionID) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"code": "ERR_AUTH_INVALID"})
+		return
+	}
+	if _, aerr := p.ledger.AppendIntent("buildexecd", sessionID, actionSandboxDestroy, nil); aerr != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": audit.ErrCodeAuditUnavailable})
+		return
+	}
+	res, err := p.prov.Destroy(r.Context(), id)
+	if err != nil {
+		p.reject(w, sessionID, actionSandboxDestroy, err)
+		return
+	}
+	p.unbind(id)
+	if _, aerr := p.ledger.AppendResult("buildexecd", sessionID, actionSandboxDestroy, nil); aerr != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": audit.ErrCodeAuditUnavailable})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"sandbox_id": id, "verified_zero_state": res.VerifiedZeroState,
+		"removed_paths": res.RemovedPaths, "killed_groups": res.KilledGroups,
+		"failures": res.Failures,
+	})
+}
+
+func (p *sandboxPlane) instance(id string) (sandbox.Instance, error) {
+	return p.prov.Instance(id)
+}
+
+// reconcile 回收异常中断遗留的孤儿实例目录，并同步实例归属表。
+func (p *sandboxPlane) reconcile(ctx context.Context) (sandbox.ReapReport, error) {
+	rep, err := p.prov.Reconcile(ctx)
+	if err != nil {
+		return rep, err
+	}
+	p.forget(rep.DestroyedInstanceIDs)
+	return rep, nil
+}
+
+// reapIdle 回收空闲超过 TTL 的实例，并同步实例归属表。
+func (p *sandboxPlane) reapIdle(now time.Time) (sandbox.ReapReport, error) {
+	rep, err := p.prov.ReapIdle(now)
+	if err != nil {
+		return rep, err
+	}
+	p.forget(rep.DestroyedInstanceIDs)
+	return rep, nil
+}
+
+func (p *sandboxPlane) forget(ids []string) {
+	if len(ids) == 0 {
+		return
+	}
+	p.mu.Lock()
+	for _, id := range ids {
+		delete(p.owner, id)
+	}
+	p.mu.Unlock()
+}
+
+// reject 把 provider 错误分类成契约状态码（归属/不存在/非法入参），并留下
+// rejected 审计；账本不可用时 503。
+func (p *sandboxPlane) reject(w http.ResponseWriter, sessionID, action string, err error) {
+	code := http.StatusBadRequest
+	label := "ERR_REQUEST_INVALID"
+	switch {
+	case errors.Is(err, sandbox.ErrOwnership):
+		code, label = http.StatusForbidden, "ERR_AUTH_INVALID"
+	case errors.Is(err, sandbox.ErrNotFound):
+		code, label = http.StatusNotFound, "ERR_SANDBOX_NOT_FOUND"
+	case errors.Is(err, sandbox.ErrInvalidSpec), errors.Is(err, sandbox.ErrRelPathEscape):
+		code, label = http.StatusBadRequest, schema.ErrCodeSchemaStrict
+	case errors.Is(err, sandbox.ErrUnsupportedPlatform), errors.Is(err, sandbox.ErrIsolationSetup):
+		code, label = http.StatusServiceUnavailable, "ERR_SANDBOX_ISOLATION_UNAVAILABLE"
+	case errors.Is(err, sandbox.ErrQueueFull):
+		code, label = http.StatusServiceUnavailable, "ERR_SANDBOX_CAPACITY"
+	}
+	if _, aerr := p.ledger.AppendRejected("buildexecd", sessionID, action, nil); aerr != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": audit.ErrCodeAuditUnavailable})
+		return
+	}
+	writeJSON(w, code, map[string]string{"code": label, "detail": err.Error()})
+}
+
+// writeTempArchive 把请求体落到私有临时文件（解包器按路径消费），返回文件路径。
+func writeTempArchive(raw []byte) (string, error) {
+	f, err := os.CreateTemp("", "buildexecd-sandbox-*.tar")
+	if err != nil {
+		return "", err
+	}
+	name := f.Name()
+	if _, err := f.Write(raw); err != nil {
+		f.Close()
+		_ = os.Remove(name)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(name)
+		return "", err
+	}
+	return name, nil
+}
