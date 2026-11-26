@@ -29,7 +29,7 @@
 
 ## 三、子功能 2：旁路 AgentKit 的独立人类告警器
 
-供 `cmd/deployer`、定时备份脚本与主机巡检直接调用（CLI 子命令或本地受限 Unix Socket / HTTP 接口）：
+供 `cmd/deployer`、定时备份脚本与主机巡检直接调用（CLI 子命令或本地受限 Unix Socket / HTTP 接口）。`control.listen` 仅允许回环地址（`127.0.0.1` / `localhost` / `::1`），由 `RequireServe` 强制校验：非回环配置一律拒绝启动（Fail-Closed，退出码 `4`），绝不与公网 Webhook 监听复用。
 
 1. **零 AgentKit 依赖**：直连维护者配置的飞书 / 钉钉 / 企业微信 Webhook 或 SMTP 邮件通道（带超时重试与本地失败落盘兜底），即使星源 AgentKit、模型 API 或 Broker 全部离线仍正常送达。
 2. **标准化告警载荷与排障手册绑定**：

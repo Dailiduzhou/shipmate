@@ -56,7 +56,6 @@ type WebhookHandler struct {
 	queue     *WakeQueue
 	locks     *SessionLocks
 	alerter   *Alerter
-	engineCfg *AgentEngineConfig
 	probeCfg  *ProbeConfig
 	log       *slog.Logger
 	inlineCap time.Duration // 内联唤醒硬上限（GitHub 10s 超时约束）
@@ -290,12 +289,17 @@ func parseCIEvent(body []byte) (CIEvent, string, error) {
 
 // matchSession 四元组精确匹配（repository.id, pr_number, head_sha, workflow_id）：
 // 仅活跃会话 + workflow 白名单 + 最新 head_sha 精确相等 + PR 号命中（或 head_branch 反查）。
-// 未命中时返回按匹配深度排序的最接近拒绝原因（用于结构化日志排障）。
+// 同一事件可能同时精确命中多个重复登记的活跃会话（如同 repo+pr 双登记）：胜者按
+// UpdatedAt 最新者确定（时间戳经 time.Parse 解析后比较，杜绝 RFC3339Nano 尾零裁剪
+// 带来的字典序倒挂）；同刻或时间不可解析时按 session_id 字典序小者决胜 ——
+// 两个维度均为全序，保证唤醒对象不随 map 哈希序漂移。拒因排序逻辑仅用于排障日志。
 func matchSession(sessions map[string]SessionState, ev CIEvent) (SessionState, string, bool) {
 	repoMatched := false
 	activeMatched := false
 	bestRank := 0
 	bestReason := "repo_not_tracked"
+	var winner SessionState
+	haveWinner := false
 	for _, s := range sessions {
 		if s.RepoID != ev.RepoID {
 			continue
@@ -315,11 +319,17 @@ func matchSession(sessions map[string]SessionState, ev CIEvent) (SessionState, s
 		case !prMatches(s, ev):
 			reason, rank = "pr_mismatch", 3
 		default:
-			return s, "", true
+			if !haveWinner || sessionFresher(s, winner) {
+				winner, haveWinner = s, true
+			}
+			continue
 		}
 		if rank > bestRank {
 			bestRank, bestReason = rank, reason
 		}
+	}
+	if haveWinner {
+		return winner, "", true
 	}
 	if !repoMatched {
 		return SessionState{}, "repo_not_tracked", false
@@ -328,6 +338,17 @@ func matchSession(sessions map[string]SessionState, ev CIEvent) (SessionState, s
 		return SessionState{}, "session_closed", false
 	}
 	return SessionState{}, bestReason, false
+}
+
+// sessionFresher 判定候选 a 是否应胜过当前胜者 b：UpdatedAt 新者胜；
+// 同刻（或时间戳不可解析的防御场景）按 session_id 字典序小者胜。
+func sessionFresher(a, b SessionState) bool {
+	ta, ea := time.Parse(time.RFC3339, a.UpdatedAt)
+	tb, eb := time.Parse(time.RFC3339, b.UpdatedAt)
+	if ea == nil && eb == nil && !ta.Equal(tb) {
+		return ta.After(tb)
+	}
+	return a.SessionID < b.SessionID
 }
 
 // prMatches PR 号一致性：pull_requests 数组命中为首选；数组缺失（如 fork 场景）时以

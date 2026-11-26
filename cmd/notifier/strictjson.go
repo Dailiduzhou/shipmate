@@ -1,14 +1,17 @@
 package main
 
-// strictjson.go — 跨信任边界严格 JSON 解码（internal/schema 契约的进程内镜像）。
+// strictjson.go — notifier 跨信任边界严格 JSON 解码入口。
 //
-// 契约（internal/AGENTS.md §二.1）：体积上限 + 同层级重复键拒绝（弥补标准库后键覆盖前键）+
-// 未知字段拒绝（DisallowUnknownFields）+ 尾随垃圾字节拒绝。foundation 的 internal/schema
-// 落地后，本文件收敛为 schema.DecodeStrict 的单点转调；严格性向量由 strictjson_test.go 固化。
+// 配置文件与本地控制面统一委托 internal/schema：体积上限、同层级重复键拒绝、
+// 未知字段拒绝与尾随垃圾拒绝。notifier 自有结构不在全局命名 Schema 注册表中，
+// 因此 schemaName 传空，仅使用强类型严格解码管线。
 //
-// GitHub Webhook 载荷是经 HMAC 验签的 GitHub 一方数据，字段随平台演进，因此 webhook.go 仅对
-// 其执行 ScanDuplicateKeys（歧义防御），字段提取保持宽容；本仓库自有的跨进程接口
-// （/v1/alerts、/v1/sessions、配置文件）一律走 DecodeStrict 全严格管线。
+// GitHub Webhook 载荷经 HMAC 验签，字段随平台演进；webhook.go 仅调用
+// ScanDuplicateKeys 做歧义防御，字段提取保持宽容。
+//
+// 收敛计划（follow-up F-1）：待 internal/schema 注册 alert-intake 与 session 两个
+// Schema 嵌件（additionalProperties:false 同构）后，本镜像收敛为单点转调并删除；
+// 行为差异基线由 mirror_consistency_test.go 固化（foundation 归口，本轮不动 internal/*）。
 
 import (
 	"bytes"
@@ -16,112 +19,34 @@ import (
 	"errors"
 	"fmt"
 	"io"
+
+	"github.com/Dailiduzhou/shipmate/internal/schema"
 )
-
-var (
-	// ErrDuplicateKey 命中同层级重复 JSON 键。
-	errDuplicateKey = errors.New("duplicate json key")
-	// ErrTrailingData 解码完成后仍有尾随字节。
-	errTrailingData = errors.New("trailing data after json value")
-)
-
-// ScanDuplicateKeys 以 Token 流状态机递归扫描所有 Object 层级，发现任意同层级重复键立即报错。
-func ScanDuplicateKeys(data []byte) error {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.UseNumber()
-	if err := scanValue(dec, 0); err != nil {
-		if errors.Is(err, io.EOF) {
-			return fmt.Errorf("%w: empty json value", err)
-		}
-		return err
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		if err == nil {
-			return errTrailingData
-		}
-		return fmt.Errorf("trailing token: %w", err)
-	}
-	return nil
-}
-
-func scanValue(dec *json.Decoder, depth int) error {
-	if depth > 64 {
-		return fmt.Errorf("json nesting too deep: %d", depth)
-	}
-	tok, err := dec.Token()
-	if err != nil {
-		return err
-	}
-	delim, ok := tok.(json.Delim)
-	if !ok {
-		return nil // 标量
-	}
-	switch delim {
-	case '{':
-		keys := make(map[string]struct{})
-		for dec.More() {
-			keyTok, err := dec.Token()
-			if err != nil {
-				return err
-			}
-			key, ok := keyTok.(string)
-			if !ok {
-				return fmt.Errorf("object key is not a string")
-			}
-			if _, dup := keys[key]; dup {
-				return fmt.Errorf("%w: %q", errDuplicateKey, key)
-			}
-			keys[key] = struct{}{}
-			if err := scanValue(dec, depth+1); err != nil {
-				return err
-			}
-		}
-		_, err = dec.Token() // 消费 '}'                 default:
-		return err
-	case '[':
-		for dec.More() {
-			if err := scanValue(dec, depth+1); err != nil {
-				return err
-			}
-		}
-		_, err = dec.Token() // 消费 ']'
-		return err
-	default:
-		return fmt.Errorf("unexpected delimiter %q", delim)
-	}
-}
-
-// DecodeStrict 严格解码：重复键扫描 → DisallowUnknownFields → 尾随字节拒绝。
-func DecodeStrict(data []byte, dst any) error {
-	if err := ScanDuplicateKeys(data); err != nil {
-		return err
-	}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil {
-		return err
-	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		if err == nil {
-			return errTrailingData
-		}
-		return fmt.Errorf("trailing data: %w", err)
-	}
-	return nil
-}
 
 // ErrPayloadTooLarge 入口载荷超出体积上限（调用方应映射 413）。
 var ErrPayloadTooLarge = errors.New("payload exceeds size limit")
 
-// DecodeStrictLimited 在 DecodeStrict 前经 io.LimitReader 强制体积上限（超限报错）。
-func DecodeStrictLimited(r io.Reader, maxBytes int64, dst any) error {
-	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+// ScanDuplicateKeys 使用公共严格解码管线扫描完整 JSON 文档；任一同层级重复键、
+// 非法 JSON 或尾随 Token 均返回错误。json.RawMessage 不在此阶段绑定业务结构。
+func ScanDuplicateKeys(data []byte) error {
+	_, err := schema.DecodeStrict[json.RawMessage](bytes.NewReader(data), int64(len(data)), "")
+	return err
+}
+
+// DecodeStrict 将 data 严格解码至 dst。具体强类型由调用点推断。
+func DecodeStrict[T any](data []byte, dst *T) error {
+	return DecodeStrictLimited(bytes.NewReader(data), int64(len(data)), dst)
+}
+
+// DecodeStrictLimited 在公共严格解码入口上保留 notifier 的 413 错误哨兵映射。
+func DecodeStrictLimited[T any](r io.Reader, maxBytes int64, dst *T) error {
+	out, err := schema.DecodeStrict[T](r, maxBytes, "")
 	if err != nil {
+		if schema.IsStrictError(err, schema.ReasonSizeLimit) {
+			return fmt.Errorf("%w: %w", ErrPayloadTooLarge, err)
+		}
 		return err
 	}
-	if int64(len(data)) > maxBytes {
-		return fmt.Errorf("%w: limit=%d bytes", ErrPayloadTooLarge, maxBytes)
-	}
-	return DecodeStrict(data, dst)
+	*dst = out
+	return nil
 }

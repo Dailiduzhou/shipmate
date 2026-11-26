@@ -3,6 +3,7 @@ package main
 // config_test.go — 配置严格解码、${ENV} 展开、权限 Fail-Closed 与模式化必填校验。
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -136,5 +137,95 @@ func TestRequireChannelsValidation(t *testing.T) {
 	badSMTP.Channels.SMTP = &SMTPChannelConfig{Enabled: true, Host: "smtp.x", From: "", To: nil}
 	if err := badSMTP.RequireChannels(); err == nil {
 		t.Fatal("smtp without from/to must be rejected")
+	}
+}
+
+// TestRequireServeRejectsNonLoopbackControlListen（DEF-03 / Q1=A）：控制面接口无鉴权，
+// control.listen 必须硬校验为回环地址；非回环一律 Fail-Closed 拒绝（对应退出码 4）。
+// 覆盖 LoadConfig 全链路与直接 &Config{} 构造两条路径（同一 judgement 逻辑）。
+func TestRequireServeRejectsNonLoopbackControlListen(t *testing.T) {
+	accept := []string{
+		"127.0.0.1:0",
+		"127.0.0.1:18090",
+		"localhost:18090",
+		"[::1]:18090",
+	}
+	reject := []string{
+		"0.0.0.0:18090",
+		":18090",
+		"[::]:18090",
+		"10.0.0.5:18090",
+		"ops.internal:18090",
+		"127.0.0.1",
+		"127.0.0.1:abc",
+		"127.0.0.1:",
+		"192.168.1.1:18090",
+	}
+
+	// 路径 1：直接构造（testConfig default Control.Listen 已是回环白名单形态）。
+	for _, listen := range accept {
+		cfg := testConfig(t)
+		cfg.Control.Listen = listen
+		if err := cfg.RequireServe(); err != nil {
+			t.Fatalf("accept %q: %v", listen, err)
+		}
+	}
+	for _, listen := range reject {
+		cfg := testConfig(t)
+		cfg.Control.Listen = listen
+		if err := cfg.RequireServe(); err == nil {
+			t.Fatalf("reject %q: RequireServe must fail (非回环控制面 = 无鉴权管理面暴露)", listen)
+		}
+	}
+
+	// 路径 2：LoadConfig 全链路（严格解码 → defaults → RequireServe）。
+	const layout = `{
+		"webhook": {"listen": "127.0.0.1:9099", "secret": "s3cr3t"},
+		"control": {"listen": %q},
+		"agent_engine": {"endpoint": "http://127.0.0.1:9100"},
+		"state_dir": %q,
+		"channels": {"wecom": {"enabled": true, "webhook_url": "http://wecom.example/hook"}}
+	}`
+	for _, listen := range accept {
+		path := writeConfigFile(t, fmt.Sprintf(layout, listen, t.TempDir()))
+		cfg, err := LoadConfig(path)
+		if err != nil {
+			t.Fatalf("load accept %q: %v", listen, err)
+		}
+		if err := cfg.RequireServe(); err != nil {
+			t.Fatalf("accept %q via LoadConfig: %v", listen, err)
+		}
+	}
+	for _, listen := range reject {
+		path := writeConfigFile(t, fmt.Sprintf(layout, listen, t.TempDir()))
+		cfg, err := LoadConfig(path)
+		if err != nil {
+			t.Fatalf("load reject %q must parse (配置语法合法，拒绝发生在 RequireServe): %v", listen, err)
+		}
+		if err := cfg.RequireServe(); err == nil {
+			t.Fatalf("reject %q via LoadConfig: RequireServe must fail", listen)
+		}
+	}
+
+	// 未配置 control 时 defaultControlListen=127.0.0.1:18090，仍能过校验。
+	path := writeConfigFile(t, `{"webhook": {"secret": "s"}}`)
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.AgentEngine.Endpoint = "http://127.0.0.1:9100"
+	cfg.Channels.Wecom = &WecomChannelConfig{Enabled: true, WebhookURL: "http://wecom.example/hook"}
+	cfg.StateDir = t.TempDir()
+	if err := cfg.RequireServe(); err != nil {
+		t.Fatalf("default control.listen must remain loopback: %v", err)
+	}
+}
+
+// alert/probe 子命令仅 RequireChannels（不监听控制面），不校验控制面绑定。
+func TestRequireChannelsIgnoresControlListen(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Control.Listen = "0.0.0.0:18090"
+	if err := cfg.RequireChannels(); err != nil {
+		t.Fatalf("alert/probe 模式不监听控制面，不应校验 control.listen: %v", err)
 	}
 }

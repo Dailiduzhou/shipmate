@@ -546,3 +546,69 @@ func TestProcessWakeQueueDropsTaskForClosedSession(t *testing.T) {
 		t.Fatalf("dropped=%d kept=%d dead=%d", dropped, kept, dead)
 	}
 }
+
+// TestMatchSessionDeterministicOnDuplicateExactMatch（DEF-02）：两个活跃会话四元组
+// 完全相同（未禁止的重复登记场景）时，唤醒对象不得随 map 哈希序漂移 ——
+// 胜者恒定为 UpdatedAt 最新者；同刻按 session_id 字典序小者决胜。
+func TestMatchSessionDeterministicOnDuplicateExactMatch(t *testing.T) {
+	ev := CIEvent{
+		RepoID:     751939740,
+		WorkflowID: 2628005,
+		HeadSHA:    "1111111111111111111111111111111111111111",
+		HeadBranch: "agent/sess-b",
+		PRNumbers:  []int{7},
+	}
+	mk := func(id, updated string) SessionState {
+		return SessionState{
+			SessionID:     id,
+			RepoID:        751939740,
+			PRNumber:      7,
+			HeadSHA:       "1111111111111111111111111111111111111111",
+			CIWorkflowIDs: []int64{2628005},
+			Status:        SessionStatusActive,
+			UpdatedAt:     updated,
+		}
+	}
+
+	// 场景 1：UpdatedAt 不同 → 最新者恒胜；跨 32 次调用（覆盖 map 随机遍历序）。
+	older := mk("sess-b", "2024-05-01T00:00:00Z")
+	newer := mk("sess-a", "2024-05-01T00:00:01Z")
+	snapshot := map[string]SessionState{"sess-b": older, "sess-a": newer}
+	for i := 0; i < 32; i++ {
+		got, reason, ok := matchSession(snapshot, ev)
+		if !ok || got.SessionID != "sess-a" {
+			t.Fatalf("iteration %d: winner=%q ok=%v reason=%q, want sess-a (UpdatedAt 最新)",
+				i, got.SessionID, ok, reason)
+		}
+	}
+
+	// 场景 2：RFC3339Nano 尾零裁剪会令字典序倒挂（"...00Z" > "...00.5Z"），
+	// 必须按 time.Parse 后的时间比较：00:00:00.5 秒晚于 00:00:00 → fractional 者胜。
+	wholeSec := mk("sess-x", "2024-05-01T00:00:00Z")
+	fracSec := mk("sess-y", "2024-05-01T00:00:00.5Z")
+	snapshot = map[string]SessionState{"sess-x": wholeSec, "sess-y": fracSec}
+	for i := 0; i < 32; i++ {
+		got, _, ok := matchSession(snapshot, ev)
+		if !ok || got.SessionID != "sess-y" {
+			t.Fatalf("fraction-second iteration %d: winner=%q ok=%v, want sess-y", i, got.SessionID, ok)
+		}
+	}
+
+	// 场景 3：同刻决胜 → session_id 字典序小者胜。
+	zeta := mk("sess-zeta", "2024-05-01T00:00:00Z")
+	alpha := mk("sess-alpha", "2024-05-01T00:00:00Z")
+	snapshot = map[string]SessionState{"sess-zeta": zeta, "sess-alpha": alpha}
+	for i := 0; i < 32; i++ {
+		got, _, ok := matchSession(snapshot, ev)
+		if !ok || got.SessionID != "sess-alpha" {
+			t.Fatalf("tie iteration %d: winner=%q ok=%v, want sess-alpha", i, got.SessionID, ok)
+		}
+	}
+
+	// 拒因逻辑回归：重复登记不影响拒因排序（workflow 白名单优先报出）。
+	restricted := ev
+	restricted.WorkflowID = 999999
+	if _, reason, ok := matchSession(snapshot, restricted); ok || reason != "workflow_not_whitelisted" {
+		t.Fatalf("reason=%q ok=%v, want workflow_not_whitelisted", reason, ok)
+	}
+}

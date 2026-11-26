@@ -6,8 +6,10 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"regexp"
+	"strconv"
 )
 
 const (
@@ -288,6 +290,11 @@ func (c *Config) RequireChannels() error {
 
 // RequireServe 校验 serve（Webhook 守护）模式的必填项。
 func (c *Config) RequireServe() error {
+	// 控制面接口（POST /v1/alerts、POST /v1/sessions）无鉴权，必须先于一切校验
+	// 强制回环绑定：非回环配置 Fail-Closed 拒绝启动（对应退出码 4），无「警告后放行」分支。
+	if err := c.validateControlListen(); err != nil {
+		return err
+	}
 	if c.Webhook.Secret == "" {
 		return fmt.Errorf("webhook.secret is required for serve mode (GitHub Webhook HMAC secret)")
 	}
@@ -295,4 +302,24 @@ func (c *Config) RequireServe() error {
 		return fmt.Errorf("agent_engine.endpoint is required for serve mode")
 	}
 	return c.RequireChannels()
+}
+
+// validateControlListen 强制控制面监听仅回环：host 必须是 127.0.0.1 / localhost / ::1。
+// serve.go 头注释宣称「控制面仅绑定 127.0.0.1 或 Unix Socket」，本函数是其代码化兑现；
+// 允许 0 端口（测试与临时实例），拒绝空 host（":18090" 会绑定全部接口）、
+// 0.0.0.0/::/私网/公网 IP 与任意其他主机名。
+func (c *Config) validateControlListen() error {
+	host, port, err := net.SplitHostPort(c.Control.Listen)
+	if err != nil {
+		return fmt.Errorf("control.listen %q must be <host>:port with loopback host (127.0.0.1|localhost|::1): %w", c.Control.Listen, err)
+	}
+	switch host {
+	case "127.0.0.1", "localhost", "::1":
+	default:
+		return fmt.Errorf("control.listen %q must bind loopback only (127.0.0.1|localhost|::1), got host %q", c.Control.Listen, host)
+	}
+	if p, perr := strconv.Atoi(port); perr != nil || p < 0 || p > 65535 {
+		return fmt.Errorf("control.listen %q has invalid port %q", c.Control.Listen, port)
+	}
+	return nil
 }

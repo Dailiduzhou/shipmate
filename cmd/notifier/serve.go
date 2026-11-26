@@ -80,7 +80,6 @@ func RunServe(parent context.Context, cfg *Config, log *slog.Logger) error {
 		queue:     queue,
 		locks:     b.locks,
 		alerter:   alerter,
-		engineCfg: &cfg.AgentEngine,
 		probeCfg:  &cfg.Probe,
 		log:       log,
 		inlineCap: time.Duration(minInt(defaultInlineWakeCap, cfg.AgentEngine.TimeoutSeconds)) * time.Second,

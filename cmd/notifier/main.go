@@ -10,9 +10,10 @@ package main
 //
 // 退出码：
 //   0  告警已送达或已落盘兜底（落盘将由守护循环补投）；会话操作成功
-//   2  用法错误（flag 解析失败）
-//   3  告警载荷非法（ERR_ALERT_SCHEMA / ERR_SCHEMA_STRICT）
-//   4  配置非法或缺失（Fail-Closed：不猜默认值继续跑）
+//   2  用法错误（flag 解析失败、未知子命令、非法 workflow-id）
+//   3  载荷/schema 类非法：告警载荷（ERR_ALERT_SCHEMA / ERR_SCHEMA_STRICT）与会话
+//      登记校验（unknown session / close 失败 / 登记字段非法）共用
+//   4  配置非法或缺失（含控制面非回环绑定；Fail-Closed：不猜默认值继续跑）
 //   5  落盘兜底亦失败（告警未被持久接受，调用方必须另行处置）
 
 import (
@@ -49,6 +50,10 @@ func run(args []string) int {
 	}
 	if explicitCfg != "" {
 		configPath = explicitCfg
+	}
+	if len(args) == 0 {
+		usage(os.Stderr)
+		return 2
 	}
 	sub := args[0]
 	rest := args[1:]

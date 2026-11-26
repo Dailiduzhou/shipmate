@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"log/slog"
 	"net"
 	"time"
 )
@@ -43,6 +44,22 @@ type ProbeResult struct {
 	Healthy bool
 }
 
+// buildProbeAlert 巡检告警构造：输入恒来自 Defaults 后的配置，实际不可失败；
+// 一旦未来配置面放开仍绝不吞错——记日志并降级为「不合格但不告警」。
+func buildProbeAlert(cfg *Config, log *slog.Logger, errCode, summary string) *Alert {
+	a, err := NewAlert(AlertIntake{
+		AppID:       cfg.Probe.AppID,
+		Environment: cfg.Probe.Environment,
+		ErrCode:     errCode,
+		Summary:     summary,
+	})
+	if err != nil {
+		log.Error("probe alert build failed", "err_code", errCode, "error", err.Error())
+		return nil
+	}
+	return a
+}
+
 // ProbeOnce 执行一次全量巡检并派发告警。
 func ProbeOnce(ctx context.Context, cfg *Config, alerter *Alerter, statfs StatfsProbe) ([]ProbeResult, error) {
 	var results []ProbeResult
@@ -54,23 +71,15 @@ func ProbeOnce(ctx context.Context, cfg *Config, alerter *Alerter, statfs Statfs
 			continue
 		}
 		if diskPct > cfg.Probe.DiskThresholdPct {
-			a, _ := NewAlert(AlertIntake{
-				AppID:       cfg.Probe.AppID,
-				Environment: cfg.Probe.Environment,
-				ErrCode:     ErrHostDiskUsageHigh,
-				Summary:     fmt.Sprintf("disk usage %d%% on %s exceeds threshold %d%%", diskPct, path, cfg.Probe.DiskThresholdPct),
-			})
+			a := buildProbeAlert(cfg, alerter.log, ErrHostDiskUsageHigh,
+				fmt.Sprintf("disk usage %d%% on %s exceeds threshold %d%%", diskPct, path, cfg.Probe.DiskThresholdPct))
 			results = append(results, ProbeResult{Kind: "disk", Target: path, Value: diskPct, Alert: a, Healthy: false})
 		} else {
 			results = append(results, ProbeResult{Kind: "disk", Target: path, Value: diskPct, Healthy: true})
 		}
 		if inodePct > cfg.Probe.InodeThresholdPct {
-			a, _ := NewAlert(AlertIntake{
-				AppID:       cfg.Probe.AppID,
-				Environment: cfg.Probe.Environment,
-				ErrCode:     ErrHostInodeUsageHigh,
-				Summary:     fmt.Sprintf("inode usage %d%% on %s exceeds threshold %d%%", inodePct, path, cfg.Probe.InodeThresholdPct),
-			})
+			a := buildProbeAlert(cfg, alerter.log, ErrHostInodeUsageHigh,
+				fmt.Sprintf("inode usage %d%% on %s exceeds threshold %d%%", inodePct, path, cfg.Probe.InodeThresholdPct))
 			results = append(results, ProbeResult{Kind: "inode", Target: path, Value: inodePct, Alert: a, Healthy: false})
 		} else {
 			results = append(results, ProbeResult{Kind: "inode", Target: path, Value: inodePct, Healthy: true})
@@ -84,12 +93,8 @@ func ProbeOnce(ctx context.Context, cfg *Config, alerter *Alerter, statfs Statfs
 			continue
 		}
 		if days < float64(cfg.Probe.TLSCertMinDays) {
-			a, _ := NewAlert(AlertIntake{
-				AppID:       cfg.Probe.AppID,
-				Environment: cfg.Probe.Environment,
-				ErrCode:     ErrTLSCertExpiring,
-				Summary:     fmt.Sprintf("TLS cert for %s has %.1f days remaining (< %d)", endpoint, days, cfg.Probe.TLSCertMinDays),
-			})
+			a := buildProbeAlert(cfg, alerter.log, ErrTLSCertExpiring,
+				fmt.Sprintf("TLS cert for %s has %.1f days remaining (< %d)", endpoint, days, cfg.Probe.TLSCertMinDays))
 			results = append(results, ProbeResult{Kind: "tls", Target: endpoint, Value: int(days), Alert: a, Healthy: false})
 		} else {
 			results = append(results, ProbeResult{Kind: "tls", Target: endpoint, Value: int(days), Healthy: true})
