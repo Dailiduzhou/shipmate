@@ -56,6 +56,26 @@
 
 ---
 
-## 四、模块必测验收项
+## 四、生产入口与配置（`cmd/broker/main.go`）
+
+单进程守护端：以 `internal/auth.NewServerTLSConfig`（TLS 1.3 + `RequireAndVerifyClientCert`）监听，挂载 `/mcp`（MCP 四动作）与 `/livez`、`/readyz`、`/version`，`SIGTERM/SIGINT` 优雅退出（`Shutdown` 10s）。**任一必需环境变量缺失即非零退出并打印缺失项**，不猜默认值、不回退匿名连接。
+
+| 变量 | 必需 | 说明 |
+| --- | --- | --- |
+| `BROKER_LISTEN_ADDR` | ✅ | 监听地址（如 `0.0.0.0:8443`） |
+| `BROKER_SERVER_CERT` / `BROKER_SERVER_KEY` | ✅ | 服务端证书与私钥 PEM |
+| `BROKER_CLIENT_CA` | ✅ | 受信客户端 CA PEM（同时作为 `repo.read` 出口 TLS 信任锚） |
+| `BROKER_AUDIT_DIR` | ✅ | JCS 哈希链目录（链文件 `audit.jsonl`，`0600`） |
+| `BROKER_REPO_OWNER` / `BROKER_GITHUB_TOKEN` | ✅ | 受管仓库 owner 与只读安装令牌（不进日志/审计） |
+| `BROKER_SESSION_ID` / `BROKER_SESSION_CLIENT_IDENTITY` / `BROKER_BASE_SHA` | ✅ | 启动时登记的受信会话（身份必须等于客户端证书 `CN`） |
+| `BROKER_TOKEN_OUT` | ✅ | 签发的短期 `session_token` 原子输出文件（`0600`，调度方收取） |
+| `BROKER_AUDIT_SINK` | — | 审计链外部只读锚定端点（HTTPS） |
+| `BROKER_GITHUB_API_BASE` | — | GitHub API HTTPS 基址覆盖；仅用于离线回环验收夹具，生产不得设置 |
+
+验收命令：`go test -mod=readonly -race -count=1 ./cmd/broker/... ./internal/auth/ ./internal/gitops/`（真实子进程 + 回环 mTLS + 离线 GitHub 固件，覆盖握手拒绝、401/403、请求体覆盖与重复键 400、`repo.read` 成功与出口脱敏、缺配置退出、`SIGTERM` 退出码 0）。
+
+---
+
+## 五、模块必测验收项
 
 - **门禁与安全用例**：`F01`、`F02`、`SEC01`（无合并/直推 `main`）、`SEC02`（无 `workflow_dispatch`/Tag/`ops` 权限）、`SEC03`（受保护路径与历史迁移修改拦截并记哈希链审计）、`SEC08`（无效 mTLS、吊销/跨会话 Token、重复 JSON 键、symlink/`..` 补丁、跨会话 `snapshot_id` 100% 拒绝）。

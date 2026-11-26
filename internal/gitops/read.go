@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
 	"regexp"
 	"time"
 
@@ -44,15 +45,47 @@ func newGitHubReader(owner, token string, transport http.RoundTripper) (*GitHubR
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
-		Transport: readOnlyTransport{transport},
+		Transport: readOnlyTransport{next: transport, apiHost: "api.github.com"},
 	}
 	return &GitHubReader{owner: owner, client: github.NewClient(client).WithAuthToken(token)}, nil
 }
 
-type readOnlyTransport struct{ next http.RoundTripper }
+// NewGitHubReaderWithBase 构造指向指定 https 基址的只读 GitHub 读取器，
+// 供离线回环验收夹具使用（生产装配仅使用 NewGitHubReader，固定
+// api.github.com）。apiBase 必须是不含路径、凭据、查询与片段的全 https
+// 绝对 URL；transport 为注入的 RoundTripper（nil 时使用默认传输），
+// 由调用方负责对基址的 TLS 信任锚配置。
+func NewGitHubReaderWithBase(owner, token, apiBase string, transport http.RoundTripper) (*GitHubReader, error) {
+	u, err := url.Parse(apiBase)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" ||
+		u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return nil, errors.New("GitHub reader requires an absolute https base URL without path, credentials, query or fragment")
+	}
+	if !validOwner.MatchString(owner) || token == "" {
+		return nil, errors.New("GitHub reader requires repository owner and installation token")
+	}
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+		Transport: readOnlyTransport{next: transport, apiHost: u.Host},
+	}
+	gh := github.NewClient(client).WithAuthToken(token)
+	gh.BaseURL = &url.URL{Scheme: u.Scheme, Host: u.Host, Path: "/"}
+	return &GitHubReader{owner: owner, client: gh}, nil
+}
+
+type readOnlyTransport struct {
+	next    http.RoundTripper
+	apiHost string
+}
 
 func (t readOnlyTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	if r.Method != http.MethodGet || r.URL.Scheme != "https" || r.URL.Host != "api.github.com" {
+	if r.Method != http.MethodGet || r.URL.Scheme != "https" || r.URL.Host != t.apiHost {
 		return nil, errRead
 	}
 	resp, err := t.next.RoundTrip(r)
