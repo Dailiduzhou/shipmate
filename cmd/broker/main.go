@@ -59,6 +59,11 @@ type config struct {
 
 	auditSinkURL  string // 可选：外部只读日志端 HTTPS 锚定端点
 	githubAPIBase string // 可选：GitHub API https 基址（离线回环验收夹具专用）
+
+	adminAddr    string // 可选：受限会话登记平面监听地址（必须回环）
+	adminPath    string // 管理面路径前缀，默认 /admin
+	adminToken   string // 管理面 Bearer 令牌（配置管理面时必填，>=16 字符）
+	repoFullName string // 可选：受管仓库 owner/name 精确匹配
 }
 
 func loadConfig() (config, []string) {
@@ -76,6 +81,13 @@ func loadConfig() (config, []string) {
 	cfg.tokenOutPath = os.Getenv("BROKER_TOKEN_OUT")
 	cfg.auditSinkURL = os.Getenv("BROKER_AUDIT_SINK")
 	cfg.githubAPIBase = os.Getenv("BROKER_GITHUB_API_BASE")
+	cfg.adminAddr = os.Getenv("BROKER_ADMIN_ADDR")
+	cfg.adminPath = os.Getenv("BROKER_ADMIN_PATH")
+	cfg.adminToken = os.Getenv("BROKER_ADMIN_TOKEN")
+	cfg.repoFullName = os.Getenv("BROKER_REPO_FULL_NAME")
+	if cfg.adminPath == "" {
+		cfg.adminPath = "/admin"
+	}
 
 	missing := make([]string, 0, len(requiredEnv))
 	for _, key := range requiredEnv {
@@ -195,11 +207,48 @@ func run(cfg config, logger *slog.Logger) error {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
+	// 受限会话登记平面（可选）：仅回环、强制 Bearer 令牌；配置错误即启动失败。
+	var adminSrv *http.Server
+	var adminLn net.Listener
+	if cfg.adminAddr != "" {
+		if err := loopbackOnly(cfg.adminAddr); err != nil {
+			ledger.Close()
+			return err
+		}
+		plane := &adminPlane{
+			cfg: adminConfig{
+				Addr: cfg.adminAddr, Path: cfg.adminPath, Token: cfg.adminToken,
+				DefaultIdentity: cfg.sessionIdentity, RepoOwner: cfg.repoOwner,
+				RepoFullName: cfg.repoFullName,
+			},
+			registry: registry,
+			ledger:   ledger,
+		}
+		if err := plane.cfg.validate(); err != nil {
+			ledger.Close()
+			return fmt.Errorf("管理面配置非法: %w", err)
+		}
+		adminLn, err = net.Listen("tcp", cfg.adminAddr)
+		if err != nil {
+			ledger.Close()
+			return fmt.Errorf("监听管理面 %s: %w", cfg.adminAddr, err)
+		}
+		adminSrv = &http.Server{
+			Handler:           plane.routes(),
+			ReadHeaderTimeout: 10 * time.Second,
+			ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
+		}
+		fmt.Fprintf(os.Stdout, "shipmate-broker admin on http://%s%s\n", adminLn.Addr().String(), cfg.adminPath)
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	fmt.Fprintf(os.Stdout, "shipmate-broker listening on %s\n", ln.Addr().String())
-	serveErr := make(chan error, 1)
+	serveErr := make(chan error, 2)
 	go func() { serveErr <- server.ServeTLS(ln, "", "") }()
+	if adminSrv != nil {
+		go func() { serveErr <- adminSrv.Serve(adminLn) }()
+	}
 
 	select {
 	case err := <-serveErr:
@@ -212,6 +261,11 @@ func run(cfg config, logger *slog.Logger) error {
 	defer cancel()
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		logger.Warn("优雅退出未完成", "error", err)
+	}
+	if adminSrv != nil {
+		if err := adminSrv.Shutdown(shutdownCtx); err != nil {
+			logger.Warn("管理面优雅退出未完成", "error", err)
+		}
 	}
 	if err := ledger.Close(); err != nil {
 		logger.Warn("关闭审计账本失败", "error", err)

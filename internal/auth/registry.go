@@ -181,6 +181,24 @@ func (r *Registry) Register(spec SessionSpec) (*Session, string, error) {
 }
 
 // Revoke 吊销会话；未登记的 session_id 视为已失效（幂等成功）。
+// Lookup 返回会话只读快照（不存在、已吊销或已过期返回 false）。供受限管理面
+// 做存在性校验与只读诊断，不暴露 token 哈希。
+func (r *Registry) Lookup(sessionID string) (*Session, bool) {
+	now := r.now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	st, ok := r.sessions[sessionID]
+	if !ok || st.revoked || !now.Before(st.sessionExpiry) {
+		return nil, false
+	}
+	snapshot := st.session
+	snapshot.Snapshots = make(map[string]bool, len(st.session.Snapshots))
+	for id := range st.session.Snapshots {
+		snapshot.Snapshots[id] = true
+	}
+	return &snapshot, true
+}
+
 func (r *Registry) Revoke(sessionID string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

@@ -177,6 +177,9 @@ class BrokerClient:
         path = self.broker.admin_path.rstrip("/") + "/" + op_path.lstrip("/")
         conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=15)
         headers = {"Content-Type": "application/json"}
+        # 受限管理面强制 Bearer 令牌（与 MCP session_token 无关，独立配置）。
+        if self.broker.admin_token:
+            headers["Authorization"] = f"Bearer {self.broker.admin_token}"
         t0 = time.monotonic()
         status, resp_body, error = None, "", ""
         try:

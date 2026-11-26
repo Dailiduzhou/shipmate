@@ -31,9 +31,9 @@ python3 tests/acceptance/run.py --suite sec --case SEC08     # 单用例
 - `evidence` 套件把历史 run 的 `summary.json` 汇总到 `<out>/packs/<UTC>/summary.json`，并用 `harness/jcs.py` 复核发现的审计链；任一处不通过即退出 `1`；
 - 用例异常一律落 `traceback.txt` 证据并置 ERROR（禁止静默吞错）。
 
-**当前未接线的两处（必须真实环境补齐后才可能全绿）**：
-1. harness 期望 Broker 提供 `/admin/sessions`（注册/吊销/快照登记）管理面，而 `cmd/broker` 目前只有 mTLS MCP 面 + 启动期 env 会话引导；补齐管理面或改用等价的会话预置适配器是 F02 验收的前置；
-2. 本驱动不启动 SUT 守护端（`internal/builder`/broker/deployer 的启停与宿主 staging 由运维环境提供），因此本机跑 `verify-*` 恒为 `77`（未验证），不会假绿。
+**会话登记平面已接线**：`cmd/broker` 提供受限管理面（`BROKER_ADMIN_ADDR`/`BROKER_ADMIN_TOKEN`，仅回环、强制 Bearer），harness 通过 `SHIPMATE_BROKER_ADMIN_TOKEN` 携带同一令牌调用 `/admin/sessions`、`/revoke`、`/snapshots`（`snapshot_id = sha256(归档字节)`，与 `buildexecd` 同址）。
+
+**仍需真实环境**：本驱动不启动 SUT 守护端（broker/buildexecd/deployer 的启停与宿主 staging 由运维环境提供），因此本机跑 `verify-*` 恒为 `77`（未验证），不会假绿。
 
 ---
 

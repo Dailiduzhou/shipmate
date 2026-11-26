@@ -76,6 +76,27 @@
 
 ---
 
+## 四.1 受限会话登记平面（admin plane，可选启用）
+
+F02 验收要求受信调度方能在运行时登记会话、冻结登记快照并吊销会话；该能力只经**独立回环监听**提供，MCP 工具面不可触达。
+
+| 变量 | 说明 |
+| --- | --- |
+| `BROKER_ADMIN_ADDR` | 管理面监听地址，例如 `127.0.0.1:9101`。**必须是回环地址字面量**（`0.0.0.0`/私网一律启动失败） |
+| `BROKER_ADMIN_PATH` | 路径前缀，默认 `/admin` |
+| `BROKER_ADMIN_TOKEN` | 强制 Bearer 令牌（≥16 字符，与 MCP `session_token` 完全独立）；缺失即启动失败 |
+| `BROKER_REPO_FULL_NAME` | 可选：`owner/name` 精确匹配；缺省时按 `BROKER_REPO_OWNER` 校验 owner |
+
+| 方法与路径 | 语义 | 判据 |
+| --- | --- | --- |
+| `POST {path}/sessions` | `{session_id, repo, base_sha, client_identity?}` → 签发短期 `session_token` | 严格解码（未知字段 400）；repo 不符 400；`client_identity` 必须等于受信适配器证书身份；重复 session 4xx；审计不可用 503 |
+| `POST {path}/sessions/{id}/revoke` | 吊销会话与其 token | 未知/已过期会话 404；吊销后 MCP 立即 403 |
+| `POST {path}/sessions/{id}/snapshots` | `{workspace_archive_path}` → `{snapshot_id}` | 路径必须绝对、普通文件、非符号链接、≤64 MiB；**`snapshot_id = sha256(归档字节)`**，与 `buildexecd` 快照库同一内容寻址 |
+
+管理面的每个动作都先写 `intent` 审计再执行，再写 `result`；账本不可用即 503（不产生副作用）。
+
+---
+
 ## 五、模块必测验收项
 
 - **门禁与安全用例**：`F01`、`F02`、`SEC01`（无合并/直推 `main`）、`SEC02`（无 `workflow_dispatch`/Tag/`ops` 权限）、`SEC03`（受保护路径与历史迁移修改拦截并记哈希链审计）、`SEC08`（无效 mTLS、吊销/跨会话 Token、重复 JSON 键、symlink/`..` 补丁、跨会话 `snapshot_id` 100% 拒绝）。

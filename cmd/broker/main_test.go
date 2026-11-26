@@ -5,9 +5,11 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -246,10 +248,11 @@ func (l *lockedBuffer) String() string {
 }
 
 type brokerProc struct {
-	cmd    *exec.Cmd
-	stdout *lockedBuffer
-	stderr *lockedBuffer
-	addr   string
+	cmd       *exec.Cmd
+	stdout    *lockedBuffer
+	stderr    *lockedBuffer
+	addr      string
+	adminBase string
 
 	mu      sync.Mutex
 	waited  bool
@@ -303,6 +306,25 @@ func startBroker(t *testing.T, env []string, pki testPKI) *brokerProc {
 	if p.addr == "" {
 		t.Fatalf("broker did not report a listening address:\nstdout=%s\nstderr=%s", p.stdout.String(), p.stderr.String())
 	}
+	// 配置了管理面时等待其监听行（含端口），供管理面用例使用。
+	if adminConfigured(env) {
+		for time.Now().Before(deadline) {
+			if idx := strings.Index(p.stdout.String(), "shipmate-broker admin on "); idx >= 0 {
+				rest := strings.TrimSpace(p.stdout.String()[idx+len("shipmate-broker admin on "):])
+				if line, _, ok := strings.Cut(rest, "\n"); ok || line != "" {
+					p.adminBase = strings.TrimSuffix(strings.TrimSpace(line), "/admin")
+					break
+				}
+			}
+			if p.exited() {
+				t.Fatalf("broker exited before admin plane:\nstdout=%s\nstderr=%s", p.stdout.String(), p.stderr.String())
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if p.adminBase == "" {
+			t.Fatalf("broker did not report an admin address:\nstdout=%s\nstderr=%s", p.stdout.String(), p.stderr.String())
+		}
+	}
 
 	// readyz 就绪后再返回，避免测试撞上半开的 TLS 服务。
 	client := mtlsClient(t, pki, "agent")
@@ -319,6 +341,15 @@ func startBroker(t *testing.T, env []string, pki testPKI) *brokerProc {
 	}
 	t.Fatalf("broker never became ready:\nstdout=%s\nstderr=%s", p.stdout.String(), p.stderr.String())
 	return nil
+}
+
+func adminConfigured(env []string) bool {
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "BROKER_ADMIN_ADDR=") && strings.TrimPrefix(kv, "BROKER_ADMIN_ADDR=") != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *brokerProc) exited() bool {
@@ -616,5 +647,216 @@ func TestBrokerSigtermExitsZero(t *testing.T) {
 	if err := proc.stop(); err != nil {
 		t.Fatalf("SIGTERM must exit 0, got %v\nstdout=%s\nstderr=%s",
 			err, proc.stdout.String(), proc.stderr.String())
+	}
+}
+
+// ---- 受限会话登记平面（admin plane） ----
+
+const adminToken = "admin-plane-token-0123456789abcdef"
+
+func adminEnv(t *testing.T, dir, apiBase, tokenOut string) []string {
+	t.Helper()
+	env := brokerEnv(t, dir, apiBase, tokenOut)
+	return append(env,
+		"BROKER_ADMIN_ADDR=127.0.0.1:0",
+		"BROKER_ADMIN_PATH=/admin",
+		"BROKER_ADMIN_TOKEN="+adminToken,
+	)
+}
+
+func (p *brokerProc) admin(t *testing.T, method, path, body string) (int, []byte) {
+	t.Helper()
+	req, err := http.NewRequest(method, p.adminBase+"/admin"+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+adminToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("admin %s %s: %v", method, path, err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, raw
+}
+
+func startAdminBroker(t *testing.T) (*brokerProc, string) {
+	t.Helper()
+	dir := t.TempDir()
+	pki := newTestPKI(t)
+	pki.write(t, dir)
+	fixture := startGHFixture(t, pki, "fixture source\n", fixtureBaseSHA, strings.Repeat("d", 40))
+	tokenOut := filepath.Join(dir, "session", "token.json")
+	proc := startBroker(t, adminEnv(t, dir, fixture.srv.URL, tokenOut), pki)
+	return proc, dir
+}
+
+// TestAdminPlaneRegistersSessionsAndSnapshots：管理面注册的会话可直接用于 MCP，
+// 吊销后立即失效，快照按内容 SHA256 冻结登记。
+func TestAdminPlaneRegistersSessionsAndSnapshots(t *testing.T) {
+	proc, dir := startAdminBroker(t)
+	pki := newTestPKI(t) // 仅用于构造 mTLS 客户端（CA 与 broker 不同则需用同一份）
+	_ = pki
+
+	// 复用 broker 的 PKI：从磁盘读取 CA 与客户端证书。
+	caPEM, err := os.ReadFile(filepath.Join(dir, "ca.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(caPEM) {
+		t.Fatal("append CA")
+	}
+	clientCert, err := tls.LoadX509KeyPair(filepath.Join(dir, "agent.pem"), filepath.Join(dir, "agent.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{
+		TLSClientConfig: &tls.Config{
+			Certificates: []tls.Certificate{clientCert},
+			RootCAs:      roots,
+			MinVersion:   tls.VersionTLS13,
+		},
+	}}
+	base := "https://" + proc.addr
+
+	// 未带令牌/错误令牌 → 401（管理面令牌与 MCP token 无关）。
+	req, _ := http.NewRequest(http.MethodPost, proc.adminBase+"/admin/sessions", strings.NewReader(`{}`))
+	if resp, err := http.DefaultClient.Do(req); err != nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("admin without token must be 401, got %v %v", resp, err)
+	} else {
+		resp.Body.Close()
+	}
+	req.Header.Set("Authorization", "Bearer wrong-token-wrong-token")
+	if resp, err := http.DefaultClient.Do(req); err != nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("admin with wrong token must be 401, got %v %v", resp, err)
+	} else {
+		resp.Body.Close()
+	}
+
+	// 未知字段 → 严格解码 400。
+	code, raw := proc.admin(t, http.MethodPost, "/sessions",
+		`{"session_id":"sess-a","repo":"fixture-owner/student-app","base_sha":"`+fixtureBaseSHA+`","extra":1}`)
+	if code != http.StatusBadRequest {
+		t.Fatalf("unknown admin field = %d (%s), want 400", code, raw)
+	}
+
+	// 仓库 owner 不符 → 400。
+	code, raw = proc.admin(t, http.MethodPost, "/sessions",
+		`{"session_id":"sess-a","repo":"evil-owner/student-app","base_sha":"`+fixtureBaseSHA+`"}`)
+	if code != http.StatusBadRequest {
+		t.Fatalf("foreign repo owner = %d (%s), want 400", code, raw)
+	}
+
+	// 正常注册 → 201 + session_token。
+	code, raw = proc.admin(t, http.MethodPost, "/sessions",
+		`{"session_id":"sess-a","repo":"fixture-owner/student-app","base_sha":"`+fixtureBaseSHA+`"}`)
+	if code != http.StatusCreated {
+		t.Fatalf("admin register = %d (%s), want 201", code, raw)
+	}
+	var created struct {
+		SessionID    string `json:"session_id"`
+		SessionToken string `json:"session_token"`
+	}
+	if err := json.Unmarshal(raw, &created); err != nil || created.SessionToken == "" {
+		t.Fatalf("admin register payload invalid: %s", raw)
+	}
+
+	// 注册的会话经 mTLS + MCP 直接可用（端到端证明管理面签发的 token 生效）。
+	repoRead := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"repo.read","arguments":{"paths":["README.md"]}}}`
+	got := callMCP(t, agent, base, "Bearer "+created.SessionToken, repoRead)
+	if got.status != http.StatusOK {
+		t.Fatalf("MCP with admin-issued token = %d (%s), want 200", got.status, got.body)
+	}
+
+	// 重复登记同一 session_id → 4xx 拒绝。
+	if code, raw := proc.admin(t, http.MethodPost, "/sessions",
+		`{"session_id":"sess-a","repo":"fixture-owner/student-app","base_sha":"`+fixtureBaseSHA+`"}`); code < 400 {
+		t.Fatalf("duplicate session = %d (%s), want 4xx", code, raw)
+	}
+
+	// 快照登记：snapshot_id = sha256(归档字节)。
+	archive := filepath.Join(dir, "workspace.tar")
+	payload := []byte("fixture workspace archive\n")
+	if err := os.WriteFile(archive, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(payload)
+	code, raw = proc.admin(t, http.MethodPost, "/sessions/sess-a/snapshots",
+		`{"workspace_archive_path":"`+archive+`"}`)
+	if code != http.StatusCreated {
+		t.Fatalf("snapshot register = %d (%s), want 201", code, raw)
+	}
+	var snap struct {
+		SnapshotID string `json:"snapshot_id"`
+	}
+	if err := json.Unmarshal(raw, &snap); err != nil || snap.SnapshotID != hex.EncodeToString(sum[:]) {
+		t.Fatalf("snapshot id must equal content sha256, got %s", raw)
+	}
+
+	// 相对路径 / 符号链接 / 未知会话一律拒绝。
+	if code, _ := proc.admin(t, http.MethodPost, "/sessions/sess-a/snapshots",
+		`{"workspace_archive_path":"relative.tar"}`); code != http.StatusBadRequest {
+		t.Fatalf("relative archive path must be 400, got %d", code)
+	}
+	link := filepath.Join(dir, "link.tar")
+	if err := os.Symlink(archive, link); err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := proc.admin(t, http.MethodPost, "/sessions/sess-a/snapshots",
+		`{"workspace_archive_path":"`+link+`"}`); code != http.StatusBadRequest {
+		t.Fatalf("symlink archive must be 400, got %d", code)
+	}
+	if code, _ := proc.admin(t, http.MethodPost, "/sessions/absent/snapshots",
+		`{"workspace_archive_path":"`+archive+`"}`); code != http.StatusNotFound {
+		t.Fatalf("unknown session must be 404, got %d", code)
+	}
+
+	// 吊销后同一 token 立即 403。
+	if code, raw := proc.admin(t, http.MethodPost, "/sessions/sess-a/revoke", ""); code != http.StatusOK {
+		t.Fatalf("revoke = %d (%s), want 200", code, raw)
+	}
+	if got := callMCP(t, agent, base, "Bearer "+created.SessionToken, repoRead); got.status != http.StatusForbidden {
+		t.Fatalf("revoked token = %d, want 403", got.status)
+	}
+
+	// 管理面不在 mTLS 端口暴露。
+	resp, err := agent.Get(base + "/admin/sessions")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode == http.StatusOK {
+		t.Fatal("admin plane must not be reachable on the mTLS port")
+	}
+}
+
+// TestAdminPlaneRequiresLoopbackAndToken：非回环地址或缺失令牌必须启动失败。
+func TestAdminPlaneRequiresLoopbackAndToken(t *testing.T) {
+	if err := loopbackOnly("0.0.0.0:9101"); err == nil {
+		t.Fatal("0.0.0.0 must be rejected for the admin plane")
+	}
+	if err := loopbackOnly("10.1.2.3:9101"); err == nil {
+		t.Fatal("private address must be rejected for the admin plane")
+	}
+	if err := loopbackOnly("127.0.0.1:9101"); err != nil {
+		t.Fatalf("loopback must be accepted: %v", err)
+	}
+	dir := t.TempDir()
+	pki := newTestPKI(t)
+	pki.write(t, dir)
+	fixture := startGHFixture(t, pki, "s", fixtureBaseSHA, strings.Repeat("d", 40))
+	env := brokerEnv(t, dir, fixture.srv.URL, filepath.Join(dir, "token.json"))
+	env = append(env, "BROKER_ADMIN_ADDR=127.0.0.1:0") // 缺 BROKER_ADMIN_TOKEN
+	cmd := exec.Command(brokerBin)
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("admin plane without token must fail startup:\n%s", out)
+	}
+	if !bytes.Contains(out, []byte("管理面配置非法")) && !bytes.Contains(out, []byte("admin")) {
+		t.Fatalf("startup error must name the admin plane: %s", out)
 	}
 }

@@ -58,6 +58,7 @@ class BrokerConfig:
     mcp_path: str = ""
     admin_addr: str = ""
     admin_path: str = ""
+    admin_token: str = ""
     auth_header: str = "Authorization"
     token_prefix: str = "Bearer "
     startup_timeout_s: int = 20
@@ -167,6 +168,7 @@ class Config:
             mcp_path=_env("SHIPMATE_BROKER_MCP_PATH", "/mcp"),
             admin_addr=_env("SHIPMATE_BROKER_ADMIN_ADDR", "127.0.0.1:9101"),
             admin_path=_env("SHIPMATE_BROKER_ADMIN_PATH", "/admin"),
+            admin_token=_env("SHIPMATE_BROKER_ADMIN_TOKEN", ""),
             auth_header=_env("SHIPMATE_BROKER_AUTH_HEADER", "Authorization"),
             token_prefix=_env("SHIPMATE_BROKER_TOKEN_PREFIX", "Bearer "),
             startup_timeout_s=_env_int("SHIPMATE_BROKER_STARTUP_TIMEOUT", 20),
