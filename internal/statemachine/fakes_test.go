@@ -18,6 +18,7 @@ type fakeDocker struct {
 	upFail        map[string]error // project → error
 	upCalls       []string
 	downCalls     []string
+	downEnv       []map[string]string
 	migrateExit   int
 	migrateErr    error
 	migrateCalls  int
@@ -42,7 +43,8 @@ func (f *fakeDocker) ComposeUpSlot(ctx context.Context, templatePath, project st
 	return nil
 }
 
-func (f *fakeDocker) ComposeDownSlot(ctx context.Context, templatePath, project string) error {
+func (f *fakeDocker) ComposeDownSlot(ctx context.Context, templatePath, project string, env map[string]string) error {
+	f.downEnv = append(f.downEnv, env)
 	f.downCalls = append(f.downCalls, project)
 	return nil
 }

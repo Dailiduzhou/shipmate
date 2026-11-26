@@ -65,10 +65,10 @@ func (m *Machine) sendAlarm(ctx context.Context, releaseID, errCode, message str
 		Runbook: "runbooks/" + errCode + ".md",
 	}
 	if err := m.Alerter.Send(ctx, alert); err != nil {
-		_ = m.Events.Emit(m.Now(), releaseID, StepSendAlarm, EventStatusFailed, 0,
+		_ = m.Events.Emit(m.now(), releaseID, StepSendAlarm, EventStatusFailed, 0,
 			errCode, "alarm outbox write failed: "+err.Error())
 	} else {
-		_ = m.Events.Emit(m.Now(), releaseID, StepSendAlarm, EventStatusSuccess, 0, "",
+		_ = m.Events.Emit(m.now(), releaseID, StepSendAlarm, EventStatusSuccess, 0, "",
 			fmt.Sprintf("alert %s/%s queued (runbook %s)", alert.Level, errCode, alert.Runbook))
 	}
 }

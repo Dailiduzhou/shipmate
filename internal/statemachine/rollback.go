@@ -18,8 +18,21 @@ import (
 func (m *Machine) rollbackFlow(ctx context.Context, st *State, j *Journal, cause string) (*Result, error) {
 	detectedAt := m.now()
 	if j.PreviousSlot == "" {
-		// 首次部署失败：无历史版本可回退。
-		if err := m.Docker.ComposeDownSlot(ctx, m.Paths.SlotTemplate, j.TargetSlot.ComposeProject()); err != nil {
+		// 首次部署失败：无历史版本可回退，但切流可能已经发生过
+		// （切流后外部复验失败 → 本路径）。必须把路由恢复到切流前的空白面，
+		// 否则 Caddy 会永久指向即将被销毁的候选端口：外部入口持续 502，
+		// 下一次 apply 还会把死槽位误判成「在役 N-1」（resolveActiveSlot）。
+		rStart := m.now()
+		if err := m.Caddy.Restore(ctx); err != nil {
+			_ = m.Events.Emit(m.now(), j.ReleaseID, StepRollbackCaddyRoute, EventStatusFailed,
+				m.now().Sub(rStart), releaseauth.ErrCodeInitialDeployFailed,
+				"restore pre-switch route failed: "+err.Error())
+		} else {
+			_ = m.Events.Emit(m.now(), j.ReleaseID, StepRollbackCaddyRoute, EventStatusSuccess,
+				m.now().Sub(rStart), "", "route restored to pre-switch (blank) plane and reloaded")
+		}
+		if err := m.Docker.ComposeDownSlot(ctx, m.Paths.SlotTemplate,
+			j.TargetSlot.ComposeProject(), teardownEnv(j)); err != nil {
 			_ = m.Events.Emit(m.now(), j.ReleaseID, StepTeardownCandidate, EventStatusFailed, 0,
 				releaseauth.ErrCodeInitialDeployFailed, "compose down candidate failed: "+err.Error())
 		} else {
