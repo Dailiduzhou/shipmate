@@ -26,15 +26,21 @@ python3 tests/acceptance/run.py --suite sec --case SEC08     # 单用例
 | `77` | 前置环境缺失导致 skip（含「SUT 未运行」） | **同样失败**：不可执行 ≠ 通过 |
 
 驱动行为约定：
+- `run.py --stage`（`make stage`）一次性准备 acceptance 宿主：构建四个守护端二进制、生成 PKI、启动/复用
+  PostgreSQL 16 与本地 registry、构建候选镜像与 expand overlay、写宿主 fixture 与 `backup.env`/age key，
+  最后写 `$SHIPMATE_STAGE_DIR/host` 标记；`SHIPMATE_HOST_CONF_DIR`/`SHIPMATE_DEPLOYER_STATE_DIR`/
+  `SHIPMATE_DEPLOYER_LOCK` 必须指到 stage 目录内，否则宿主 fixture 不会写入；
 - 需要守护端二进制的用例会先 `go build ./cmd/<name>` 从仓库源码真实构建一次；
 - `broker` 探活走 TCP；`buildexecd` 探活和 HTTP 均走 `SHIPMATE_BUILDEXECD_SOCKET` 指向的 Unix socket，Bearer 凭据来自 `SHIPMATE_BUILDEXECD_SESSIONS` 或显式会话令牌。buildexecd 使用 `/v1/sandboxes`、`/v1/builds`，按 `job.status` 和内嵌 `result` 读取终态；SUT 已监听却返回错误线格式属于 FAIL，而非环境缺口；
-- `cases/` 内重复用例 ID 拒绝发现。`drafts/` 保存未评审草稿，不参与门禁；
+- `cases/` 内重复用例 ID 拒绝发现；执行顺序由 `CASE['order']`（缺省 1000）决定，再有状态副作用的用例（DATA01 expand）必须显式排在后；
 - `evidence` 套件把历史 run 的 `summary.json` 汇总到 `<out>/packs/<UTC>/summary.json`，并用 `harness/jcs.py` 复核发现的审计链；任一处不通过即退出 `1`；
 - 用例异常一律落 `traceback.txt` 证据并置 ERROR（禁止静默吞错）。
 
 **会话登记平面已接线**：`cmd/broker` 提供受限管理面（`BROKER_ADMIN_ADDR`/`BROKER_ADMIN_TOKEN`，仅回环、强制 Bearer），harness 通过 `SHIPMATE_BROKER_ADMIN_TOKEN` 携带同一令牌调用 `/admin/sessions`、`/revoke`、`/snapshots`（`snapshot_id = sha256(归档字节)`，与 `buildexecd` 同址）。
 
-**仍需真实环境**：本驱动不启动 SUT 守护端（broker/buildexecd/deployer 的启停与宿主 staging 由运维环境提供），因此本机跑 `verify-*` 恒为 `77`（未验证），不会假绿。
+**仍需真实环境**：本驱动不启动 broker/buildexecd/notifier 守护端（其启停与 GitHub 双仓、`production` 审批由运维环境提供），
+缺失时 `verify-*` 返回 `77`（未验证），不会假绿。完整前置清单与 `77` 原因对照见
+[`docs/handoff.md §九`](../../docs/handoff.md)。
 
 ---
 

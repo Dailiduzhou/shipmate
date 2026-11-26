@@ -11,6 +11,7 @@ environment fixture material (PKI, config files, fixture DBs).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -182,10 +183,19 @@ class Stage:
         return "no authorized release chain source (SHIPMATE_RELEASE_SEED or full github chain)"
 
     def _check_entry(self) -> Optional[str]:
-        url = self.cfg.entry() + "/version"
-        if mclient.http_get(url, timeout=4).ok:
-            return None
-        return f"external entry not serving at {self.cfg.entry()} (Caddy + baseline missing)"
+        """Caddy must be listening on the external entry; the app itself is
+        deployed by the first case's ensure_baseline, so requiring /version 200
+        here would make a blank stage permanently unprovisionable."""
+        from urllib.parse import urlparse
+        parsed = urlparse(self.cfg.entry())
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        try:
+            with socket.create_connection((host, port), timeout=3):
+                return None
+        except OSError:
+            return (f"external entry not listening at {self.cfg.entry()} "
+                    "(start Caddy with an initial Caddyfile)")
 
     def _check_alerthook(self) -> Optional[str]:
         if self.cfg.notifier.config_file != Path("") and self.cfg.notifier.config_file.exists():
@@ -430,10 +440,59 @@ class Stage:
                 "SHIPMATE_APP_CONFIG_TEMPLATE (mirror of student-app config "
                 "example with {{DB_HOST}}/{{DB_PORT}}/{{DB_NAME}}/{{DB_USER}} "
                 "placeholders)", "SHIPMATE_APP_CONFIG_TEMPLATE")
+        self._write_backup_env()
         # fixture DBs for the failure variants exist regardless of whether the
         # config directory itself is stage-owned or bootstrapped.
         for db_name in ("acceptance_readyz_fail", "acceptance_write_fail"):
             self._ensure_database(db_name)
+
+    def _write_backup_env(self) -> None:
+        """Stage-owned `backup.env` + age keypair so the deployer's pre-expand
+        backup gate runs for real (`ScriptBackupGate` executes backup-db.sh,
+        which loads /etc/student-app/backup.env by default)."""
+        d = self.cfg.deployer
+        env_file = Path(d.conf_dir) / "backup.env"
+        key_file = Path(d.secrets_dir) / "age.key"
+        key_file.parent.mkdir(parents=True, exist_ok=True)
+        if not key_file.exists():
+            gen = run(["age-keygen", "-o", str(key_file)], timeout=60)
+            if not gen.ok:
+                raise EnvNotProvisioned(
+                    f"age-keygen failed: {gen.stderr[:200]}", "SHIPMATE_AGE_BIN")
+            os.chmod(key_file, 0o400)
+        derive = run(["age-keygen", "-y", str(key_file)], timeout=60)
+        if not derive.ok or not derive.stdout.strip().startswith("age1"):
+            raise EnvNotProvisioned(
+                f"age-keygen -y failed: {derive.stderr[:200]}", "SHIPMATE_AGE_BIN")
+        recipient = derive.stdout.strip()
+        remote = self.cfg.stage_dir / "backups" / "remote"
+        staging = self.cfg.stage_dir / "backups" / "staging"
+        remote.mkdir(parents=True, exist_ok=True)
+        staging.mkdir(parents=True, exist_ok=True)
+        password_file = Path(d.secrets_dir) / "db_backup_password"
+        last_dir = Path(d.state_dir) / "backup-last"
+        last_json = Path(d.state_dir) / "last-backup.json"
+        lines = [
+            f"BACKUP_REMOTE={remote}",
+            f"BACKUP_AGE_RECIPIENT={recipient}",
+            "RETENTION_DAYS=7",
+            f"PG_IMAGE={self.cfg.docker.pg_image}",
+            f"DB_NETWORK={self.cfg.docker.network}",
+            f"DB_HOST={self.cfg.docker.pg_container}",
+            f"DB_NAME={self.cfg.docker.app_db}",
+            "DB_USER=app_backup",
+            f"DB_PASSWORD_FILE={password_file}",
+            f"STAGING_ROOT={staging}",
+            f"BACKUP_LAST_DIR={last_dir}",
+            f"LAST_BACKUP_JSON={last_json}",
+        ]
+        env_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.chmod(env_file, 0o600)
+        self.state["backup"] = {"env_file": str(env_file),
+                                "age_key": str(key_file),
+                                "recipient": recipient,
+                                "remote": str(remote)}
+        self._save_state()
 
     def _ensure_database(self, db_name: str) -> None:
         check = dc.psql_superuser(
@@ -445,6 +504,26 @@ class Stage:
         if not created.ok:
             raise EnvNotProvisioned(
                 f"fixture database {db_name} creation failed: {created.stderr[:200]}")
+
+    @staticmethod
+    def migrations_tree_sha(mig_dir: Path) -> str:
+        """Tree hash identical to student-app/internal/migration.TreeSHA256
+        (and scripts/migrations-meta.sh): per file, name-sorted,
+        ``sha256(content) + "  " + basename + "\\n"``, then sha256 of the join."""
+        lines = []
+        for path in sorted(Path(mig_dir).glob("*.up.sql"), key=lambda p: p.name):
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            lines.append(f"{digest}  {path.name}\n")
+        return hashlib.sha256("".join(lines).encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def highest_migration_version(mig_dir: Path) -> int:
+        highest = 0
+        for path in Path(mig_dir).glob("*.up.sql"):
+            prefix = path.name[:4]
+            if len(prefix) == 4 and prefix.isdigit():
+                highest = max(highest, int(prefix))
+        return highest
 
     def ensure_app_images(self) -> None:
         """Build the real candidate image from student-app/ and record its
@@ -469,8 +548,11 @@ class Stage:
         if not push.ok or not digest:
             raise EnvNotProvisioned("push of candidate image to the acceptance registry "
                                     f"failed: {push.stderr[:300]}")
+        mig_dir = cfg.student_app_dir / "migrations"
         st.update({"ref": ref, "digest": digest,
-                   "source_dir": str(cfg.student_app_dir)})
+                   "source_dir": str(cfg.student_app_dir),
+                   "migrations_sha256": self.migrations_tree_sha(mig_dir),
+                   "target_version": self.highest_migration_version(mig_dir)})
         self.state[key] = st
         self._save_state()
         # expand overlay for DATA01: append a synthetic additive migration
@@ -601,19 +683,24 @@ class Stage:
         d = self.cfg.deployer
         app = self.state.get("app_image") or {}
         exp = self.state.get("expand_image") or {}
+        base_target = int(app.get("target_version", 0) or 0)
         base_fields = {
             "schema_version": 1,
             "app_id": "student-app",
-            "source_sha": os.environ.get("SHIPMATE_SOURCE_SHA", "unpinned"),
+            "source_sha": os.environ.get("SHIPMATE_SOURCE_SHA", "0" * 40),
             "build_run_id": os.environ.get("SHIPMATE_BUILD_RUN_ID", "0"),
             "image": f"{self.cfg.docker.app_image_name}@{app.get('digest', '')}",
             "config_revision": d.base_config_revision,
             "migration_mode": "none",
-            "migration_target_version": 1,
+            "migration_target_version": base_target,
             "migrations_sha256": app.get("migrations_sha256", ""),
         }
         scenarios = {
-            "baseline-init": base_fields,
+            # First deploy on a blank cluster is expand-mode: it is the only
+            # way state.applied_schema_version gets seeded, and the subsequent
+            # none-mode releases must carry the same target version.
+            "baseline-init": {**base_fields, "migration_mode": "expand",
+                              "migration_target_version": base_target},
             "good-none": base_fields,
             "fault-readyz": {**base_fields,
                              "config_revision": d.failure_config_revision},

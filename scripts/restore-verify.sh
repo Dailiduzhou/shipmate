@@ -283,7 +283,14 @@ main() {
     log "--skip-app-smoke：跳过应用容器验证（仅完成数据层恢复校验）"
     app_smoke_state="skipped"
   else
-    local app_pw smoke_url probe_code version_line hostport
+    local app_pw smoke_url probe_code version_line hostport app_cfg
+    # The restored PostgreSQL lives on a one-off internal network and is only
+    # resolvable by its container name. Render a private copy of the operator
+    # config pointing `db.host` at that container; never mutate the original.
+    app_cfg="${WORK_DIR}/app.yaml"
+    sed -E "s|^([[:space:]]*host:[[:space:]]*).*|\1${PG_NAME}|" "$APP_CONFIG" > "$app_cfg"
+    chmod 0444 "$app_cfg"
+    log "应用配置 db.host 已指向一次性恢复实例：${PG_NAME}"
     app_pw="$(gen_hex 16)"
     docker exec "$PG_NAME" psql -U postgres -d "$DB_NAME" -c \
       "ALTER ROLE app_rw LOGIN PASSWORD '${app_pw}'" >/dev/null \
@@ -308,7 +315,7 @@ SQL
       --tmpfs /tmp:rw,size=64m,mode=1777,noexec,nosuid,nodev \
       -e APP_CONFIG_FILE=/run/config/app.yaml \
       -e DB_PASSWORD_FILE=/run/secrets/db_app_password \
-      -v "${APP_CONFIG}:/run/config/app.yaml:ro" \
+      -v "${app_cfg}:/run/config/app.yaml:ro" \
       -v "${WORK_DIR}/db_app_password:/run/secrets/db_app_password:ro" \
       -p 127.0.0.1::8080 \
       "$APP_IMAGE" >/dev/null

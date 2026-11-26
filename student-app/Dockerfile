@@ -1,4 +1,6 @@
-# syntax=docker/dockerfile:1
+# 不使用 `# syntax=` 外部 frontend：buildexecd 以 `rootlesskit --net=none`
+# 启动 buildkitd，任何远端 frontend 镜像都无法解析；内置 dockerfile.v0
+# 已支持本文件使用的多阶段与 `--mount=type=cache`。
 # student-app 多阶段构建：
 #   build 阶段：固定 @sha256 digest 的 golang 工具链 + BuildKit 依赖缓存挂载 + 可选国内 GOPROXY ARG；
 #   运行阶段：FROM scratch（零系统层：无 shell/包管理器/编译器/构建缓存/.git，扫描面归零），

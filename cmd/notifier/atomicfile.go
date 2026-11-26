@@ -6,50 +6,16 @@ package main
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"syscall"
 	"time"
+
+	"github.com/Dailiduzhou/shipmate/internal/atomicfile"
 )
 
-// AtomicWriteFile 原子写文件：临时文件 + fsync + rename + 父目录 sync。
+// AtomicWriteFile 原子写文件：统一委托 internal/atomicfile（临时文件 + fsync +
+// rename + 父目录 sync）；本包不再维护副本。
 func AtomicWriteFile(path string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(path)
-	f, err := os.CreateTemp(dir, ".tmp-"+filepath.Base(path)+"-*")
-	if err != nil {
-		return fmt.Errorf("create temp file: %w", err)
-	}
-	tmp := f.Name()
-	defer func() {
-		if err != nil {
-			_ = os.Remove(tmp)
-		}
-	}()
-	if _, err = f.Write(data); err != nil {
-		f.Close()
-		return fmt.Errorf("write temp file: %w", err)
-	}
-	if err = f.Sync(); err != nil {
-		f.Close()
-		return fmt.Errorf("sync temp file: %w", err)
-	}
-	if err = f.Close(); err != nil {
-		return fmt.Errorf("close temp file: %w", err)
-	}
-	if err = os.Chmod(tmp, perm); err != nil {
-		return fmt.Errorf("chmod temp file: %w", err)
-	}
-	if err = os.Rename(tmp, path); err != nil {
-		return fmt.Errorf("rename into place: %w", err)
-	}
-	d, derr := os.Open(dir)
-	if derr != nil {
-		return derr
-	}
-	defer d.Close()
-	if err = d.Sync(); err != nil {
-		return fmt.Errorf("sync parent dir: %w", err)
-	}
-	return nil
+	return atomicfile.Write(path, data, perm)
 }
 
 // AppendFileSync 追加写并强制 fsync 落盘（去重表、dead-letter 流水）。

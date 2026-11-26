@@ -6,9 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strconv"
+
+	"github.com/Dailiduzhou/shipmate/internal/atomicfile"
 )
 
 // fileStore 以 O_APPEND 追加写实现 recordStore。
@@ -70,45 +71,10 @@ func healTornTail(path string, perm os.FileMode) (bool, error) {
 	return true, nil
 }
 
-// atomicWriteFile 与事件包的通用原子写语义一致（临时文件 + fsync + rename +
-// 父目录 fsync）；本包为维持零同层依赖（不 import 其他 internal 包）而就地实现。
+// atomicWriteFile 委托全仓统一的 internal/atomicfile（临时文件 + fsync +
+// rename + 父目录 fsync）；本包不再维护副本。
 func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".tmp-"+filepath.Base(path)+"-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := func() {
-		tmp.Close()
-		os.Remove(tmpName)
-	}
-	if _, err := tmp.Write(data); err != nil {
-		cleanup()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		cleanup()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		os.Remove(tmpName)
-		return err
-	}
-	if err := os.Chmod(tmpName, perm); err != nil {
-		os.Remove(tmpName)
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		os.Remove(tmpName)
-		return err
-	}
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
+	return atomicfile.Write(path, data, perm)
 }
 
 // lastLineSeq 解析尾行（可能无 '\n' 且截断不可解析）的 seq 字段，供断链定位；

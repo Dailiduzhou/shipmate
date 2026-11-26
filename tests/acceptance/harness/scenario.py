@@ -60,6 +60,11 @@ class DeployScenario:
             "STUDENT_DEPLOYER_DOCKER_BIN": "docker",
             "STUDENT_DEPLOYER_BACKUP_SCRIPT": str(self.cfg.backup_db_sh),
         }
+        backup_env = Path(d.conf_dir) / "backup.env"
+        if backup_env.exists():
+            # The pre-expand backup gate execs backup-db.sh, which loads
+            # /etc/student-app/backup.env unless BACKUP_ENV_FILE overrides it.
+            env["BACKUP_ENV_FILE"] = str(backup_env)
         if self.cfg.github.app_token or self.cfg.github.release_seed:
             env["STUDENT_DEPLOYER_GITHUB_TOKEN"] = self.cfg.github.app_token
         if os.environ.get("SHIPMATE_DEPLOYER_GITHUB_API"):
@@ -215,9 +220,11 @@ class DeployScenario:
         self._baseline = info
         return info
 
-    def reset_cluster(self, case_id: str) -> None:
+    def reset_cluster(self, case_id: str, keep_db: bool = False) -> None:
         """Blank-slate the deployment plane: stop slot containers, archive
-        state/journal/events away, so the next apply is a first deploy."""
+        state/journal/events and the Caddy route away, so the next apply is a
+        first deploy. `keep_db=True` keeps the migrated schema (the host has
+        already boot-migrated; only the deployment plane is blank)."""
         for port in (18080, 18081):
             name = dc.container_for_port(port)
             if name:
@@ -231,7 +238,14 @@ class DeployScenario:
                 shutil.move(str(src), str(archive / name))
         for f in d.glob("*.jsonl"):
             shutil.move(str(f), str(archive / f.name))
-        # fresh database for a真 first deploy
+        conf = Path(self.cfg.deployer.conf_dir)
+        for name in ("Caddyfile", "Caddyfile.prev", "Caddyfile.next"):
+            src = conf / name
+            if src.exists():
+                shutil.move(str(src), str(archive / name))
+        if keep_db:
+            return
+        # fresh database for a true first deploy
         dc.psql_superuser(self.cfg, "DROP DATABASE IF EXISTS student_app WITH (FORCE);")
         self.stage._ensure_database("student_app")
 

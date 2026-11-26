@@ -138,11 +138,14 @@ def run_detached(cfg: Config, name: str, image: str,
                  ports: Optional[dict[str, int]] = None,
                  mem_limit: Optional[str] = None,
                  volumes: Optional[list[str]] = None,
+                 entrypoint: Optional[str] = None,
                  restart: str = "no") -> ProcResult:
     args = ["run", "-d", "--rm=false", "--name", name,
             "--restart", restart]
     if network:
         args += ["--network", network]
+    if entrypoint:
+        args += ["--entrypoint", entrypoint]
     for k, v in (env or {}).items():
         args += ["-e", f"{k}={v}"]
     for host_port, container_port in (ports or {}).items():
@@ -151,9 +154,10 @@ def run_detached(cfg: Config, name: str, image: str,
         args += ["--memory", mem_limit]
     for v in (volumes or []):
         args += ["-v", v]
+    # docker CLI grammar: IMAGE comes before the container command.
+    args.append(image)
     if cmd_extra:
         args += cmd_extra
-    args.append(image)
     return docker_run(cfg, *args, timeout=120)
 
 
