@@ -201,6 +201,10 @@ main() {
   STAGING_DIR="$STAGING_ROOT/staging/$backup_id"
   mkdir -p "$STAGING_DIR" && chmod 0700 "$STAGING_DIR"
 
+  # 客户端容器以宿主运维 uid 运行（--cap-drop ALL 下没有 CAP_DAC_OVERRIDE，
+  # 容器 root 读不了宿主 0700/0600 文件）：同 uid 才能只读挂载 pgpass 与 inner.sh，
+  # 密码仍不经 argv/环境变量外泄。
+
   # pgpass：密码仅经 root-only 文件只读挂载进容器（argv/ps/日志零泄漏）
   PGPASS_PATH="$STAGING_DIR/pgpass"
   { printf '*:*:%s:%s:' "${DB_NAME}" "${DB_USER}"; cat "${DB_PASSWORD_FILE}"; printf '\n'; } > "${PGPASS_PATH}"
@@ -212,6 +216,8 @@ main() {
   docker run -d --rm --name "$CLIENT_NAME" \
     --network "$DB_NETWORK" \
     --entrypoint /bin/bash \
+    --user "$(id -u):$(id -g)" \
+    -e HOME=/work \
     -v "$STAGING_DIR:/work" \
     --log-driver none \
     --cap-drop ALL \
@@ -263,7 +269,9 @@ with open(out, "w") as f:
   [[ -s $hash_out ]] || fail_with_alert "明文哈希采集缺失（管道异常中断）"
   [[ -s $dump_age ]] || fail_with_alert "加密产物为空：$dump_age"
 
-  [[ -s $STAGING_DIR/counts.tsv ]] || fail_with_alert "行数采集文件为空（快照会话异常）"
+  # 空白库（首发布迁移前）public 表数为 0，counts.tsv 合法为空文件：
+  # 判据是「采集确实完成」，不是「非空」。
+  [[ -f $STAGING_DIR/counts.tsv ]] || fail_with_alert "行数采集文件缺失（快照会话异常）"
 
   local dump_sha_plain plain_bytes max_version pg_server_version enc_sha enc_size
   dump_sha_plain=$(sed -n 1p "$hash_out")

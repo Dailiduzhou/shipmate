@@ -177,6 +177,9 @@ step_preflight() {
     local root_free_gb inode_used_pct
     root_free_gb=$(df -k / 2>/dev/null | awk 'NR==2{print int($4/1048576)}')
     inode_used_pct=$(df -i / 2>/dev/null | awk 'NR==2{gsub("%","",$5); print $5}')
+    # btrfs（及部分网络文件系统）没有 inode 限额，df -i 的 IUse% 列输出 "-"；
+    # 非数字一律视为「该文件系统无 inode 余量语义」，跳过而不是算术崩溃。
+    [[ ${inode_used_pct:-} =~ ^[0-9]+$ ]] || inode_used_pct=""
     if [[ ${root_free_gb:-0} -ge ${MIN_ROOT_FREE_GB} ]]; then
       report disk ok "root free=${root_free_gb}GB (>= ${MIN_ROOT_FREE_GB}GB)"
     else
@@ -192,6 +195,8 @@ step_preflight() {
         PREFLIGHT_FAILS=$((PREFLIGHT_FAILS + 1))
         [[ $DRY_RUN == 1 ]] || sm_fatal 1 "Inode 余量不足 ${MIN_INODE_FREE_PCT}%"
       fi
+    else
+      report inode note "df -i 无 inode 计数（btrfs 等），跳过 Inode 余量检查"
     fi
   else
     report disk note "df 不可用（跳过磁盘/Inode 余量检查）"
