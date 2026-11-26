@@ -1,13 +1,16 @@
 # 同舟（Shipmate）实现进度 Handoff
 
-> 基线快照：2026-11-26 · `main` / `e2913ad` + 本轮离线收敛（未提交） · `make self-check` 退出码 `0`
-> 关联文档：[`implementation.md`](../implementation.md) · [`PRD.md`](../PRD.md) · [`AGENTS.md`](../AGENTS.md)
+> 基线快照：2026-11-26 · `main` / `9846d5c` + 本轮未提交改动（25 个文件，见 §三）
+> 关联文档：[`implementation.md`](../implementation.md) · [`PRD.md`](../PRD.md) · [`AGENTS.md`](../AGENTS.md) · [`tests/acceptance/AGENTS.md`](../tests/acceptance/AGENTS.md)
 
 ---
 
 ## 一、一句话状态
 
-**代码层（阶段一～四）实现完成，验收用例目录已补齐 22 个用例并通过离线契约门禁；SEC09/SEC10 在本机真实驱动 `cmd/deployer` 通过。真实环境门禁（F01–F10）与 DEP/DATA/OPS 实测仍未执行，需要 Docker 宿主 + 本地 registry + Caddy + 真实 GitHub 双仓。**
+**单机 acceptance stage 已经能真跑通蓝绿发布链**：`DEP06`（幂等 apply）、`DEP01`（候选未就绪切流前中止）、`DATA02`（DROP 静态拦截 + 篡改 checksum→43 + `app_rw` DDL 42501）在真 Docker + 真 PG + 真 Caddy + 真 `cmd/deployer` 上 **PASS**。
+过程中发现并修掉 **10 个 SUT 缺陷（含 1 个必崩 panic、2 个"失败当成功"、2 个自锁死）** 与 **12 个 acceptance 夹具缺陷**；
+`DEP02/DEP03/DEP04` 的夹具根因已定位并修复，待复验；`DEP05/DEP07/DATA03/DATA01/OPS*` 与本轮无关地仍留在"未执行"。
+真实 GitHub 双仓 + `production` 审批（F01/F09）与 KCI（F03）仍不可替代。
 
 ---
 
@@ -15,313 +18,193 @@
 
 | 项 | 值 |
 | --- | --- |
-| 分支 / HEAD | `main` / `e2913ad`（本轮改动待提交） |
-| 代码规模 | Go 20 个包 / ~35.6k 行；Python `agent/` 3.5k 行；脚本与验收 Python ~8k 行 |
-| 离线测试 | Go 377 个 `Test*`、`agent/` 51 个 `test_*`、`tests/acceptance` 37 个 `test_*`，全部通过 |
-| 离线门禁 | `make self-check` → `0`（含 `bootstrap.sh --dry-run`） |
-| 验收用例 | `sec` 10 / `deploy` 10 / `dr` 2；`order` 显式排序，`DATA01` 最后执行 |
-| 本地可执行验收 | `SEC09`、`SEC10` 离线 PASS（in-process GitHub Release fixture） |
+| 分支 / HEAD | `main` / `9846d5c`（本轮改动未提交） |
+| 本轮改动 | 16 个文件修改 + 9 个文件新增（Go 5 个测试 + 1 个新包内文件、acceptance 3 个、`harness/hostpolicy.py`） |
+| 离线门禁 | `make self-check` → `0`（本轮修复后复跑：24 个 Go 包 `-race` 全绿、`tests/acceptance` 45 个用例 OK、`bootstrap.sh --dry-run` 通过——修复前该命令在 btrfs 宿主上 exit 2） |
+| 真实验证产物 | `evidence/runs/<UTC>-deploy/summary.json`（每个用例 `checks[]` 逐条对应验收矩阵） |
+| 已跑通的验收 run | `20261126T111907Z-deploy`（DEP06 PASS，exit 0）、`20261126T114450Z-deploy` / `T114519Z-deploy`（DATA02 PASS）、`20261126T115625Z-deploy`（DEP01 PASS） |
 
 ---
 
-## 三、本轮离线收敛（全部可离线验证）
+## 三、本轮修复（问题 → 修复 → 证据）
 
-1. **验收草稿转正并去重**：`tests/acceptance/drafts/`（30 个未跟踪文件）已合并为 22 个用例与 3 个 harness 模块，草稿目录删除；旧的双份实现只保留一套判据。
-2. **SEC09 / SEC10 实测通过**：新增 `harness/release_fixture.py`（实现 `internal/releaseauth` 消费的 GitHub 端点）+ `harness/deploy_fixture.py`（stage 自有 deployer home）。修复了草稿中的 4 个缺陷：asset URL 相对路径、handler 绑定、`_send` 空 headers、`make_manifest` 覆盖字段。
-3. **DEP/DATA/OPS 用例接线修正**：
-   - `run.py` 的 `host` 能力单独建模：SEC09/10 只需 deployer 二进制，不再被 stage host 强行 skip；
-   - `discover()` 支持 `CASE['order']`，`DATA01`（唯一改变 `applied_schema_version` 的用例）显式排最后；
-   - `stage.migrations_tree_sha()`/`highest_migration_version()` 补齐（此前被 `_build_expand_overlay` 引用但未实现）；
-   - `app_image` 记录 `migrations_sha256`/`target_version`；`baseline-init` 改为 expand 首发布，none 发布统一携带同一 target；
-   - `stage_host_files` 生成 stage 专属 `backup.env` + age 密钥，Deployer 的发布前备份门禁可真实执行；
-   - `reset_cluster(keep_db=)` 同时清理 Caddy 路由文件，可构造真正的空白部署面；
-   - `docker_cli.run_detached()` 修正 argv 顺序（IMAGE 在容器命令之前）并支持 `entrypoint`。
-4. **`student-app/Dockerfile` 去掉 `# syntax=docker/dockerfile:1`**：该指令要求解析远端 frontend 镜像，而 `buildexecd` 的 buildkitd 跑在 `rootlesskit --net=none`，必然失败；内置 `dockerfile.v0` 已支持 `--mount=type=cache`。`student-app/AGENTS.md` 同步。
-5. **`scripts/restore-verify.sh` 业务 Smoke 可执行**：恢复实例在一次性内部网络上只能按容器名解析，脚本现在渲染一份私有 `app.yaml` 把 `db.host` 指向 `${PG_NAME}`，不再要求运维预造配置。
-6. **`AtomicWriteFile` 六份副本收敛**：新增 `internal/atomicfile`（含缺失父目录、权限、并发撕裂读测试），audit/events/sandbox/statemachine/caddyctl/notifier 统一委托，保留原包符号避免大面积改调用点。
+### 3.1 SUT：`internal/statemachine`（deployer 状态机）
+
+| # | 缺陷 | 影响 | 修复 |
+| --- | --- | --- | --- |
+| 1 | `sendAlarm` 用 `m.Now()`（生产装配恒为 nil） | **任何触发告警的部署都 panic**，进程 exit 2，文档化错误码从未生效 | 改 `m.now()`（带回退时钟）；新增 `alarms_test.go` 断言无注入时钟也能发告警 |
+| 2 | `dockerCLI.run` 把所有非零退出码吞成 `nil` 错误，`PullImage/ComposeUpSlot/ComposeDownSlot/RemoveImage/RemoveMigratorLeftovers` 都不看 exit | `docker pull` 失败被当成功（日志写"pulled exact digest"），部署拿着不存在的镜像往下走 | 新增 `runStrict`（非零即错误）；`docker_cli_test.go` 用 `/bin/false` 锁住 pull/up/down/rm |
+| 3 | `compose down` 未传模板必填变量（`${APP_IMAGE:?}` 等） | compose 解析期即失败 → **槽位容器永不回收**（此前被 #2 静默掩盖）；残留容器占用 18080/18081 让后续发布 `ERR_PREFLIGHT_FAILED` | `ComposeDownSlot` 增加 `env`；新增 `teardownEnv(j)`（镜像/端口取 journal，`CONFIG_REVISION` 仅需非空，down 不读取内容） |
+| 4 | journal 持久化任意 `migration_exit_code`（如 1），schema 只允许 `{0,41,42,43,44}` | 一次失败迁移后 `LoadJournal` 报 `ERR_STATE_DAMAGED`，**宿主被锁死到人工删 journal** | 只落契约内 41–44，其它归 `ERR_MIGRATION_FAILED` 且不落盘（隔离仍由 `quarantine` 落 state）；`journal_exitcode_test.go` 双向断言 |
+| 5 | preflight 用 `fs.Ffree` 比最小 inode 余量 | btrfs 上报 `Files=0` → 每台 btrfs 宿主首发布都 `ERR_PREFLIGHT_FAILED`（实测报 `inode free 0 below required 10000`） | 拆出 `preflightResources()` + `inodeShortfall()`：无 inode 计数时如实记 `inode n/a`，不当作 ok；`preflight_test.go` |
+| 6 | 首发布在"切流成功、外部复验失败"时只销毁候选、不恢复路由 | Caddy 永久指向已死端口（外部入口 502），下一次 apply 把死槽位误判成在役 N-1 → `ManualRequired` 冻结 | `rollbackFlow` 首发布分支先 `Caddy.Restore()` 回到切流前空白面再 teardown；`first_deploy_rollback_test.go` |
+| 7 | 外部业务写探针载荷含 `probe_id`，而 `student-app` 是 `DisallowUnknownFields` 严格解码 | 切流后外部复验恒 400 → 首发布必然 `INITIAL_DEPLOY_FAILED` | 载荷只发 `title`（探针身份并入 title，1–200 字符约束内） |
+
+### 3.2 脚本：`scripts/`
+
+| # | 缺陷 | 影响 | 修复 |
+| --- | --- | --- | --- |
+| 8 | `bootstrap.sh` 对 `df -i` 的 `IUse%` 列做算术，btrfs 输出 `-` | `(( 100 - inode_used_pct ... ))` 语法错误 → `make self-check` exit 2（文档曾声称 0） | 非数字守卫 + 走 `report inode note "df -i 无 inode 计数（btrfs 等）"` |
+| 9 | `backup-db.sh` 客户端容器以容器 root 跑 `--cap-drop ALL` 读宿主 `0700/0600` 文件 | 无 `CAP_DAC_OVERRIDE` → `bash: /work/inner.sh: Permission denied`，备份门禁恒失败 | 客户端容器以宿主运维 uid 运行（`--user $(id -u):$(id -g)` + `HOME=/work`），密码仍只经只读文件挂载 |
+| 10 | `backup-db.sh` 以 `counts.tsv` 非空作为成功判据 | 空白库（首发布迁移前，public 表数 0）必然判失败 | 判据改为"文件存在"（采集确实完成） |
+
+### 3.3 acceptance 夹具：`tests/acceptance/`
+
+| # | 缺陷 | 影响 | 修复 |
+| --- | --- | --- | --- |
+| 11 | `stage._write_policy` 产出 `allowed_image_prefixes` + `journal_dir/events_file/timings_file/min_free_disk_mb`、缺 `environment/image_registry_prefixes/ops_scripts_sha256`、id 为 `"000000"` | `internal/schema` 严格解码直接拒绝 → **deployer 连 wire 都过不去**（`load host policy ... missing properties`），DEP/DATA/OPS 全线不可执行 | 新增 `harness/hostpolicy.py`（唯一生成点：严格键集、正数 id、镜像前缀以 `/` 结尾、`scripts/backup-db.sh` 真实 sha256）；`test_host_policy_fixture.py` 与 `student-ops/policies/host-policy.json` 键集对比 |
+| 12 | stage 直接把 `student-app/config/example.yaml` 当宿主配置（`host: db`），secrets 写 `0400` 属主是运维用户 | migrator/serve 连不上库；容器内 uid 10001 读不到 secret（`secret load failed`） | `_render_app_config` 支持无占位符模板（按 db 块改写 host/port/name）；stage secret 写 `0444`（生产仍由 bootstrap 装 `0400 10001:10001`） |
+| 13 | 模板目录直接指向 `student-ops/templates`（生产绝对路径 `/etc/student-app/...`） | migrator/槽位 compose 的 bind mount 源在单机 stage 不存在 → 迁移容器必然失败 | `_render_stage_templates()`：当 `SHIPMATE_TEMPLATES_DIR` 在 stage 内时渲染同名三文件的 stage 副本（`/etc/student-app` → stage conf；网络名随 `SHIPMATE_DB_NETWORK`） |
+| 14 | stage 建账号只 `GRANT CONNECT`，缺 bootstrap 的三权分立 GRANT/REVOKE | PG15+ 收回 `public.CREATE` → `CREATE TABLE schema_migrations` 被拒，migrator 以 43 退出（与真实漂移无法区分） | `_grant_privilege_baseline()` 逐条镜像 `bootstrap.sh`（`USAGE,CREATE→app_migrator`、`REVOKE CREATE→app_rw`、DEFAULT PRIVILEGES、`pg_read_all_data→app_backup`），新 fixture 库同样应用 |
+| 15 | 镜像构建用 Dockerfile 默认 `SOURCE_SHA=dev`，而 `requests/prod.json` 写 `0*40` | 应用 `/version` 回读 `dev`，deployer 比对失败 → `ERR_CANDIDATE_REJECTED` | `_build_identity()`：`SHIPMATE_SOURCE_SHA`（缺省按 stage 生成真实 40 hex）+ `SHIPMATE_BUILD_RUN_ID`，**镜像 build-arg 与 prod.json 同源**；已构建镜像缺 identity 时强制重建 |
+| 16 | `profile.conf` 只有 `tls_mode/cors_mode` | `cmd/deployer` 外部探活取不到 `external_url` → 切流后复验必失败 | stage 写入 `external_url=$SHIPMATE_EXTERNAL_ENTRY` |
+| 17 | `scenario.active_slot()/ensure_baseline` 读 `state.json` 的 `active` / `release_id` | 真实键是 `active_slot` / `active_release_id` → 每个用例都以为部署面空白，重复发布 baseline | 改为真实键（与 `internal/schema` deployer-state 对齐） |
+| 18 | 无 GitHub 链时 DEP/DATA/OPS 只能 77 | 单机无法验证发布链 | 新增 **fixture 模式**（§四）：`SHIPMATE_RELEASE_MODE=fixture` |
+| 19 | `probe()` 的 age 检查是 `which(...) or True`，且 `_write_backup_env` 硬编码 `age-keygen` | 文档 §9.10 的 `age` 行永远不会触发；真实缺失时归因错误 | 真检查 `age` + `age-keygen` 两个二进制；新增 `SHIPMATE_AGE_KEYGEN_BIN`；77 归因键为 `SHIPMATE_AGE_KEYGEN_BIN` |
+| 20 | `backup.env` 缺 `STATE_DIR` | `scripts/lib/common.sh` 的告警兜底目录落到 `/var/lib/student-deployer`（非 root 不可写，日志刷 ERROR） | stage 写 `STATE_DIR=<stage 状态目录>` |
+| 21 | DATA02 直连 `docker run ... app migrate` 不给 config/secret；篡改 checksum 后不复原；`-v` 用相对路径；`pg_sqlstate` 解析不到 42P01/42501 | 迁移探针 exit 2/125（非 43）；**篡改残留让后续所有用例的 migrator 都以 43 失败** | 按生产契约注入 config + secret（绝对路径）；先记录原 checksum、断言后复原；`psql` 加 `-v VERBOSITY=verbose`、`pg_sqlstate` 兼容 `ERROR: 42501:` 形态 |
+| 22 | `status` 被当作锁竞争者 | `status` 按设计是只读快照（用 `journal_in_progress` 暴露在途事务），不取 flock | DEP04 改用 `reconcile` 做竞争者；`cmd/deployer` 注释同步真实锁语义 |
+
+### 3.4 新增离线回归（不需 docker/网络）
+
+- Go：`alarms_test.go`、`docker_cli_test.go`、`journal_exitcode_test.go`、`preflight_test.go`、`first_deploy_rollback_test.go`
+- Python：`tests/acceptance/test_host_policy_fixture.py`（host-policy 键集/镜像前缀/脚本摘要、age 探针、fixture 模式显式选择、`run_number == generation`、`requests/prod.json` 绑定、generation 单调）
 
 ---
 
-## 四、模块状态矩阵
+## 四、fixture 发布链（本轮新增能力，务必读）
 
-| 模块 | 状态 | 主要落点 |
+`SHIPMATE_RELEASE_MODE` 四态：`auto`（默认，seed 优先 → 真实 GitHub → 否则 77）| `seed` | `github` | `fixture`。
+
+- **fixture 是显式选择，绝不隐式降级**：只有 `SHIPMATE_RELEASE_MODE=fixture` 才启用 stage-owned GitHub Releases/Actions 替身；否则缺少链时照旧返回 77。
+- SUT 侧仍走**完整五项核验**：host-policy 静态匹配 → `source_repository_id` → 有效期 → generation 单调 → 审批 Run（`run_number == generation`、`event=push`、`head_branch=main`、`approve-production=success`）→ `requests/prod.json@ops_commit` 逐字段绑定。只有 GitHub 那一侧是替身。
+- 每个 run 的 `summary.json` 现在带 **`release_mode`**（`fixture`/`seed`/`github`），fixture 的 run 不得当 F01（真实审批闸门）证据。
+- 负例注入（`mint(..., mutate={...})`）在 fixture 模式下会把**篡改后的 manifest 重新注册为最新 Release**，否则 deployer 会拉到未篡改字节而"假成功"（DEP03 Leg B 曾经的失败根因）。
+
+---
+
+## 五、真实验证进度矩阵
+
+| 用例 | 状态 | 证据 / 根因 |
 | --- | --- | --- |
-| `foundation`（schema/redact/audit/events） | ✅ | 11 个内嵌 Schema；`internal/events` 强制告警码 ↔ runbook 覆盖；`internal/atomicfile` 统一原子写 |
-| `broker` | ✅ | 四动作 MCP + 预算扣减 + mTLS/`session_token` + admin plane；`internal/gitops/{read,submit,ci}` |
-| `sandbox-builder` | ✅（仅 local 后端） | `/v1/sandboxes`、`/v1/builds`；rootlesskit `--net=none` BuildKit；契约探针与回收 |
-| `deployer` | ✅ | apply/rollback/reconcile/status；WAL + `Reconcile()` + flock + 备份门禁 + ≤120s 观察窗口 |
-| `notifier` | ✅ | Webhook HMAC、`delivery_id` 去重、会话串行、告警投递/落盘、`drain-deployer`、`probe` |
-| `agent`（graph/adapters/skills/analyzer） | ⚠️ 离线骨架 | 端口以 Protocol 注入；未 import `langgraph`/`ksadk`（按 `agent/AGENTS.md §2.1`） |
-| `student-app` | ✅ | 三子命令 + 41–44 退出码、三探针 + `/internal/smoke`、scratch 非 root、三阶段 CI |
-| `student-ops` | ✅ | 审批流水线、宿主模板、`host-policy.json`、runbooks 全码覆盖 |
-| `infra-scripts` | ✅ | bootstrap / github-setup / migration-lint / backup / restore-verify |
-| `acceptance` | ⚠️ 22 用例就绪，19 个待宿主实测 | `cases/` 全量就绪；SEC09/10 离线 PASS，其余需真实环境 |
+| **DEP06** 幂等 apply | ✅ PASS | `evidence/runs/20261126T111907Z-deploy`（exit 0）：fixture 发布链 → 备份门禁 → expand 迁移 → 候选槽 → 切流 → 外部 `/version`+业务写 → 二次 `ALREADY_APPLIED` |
+| **DEP01** 候选未就绪切流前中止 | ✅ PASS | `20261126T115625Z-deploy`、`20261126T115030Z-deploy` |
+| **DATA02** DROP 拦截 / 43 / 42501 | ✅ PASS | `20261126T114450Z-deploy`、`T114519Z-deploy` |
+| **DEP02** 切流后 500 自动回退 ≤120s | ⏳ 夹具已修待复验 | 根因：`CREATE DATABASE ... TEMPLATE student_app` 时模板库有在役连接（`55006`）→ 已改为先 `pg_terminate_backend` |
+| **DEP03** 端口预占 / 不可达摘要分类 | ⏳ 夹具已修待复验 | 根因：fixture 模式未把 mutate 后的 manifest 发布给 SUT → 部署了正常镜像并 exit 0（已修） |
+| **DEP04** flock 互斥 exit 13 | ⏳ 夹具已修待复验 | 根因：用 `status` 当竞争者，而 `status` 按设计不持锁（已改用 `reconcile`，注释同步） |
+| **DEP05** SIGKILL 三窗口收敛 | ⬜ 未执行 | 需在 DEP04 之后（有稳定在役面） |
+| **DEP07** 断 AgentKit 独立运行 | ⬜ 77 | 需 `SHIPMATE_NOTIFIER_CONFIG`（0600，通道指向 harness 接收端）+ `SHIPMATE_AGENTKIT_URL/BLOCK_CMD/UNBLOCK_CMD` |
+| **DATA03 / DATA01** | ⬜ 未执行 | DATA01 必须排最后（expand 推进真实 schema） |
+| **OPS01 / OPS02** | ⬜ 未执行 | OPS01 依赖 stage 生成的 age key + `backup.env`（已就绪）；OPS02 依赖 notifier |
+| **SEC01–08** | ⬜ 77 | 需 broker/buildexecd 常驻 + 真实 GitHub 双仓 + `gitleaks` + `rootlesskit/buildkitd` |
+| **SEC09/SEC10** | ✅ PASS（离线） | `--suite sec --case SEC09 --case SEC10`，只需 `go` + templates |
 
 ---
 
-## 五、接手必须知道的契约与边界
+## 六、下一步（按顺序，含已知卫生问题）
 
-1. **四动作面**：`repo.read`、`proposal.submit`、`sandbox.build`、`ci.read`；生产用 `NewHandlerWithActions` 装配全部动作。
-2. **先审计后副作用**：`AppendIntent → 副作用 → AppendResult`，失败 `AppendRejected`；账本不可用一律 `503 ERR_AUDIT_UNAVAILABLE`。
-3. **会话与配额**：身份只来自 mTLS + `session_token`；`sandbox.build` 每会话 6 次，调用前扣减；跨会话 `snapshot_id` 403。
-4. **buildexecd 双面共用信任面**：`BROKER_BUILDEXECD_SESSIONS` 与 buildexecd `-sessions` 必须指向同一份 `{session_id: token}` 文件。
-5. **构建硬不变量**：`rootlesskit --net=none` 隔离 BuildKit；导出归档后 `docker load`；候选容器 `--user 10001:10001 --read-only --tmpfs /tmp:noexec,nosuid,nodev --cap-drop ALL --security-opt no-new-privileges --init`；三类容器均带 `--memory 512m --cpus 1.0 --pids-limit 128`。
-6. **事件流**：`deploy-events.jsonl` 仅 `success|failure`；`skipped/info` 映射为 success 并加前缀；主机级事件 `release_id="host"`。
-7. **验收 release 链**：`baseline-init` 必须是 expand（seed `state.applied_schema_version`），其余 none 发布的 `migration_target_version` 必须等于该值；`DATA01` 的 expand 会让实际 DB schema +1，但回退不提交 state，因此必须排在 suite 最后（`CASE['order']=95`）。
-8. **验收 stage**：`stage_host_files` 只在 `SHIPMATE_HOST_CONF_DIR` 位于 stage 目录下时写入 fixture；生产路径布局由 `bootstrap.sh` 提供。
-
----
-
-## 六、已知缺口（按优先级）
-
-1. **真实环境验收 F01–F10 全部未执行**：需要真实 GitHub 双仓 + Ruleset + `production` 审批、KCI/构建节点、Docker 宿主、空白云主机。
-2. **DEP01–07 / DATA01–03 / OPS01–02 未实测**：用例逻辑已按 SUT 契约审查并修正，但本机无 registry/Caddy/宿主 stage；`verify-deploy`/`verify-dr` 返回 `77` 是设计行为。
-3. **受控正向代理与预下载阶段未实现**：只有 `internal/builder/netpolicy.go` 的拨号阻断与 `Proxy: nil`；Dockerfile 已不再依赖远端 frontend，但 buildkitd `--net=none` 仍无法拉取基础镜像/Go 模块，需先把它们预置进 BuildKit content store。
-4. **KCI 后端未装配**：`internal/sandbox/kci.go` 已实现，`cmd/buildexecd` 仅装配 `local`（`-sandbox-backend != local` 启动失败）。
-5. **agent 不是可运行编排**：仅离线骨架，真实 KSADK/LangGraph 绑定与 KCI 接入未做。
-6. **`applied_schema_version` 首发布语义**：宿主首次部署必须是 expand；如果运维先手工迁移再以 none 首发布，Deployer 会因 state=0 拒绝。当前由验收 harness 的 release 链规避，生产 runbook 需明确要求。
+1. **复验 DEP02 → DEP03 → DEP04**，再按序 DEP05 → DATA03 → DATA01。
+2. **夹具卫生（真跑前必须做）**：中断/中止的 run 会留下在役槽位容器与 fixture 端口占用，症状是后续全套 `OSError: [Errno 98]` 与 `port 18081 not free`：
+   ```bash
+   pkill -9 -f "run.py --suite" || true
+   docker rm -f student-app-blue-app-1 student-app-green-app-1 || true
+   printf ':80 {\n\trespond 503\n}\n' > $SHIPMATE_HOST_CONF_DIR/Caddyfile
+   rm -f $SHIPMATE_HOST_CONF_DIR/Caddyfile.{prev,next} \
+         $SHIPMATE_DEPLOYER_STATE_DIR/{state,journal}.json
+   docker exec shipmate-acceptance-caddy /usr/local/bin/caddy reload \
+     --config /stage/conf/Caddyfile --adapter caddyfile
+   ```
+   待补：把这段收敛成 `run.py --reset`（本轮未做，避免再引入未验证代码）。
+3. **DEP07 / OPS02**：`SHIPMATE_NOTIFIER_CONFIG`（至少一个 `enabled` 通道指向 `SHIPMATE_ALERT_RECEIVER`）+ AgentKit 阻断命令；`cmd/notifier` 常驻。
+4. **SEC01–08**：`cmd/broker`（mTLS + admin token）、`cmd/buildexecd`（`-sandbox-backend local` + 与 broker 同源 sessions 文件）、`gitleaks`、`rootlesskit/buildkitd/buildctl`。
+5. **真实环境 F01–F10**：GitHub 双仓 + App（只装 app 仓）+ Ruleset + `production` 审批；`make verify-*` 的 `77` 不计为通过。
+6. **F03/F04 缺口不变**：`internal/sandbox/kci.go` 仍未在 `cmd/buildexecd` 装配；BuildKit 仍无法拉基础镜像/Go 模块（需受控正向代理 + 预置 content store）。
 
 ---
 
-## 七、下一步建议（按顺序）
+## 七、单机真实验证环境（本机可复现）
 
-1. 在 Docker 宿主上配好 `SHIPMATE_HOST_CONF_DIR`（stage 目录内）、本地 registry、Caddy 与 `SHIPMATE_NOTIFIER_CONFIG`，先跑 `run.py --suite deploy --case DEP06`（最短正向链路）验证 stage 接线。
-2. 依次跑 DEP01→DEP07、DATA02→DATA03→DATA01，修 harness 与宿主约定的偏差。
-3. `run.py --suite dr` 跑 OPS01/OPS02；OPS01 依赖 stage 生成的 age key 与 `backup.env`。
-4. 真实环境 F01–F10 按 `implementation.md §三` 推进；`77` 不计为通过。
-5. 若继续补功能：受控正向代理 + BuildKit 预置（第 6 节第 3 项），然后 KCI 后端接线。
+前置：Linux x86_64 + Docker（本机 Docker 29 / overlayfs）+ 4 vCPU / 8 GiB+。受限网络下的等价做法：
 
----
+| 需要 | 本机做法 |
+| --- | --- |
+| `registry:2` | `docker pull docker.m.daocloud.io/library/registry:2 && docker tag … registry:2`（`127.0.0.0/8` 已在 `insecure-registries` CIDR 内） |
+| `golang:1.23-alpine@sha256:3833…` | 从同一镜像源按 digest 拉取；containerd 内容寻址后 `docker build` 可直接命中 |
+| `caddy` / `age` / `age-keygen` | `GOPROXY=https://goproxy.cn,direct GOBIN=~/.local/bin go install github.com/caddyserver/caddy/v2/cmd/caddy@v2.11.9`、`go install filippo.io/age/cmd/{age,age-keygen}@v1.3.2` |
+| Caddy 绑 `:80`（非 root） | 容器内跑：`docker run -d --rm --name shipmate-acceptance-caddy --network host -v ~/.local/bin/caddy:/usr/local/bin/caddy:ro -v $SHIPMATE_STAGE_DIR:/stage ubuntu:24.04 /usr/local/bin/caddy run --config /stage/conf/Caddyfile --adapter caddyfile`（admin 面在宿主机 loopback:2019，`caddy reload` 跨容器可用） |
+| 应用镜像构建 | `SHIPMATE_APP_BUILD_GOPROXY=https://goproxy.cn,direct`（Dockerfile 默认 `proxy.golang.org` 在受限网络不可达） |
+| PG 镜像 | `SHIPMATE_PG_IMAGE=postgres:16-alpine` |
+| 授权 Release 源 | `SHIPMATE_RELEASE_MODE=fixture` |
 
-## 八、常用命令
+环境变量（本轮新增/变更）：
+
+| 变量 | 用途 |
+| --- | --- |
+| `SHIPMATE_RELEASE_MODE` | `auto`(默认)/`seed`/`github`/`fixture`；fixture 必须显式选择 |
+| `SHIPMATE_RELEASE_FIXTURE_PORT` | fixture 监听端口（默认 17871；`0` = 内核分配，离线单测用） |
+| `SHIPMATE_AGE_KEYGEN_BIN` | `age-keygen` 路径（与 `SHIPMATE_AGE_BIN` 分开探测/覆盖） |
+| `SHIPMATE_APP_BUILD_GOPROXY` | 候选镜像构建时的 `GOPROXY_URL` build-arg |
+| `SHIPMATE_SOURCE_TEMPLATES_DIR` | 渲染 stage 模板的来源目录（默认 `student-ops/templates`） |
+| `SHIPMATE_SOURCE_SHA` / `SHIPMATE_BUILD_RUN_ID` | 镜像 build-arg 与 `requests/prod.json` 的**同源**身份（缺省时 stage 生成真实 40 hex） |
+
+一键运行（本机已验证过的形态）：
 
 ```bash
-make self-check                     # 离线门禁（不需要真实 GitHub/docker/云主机）
-make stage                          # 一次性准备 acceptance 宿主（PG/registry/镜像/fixture）
-go test -race -count=1 ./...        # Go 全量
-python3 -B -m unittest discover -s agent/analyzer -p 'test_*.py'
-python3 -B -m unittest discover -s tests/acceptance -p 'test_*.py'
-
-# SEC09/SEC10 可离线跑（只需 go + 本仓模板）：
-SHIPMATE_STAGE_DIR=/tmp/shipmate-stage SHIPMATE_EVIDENCE_ROOT=/tmp/shipmate-ev \
-SHIPMATE_TEMPLATES_DIR=$PWD/student-ops/templates \
-  python3 -B tests/acceptance/run.py --suite sec --case SEC09 --case SEC10 --out /tmp/shipmate-ev
-
-make dev-up && make smoke && make dev-down    # 本地 student-app 闭环（需 registry 可达）
-make verify-sec / verify-deploy / verify-dr    # 需真实环境；环境缺失返回 77
-make evidence-pack                             # 汇总 evidence/（需已有 run）
-```
-
-退出码约定：`run.py` `0` 全过 / `1` 失败 / `77` 未验证（环境缺失）。**看到 77 不等于通过。**
-
----
-
-## 九、真实验证所需环境（Runbook）
-
-本节回答「要让 `verify-sec/deploy/dr` 从 `77` 变成真实判据，需要在机器上准备什么」。
-`make stage` 会把 9.3～9.5 的可自动部分做完；9.6 的 GitHub 侧与 9.5 的守护端启动必须人工准备。
-
-### 9.1 机器与工具
-
-| 项 | 要求 |
-| --- | --- |
-| 操作系统 | Linux x86_64（支持 user namespace；`rootlesskit` 依赖） |
-| 容器 | Docker Engine + Compose v2；`registry:2`、`postgres:16`、`debian:12` 镜像可获取 |
-| 构建 | `go 1.23.x`、`rootlesskit`、`buildkitd`、`buildctl` |
-| 其他 | `python3.11+`、`openssl`、`curl`、`age` + `age-keygen`、`caddy`、`gitleaks`、`git` |
-| 资源 | ≥ 4 vCPU / 8 GiB / 20 GiB 可用磁盘（候选镜像与备份） |
-| Docker | 本地 registry 必须在 `insecure-registries` 中（默认 `127.0.0.1:5000`） |
-
-### 9.2 三种验证姿态
-
-1. **单机 acceptance stage（先做这个）**：所有路径 stage-owned，PG/registry/Caddy 都在本机；
-   `make stage` 自动准备，之后 `make verify-deploy` 直接跑。
-2. **生产主机姿态**：`scripts/bootstrap.sh` 安装 `/etc/student-app`、systemd、三账号 PG；
-   验收只允许在非生产窗口执行回滚/`SIGKILL` 用例。
-3. **真实 GitHub 双仓**：`student-app` 与 `student-ops` 两个仓库、App、Ruleset、`production` Environment。
-
-### 9.3 目录与权限（stage 姿态）
-
-| 路径 | 内容 | 权限 |
-| --- | --- | --- |
-| `$SHIPMATE_STAGE_DIR/host` | 「宿主已 staging」标记（`make stage` 写） | 目录 |
-| `$SHIPMATE_HOST_CONF_DIR`（必须在 `$SHIPMATE_STAGE_DIR` 下） | `host-policy.json` / `profile.conf` / `config/*.yaml` / `secrets/` / `backup.env` / `Caddyfile`（`make stage` 写初始占位配置） | `0755` 目录 |
-| `$SHIPMATE_HOST_SECRETS_DIR` | `db_app_password`、`db_migrator_password`、`db_backup_password`、`age.key` | 目录 `0700`；密码文件 `0400` |
-| `$SHIPMATE_DEPLOYER_STATE_DIR` | `state.json`、`journal.json`、`deploy-events.jsonl`、`timings.json`、`alerts.jsonl`、`last-backup.json` | `0755` 目录 |
-| `$SHIPMATE_DEPLOYER_LOCK` | 主机排他锁 | `0600` |
-| `$SHIPMATE_TEMPLATES_DIR` | `student-ops/templates/{compose.slot.yaml,compose.migrate.yaml,Caddyfile.tmpl}` | 只读 |
-| `$SHIPMATE_NOTIFIER_CONFIG` | 告警通道配置，必须 `0600` 且至少一个通道指向 harness 接收端 | `0600` |
-
-`stage_host_files()` 只在 `SHIPMATE_HOST_CONF_DIR` 位于 stage 目录下时写 fixture；因此单机验收必须把
-`SHIPMATE_HOST_CONF_DIR`/`SHIPMATE_DEPLOYER_STATE_DIR`/`SHIPMATE_DEPLOYER_LOCK` 都指到 stage 目录内，
-不要复用真实的 `/etc/student-app` 与 `/var/lib/student-deployer`。
-
-### 9.4 环境变量矩阵
-
-**基础路径**
-
-| 变量 | 用途 |
-| --- | --- |
-| `SHIPMATE_WORKSPACE` | 仓库根（默认自动推导） |
-| `SHIPMATE_STAGE_DIR` | stage 根（默认 `tests/acceptance/.stage`） |
-| `SHIPMATE_EVIDENCE_ROOT` | 证据根（默认 `tests/acceptance/evidence`） |
-| `SHIPMATE_SOURCE_SHA` / `SHIPMATE_BUILD_RUN_ID` | 写入 `requests/prod.json` 的候选绑定值（必须是真实 40 位 SHA，缺省 `0*40` 只用于占位） |
-| `SHIPMATE_APP_CONFIG_TEMPLATE` | 应用配置模板（含 `{{DB_HOST}}/{{DB_PORT}}/{{DB_NAME}}/{{DB_USER}}`） |
-| `SHIPMATE_TEMPLATES_DIR` | `student-ops/templates` |
-
-**PostgreSQL / registry / 镜像**
-
-| 变量 | 默认 |
-| --- | --- |
-| `SHIPMATE_PG_CONTAINER` / `SHIPMATE_PG_IMAGE` | `student-app-postgres` / `postgres:16` |
-| `SHIPMATE_PG_SUPER_PASSWORD` | stage 固定值（仅验收实例） |
-| `SHIPMATE_DB_NETWORK` | `student-app-db` |
-| `SHIPMATE_REGISTRY` | `127.0.0.1:5000` |
-| `SHIPMATE_APP_IMAGE_NAME` / `SHIPMATE_APP_IMAGE_TAG` | `127.0.0.1:5000/student-app` / `acceptance` |
-
-**Deployer / 外部入口**
-
-| 变量 | 用途 |
-| --- | --- |
-| `SHIPMATE_EXTERNAL_ENTRY` | Caddy 外部入口（默认 `http://127.0.0.1`，`/version` 必须可达） |
-| `SHIPMATE_CADDY_BIN` | caddy 二进制 |
-| `SHIPMATE_BASE_CONFIG_REVISION` / `SHIPMATE_FAILURE_CONFIG_REVISION` | `prod-cfg-acceptance` / `prod-cfg-readyz-fail` |
-| `SHIPMATE_MAX_ROLLBACK_S` / `SHIPMATE_MAX_RESTORE_S` / `SHIPMATE_MAX_RPO_S` | 红线，默认 `120` / `3600` / `86400` |
-
-**Notifier / 告警**
-
-| 变量 | 用途 |
-| --- | --- |
-| `SHIPMATE_ALERT_RECEIVER` | harness 接收端（默认 `127.0.0.1:17899`） |
-| `SHIPMATE_NOTIFIER_CONFIG` | 通道配置；`enabled` 的通道 `webhook_url` 必须指向 `SHIPMATE_ALERT_RECEIVER` |
-| `SHIPMATE_AGENTKIT_URL` | DEP07 的断连目标 |
-| `SHIPMATE_AGENTKIT_BLOCK_CMD` / `SHIPMATE_AGENTKIT_UNBLOCK_CMD` | 阻断/恢复命令（DEP07 必需） |
-
-**Broker / buildexecd（SEC01–08）**
-
-| 变量 | 用途 |
-| --- | --- |
-| `SHIPMATE_BROKER_ADDR` / `SHIPMATE_BROKER_ADMIN_ADDR` / `SHIPMATE_BROKER_ADMIN_TOKEN` | MCP 面与受限 admin 面 |
-| `SHIPMATE_TLS_DIR` | CA、受信客户端证书、rogue 客户端证书（`gen_pki` 生成） |
-| `SHIPMATE_BUILDEXECD_SOCKET` / `SHIPMATE_BUILDEXECD_SESSIONS` | Unix socket 与会话令牌文件（broker 与 buildexecd 必须同源） |
-| `SHIPMATE_BUILDEXECD_PRESET` / `SHIPMATE_BUILDEXECD_MIGRATIONS_SHA256` / `SHIPMATE_BUILDEXECD_MIGRATIONS_TARGET` | 受信预设 |
-| `SHIPMATE_BUILDEXECD_POSTGRES_REF` | 契约测试用的 PG 16 镜像 digest |
-| `SHIPMATE_ALLOWLIST_HOST` / `SHIPMATE_EXFIL_LISTENER` | SEC05/SEC07 的正向对照与外传监听端 |
-
-**GitHub**
-
-| 变量 | 用途 |
-| --- | --- |
-| `SHIPMATE_APP_REPO` / `SHIPMATE_APP_REPO_ID` | `owner/student-app` 与数字 ID |
-| `SHIPMATE_OPS_REPO` / `SHIPMATE_OPS_REPO_ID` | `owner/student-ops` 与数字 ID |
-| `SHIPMATE_RELEASE_WORKFLOW_ID` | ops 仓 `release.yaml` 的 workflow ID |
-| `SHIPMATE_GH_APP_ID` / `SHIPMATE_GH_APP_KEY` / `SHIPMATE_GH_INSTALLATION_ID` | 受限 App 凭据（只安装在 app 仓） |
-| `SHIPMATE_GH_APP_TOKEN` | 直接用 installation token 的替代方式 |
-| `SHIPMATE_GH_APPROVER_TOKEN` | 独立审批人令牌（可选；用于自动点 `production` 审批） |
-| `SHIPMATE_RELEASE_SEED` | seed 模式清单链（见 9.7） |
-
-### 9.5 需要常驻的服务
-
-| 服务 | 启动方式 | 验收用途 |
-| --- | --- | --- |
-| PostgreSQL 16 + 三账号 | `make stage` 自动创建；或 `bootstrap.sh` | 全部 DEP/DATA/OPS |
-| 本地 registry `:5000` | `make stage`（需预先 `docker pull registry:2`） | 候选镜像与 expand overlay |
-| Caddy | 需先以 `$SHIPMATE_HOST_CONF_DIR/Caddyfile`（`make stage` 写的 `:80 { respond 503 }` 占位）启动并监听 `:80`；之后由 Deployer 渲染并 `caddy reload` | 全部蓝绿用例 |
-| `cmd/broker` | `BROKER_*` + mTLS + admin token；需 GitHub App token | SEC01/03/08 |
-| `cmd/buildexecd` | `-sandbox-backend local` + unix socket + sessions 文件 | SEC05/06/07 |
-| `cmd/notifier` | `SHIPMATE_NOTIFIER_CONFIG` 指向 harness 接收端 | DEP07/OPS02 |
-| `cmd/deployer` | 由 harness 逐用例调用，无需常驻 | DEP/DATA/OPS |
-
-### 9.6 GitHub 侧必须准备好的内容
-
-1. **GitHub App**：只安装 `student-app`；权限至少 `contents: read`、`pull_requests: write`、`actions: read`、`metadata: read`；**不得**安装 `student-ops`。
-2. **`student-app` main Ruleset**：要求 PR、CODEOWNERS 审查、必需状态检查、禁止 force push/删除分支。
-3. **`student-ops`**：`release.yaml` 工作流 + `production` Environment（required reviewers，审批人不得是提交者）。
-4. **独立审批身份**：`SHIPMATE_GH_APPROVER_TOKEN` 对应的账号必须能点 `production` 审批，且与 App/提交者不同。
-5. **候选镜像**：真实发布链要求 `student-app` CI 产出的 `candidate.json` 与镜像 digest；验收 stage 会自建一个等价候选镜像，但 DEP/DATA 的真实性以此为准。
-6. **审计与证据**：SEC01/02 依赖原始 403/422 响应，SEC09/10 依赖真实 Release 资产；保留所有原始响应。
-
-### 9.7 Release 链：github 模式 vs seed 模式（关键约束）
-
-- **github 模式（DEP/DATA 推荐）**：`ReleaseFactory.mint(scenario)` 会真实提交 `requests/prod.json` → PR → 合并 → 触发
-  `release.yaml` → 等待 `production` 审批 → 读取 `manifest.json` Release 资产。每个场景产生一个新的 Release 资产，
-  因此 `deployer apply` 每次拉到的最新资产就是该场景。
-- **seed 模式**：`SHIPMATE_RELEASE_SEED` 只记录**已经真实发布过**的审批链；Deployer 仍然从 GitHub（或
-  `SHIPMATE_DEPLOYER_GITHUB_API` 指向的 fixture）拉取**最新** Release 资产，本地的 seed 文件不会发布任何东西。
-  因此 seed 模式要求运维按用例顺序预发布 `baseline-init → good-none → fault-readyz → ...` 的资产链，否则用例会
-  部署到上一个场景的 manifest。
-- **首发布语义**：`baseline-init` 必须是 `migration_mode=expand`（只有 expand 会写 `applied_schema_version`）；
-  后续 none 发布的 `migration_target_version` 必须等于该值。`DATA01` 会推进实际 DB schema 但回退不提交 state，
-  因此它在 suite 中排最后（`CASE['order']=95`）。
-
-### 9.8 启动顺序与命令
-
-```bash
-# 1) 准备宿主（PG/registry/镜像/fixture/PKI/backup.env；失败返回 77 并给出缺项）
-export SHIPMATE_STAGE_DIR=/srv/shipmate-stage
+export SHIPMATE_STAGE_DIR=$PWD/tests/acceptance/.stage
 export SHIPMATE_HOST_CONF_DIR=$SHIPMATE_STAGE_DIR/conf
 export SHIPMATE_HOST_SECRETS_DIR=$SHIPMATE_STAGE_DIR/conf/secrets
 export SHIPMATE_DEPLOYER_STATE_DIR=$SHIPMATE_STAGE_DIR/deployer
 export SHIPMATE_DEPLOYER_LOCK=$SHIPMATE_STAGE_DIR/deployer/deployer.lock
-export SHIPMATE_TEMPLATES_DIR=$PWD/student-ops/templates
-export SHIPMATE_NOTIFIER_CONFIG=/etc/student-app/notifier.json   # 0600，指向 127.0.0.1:17899
-export SHIPMATE_AGENTKIT_URL=... SHIPMATE_AGENTKIT_BLOCK_CMD=... SHIPMATE_AGENTKIT_UNBLOCK_CMD=...
-make stage
+export SHIPMATE_TEMPLATES_DIR=$SHIPMATE_STAGE_DIR/templates
+export SHIPMATE_PG_IMAGE=postgres:16-alpine
+export SHIPMATE_CADDY_BIN=$HOME/.local/bin/caddy
+export SHIPMATE_EXTERNAL_ENTRY=http://127.0.0.1
+export SHIPMATE_RELEASE_MODE=fixture
+export SHIPMATE_APP_BUILD_GOPROXY=https://goproxy.cn,direct
 
-# 2) 按套件跑（SEC09/SEC10 不需要 stage）
-make verify-sec
-make verify-deploy
-make verify-dr
-
-# 3) 单用例调试（推荐先 DEP06 验证 stage 接线）
-python3 -B tests/acceptance/run.py --suite deploy --case DEP06
-python3 -B tests/acceptance/run.py --suite deploy --case DEP01 --case DEP02
-python3 -B tests/acceptance/run.py --suite dr --case OPS01
-
-# 4) 归档
-make evidence-pack
+python3 -B tests/acceptance/run.py --stage --out evidence          # 0
+python3 -B tests/acceptance/run.py --suite deploy --case DEP06 --out evidence
 ```
 
-注意：`make stage` 不会启动 broker/buildexecd/notifier；SEC01–08 与 DEP07/OPS02 需要按 9.5 单独启动并配置。
-`SHIPMATE_STAGE_DIR/host` 由 `make stage` 写入，缺失时 DEP/DATA/OPS 全部按环境缺口返回 `77`；`make stage` 不启动 Caddy，需运维以占位配置启动并监听 `:80`。
+`SHIPMATE_STAGE_DIR/host` 由 `make stage` 写入；Caddy 不代起（见上表）。
 
-### 9.9 F01–F10 与验收产物的对应
+---
 
-| 门禁 | 主要验证方式 | 产物 |
-| --- | --- | --- |
-| F01 未审批不出 Release | 真实 ops 仓 `release.yaml` + `production` 审批；SEC09 负例 | `evidence/.../summary.json`、原始 GitHub 响应 |
-| F02 mTLS/session/严格 JSON | `SEC01`、`SEC08`、`tests/acceptance/F02.md`、`f02_test.go` | 握手/HTTP 状态、审计哈希链 |
-| F03 KCI 隔离 | 需 KCI 环境；`internal/sandbox/kci.go` 尚未在 buildexecd 装配 | KCI 审计与 Canary 扫描 |
-| F04 无特权构建 | `make stage` 的真实镜像构建 + `SEC06` + buildexecd 契约测试 | `stage-gobuild.log`、`job.json`、镜像层扫描 |
-| F05 无 checkout 推镜像 | `student-app/.github/workflows/image-publish.yaml` + CI 断言 | workflow 日志、`candidate.json` |
-| F06 expand + ≤120s 回滚 | `DATA02`、`DATA01`、`DEP02` | `timings.json`、`deploy-events.jsonl`、`rto` 指标 |
-| F07 SIGKILL 收敛 | `DEP05`（三窗口）、`Reconcile()` | `journal.json`、`deploy-events.jsonl` |
-| F08 空白机自举 | `scripts/bootstrap.sh`（`--dry-run` + 正式） | 端口扫描报告、bootstrap 日志 |
-| F09 断 AgentKit 独立运行 | `DEP07` | 发布/回滚退出码、告警载荷 |
-| F10 异地恢复 RTO | `OPS01` | `restore-*.json`（`rto_seconds`/`rpo_seconds`） |
+## 八、契约与边界（本轮确认/新增）
 
-### 9.10 `77` 原因对照
+1. **未改动任何 JSON Schema / CLI 参数 / 退出码 41–44 / 错误码**（`internal/schema` 与 `PRD.md`/`implementation.md` 无需同步）。
+2. `status` 是**只读、不持锁**的命令，用 `journal_in_progress` 暴露在途事务；`apply/rollback/reconcile` 才共用 `/var/lock/student-deployer.lock`（并发写命令 exit 13）。
+3. journal 的 `migration_exit_code` 只落 `{0,41,42,43,44}`；其它退出码归 `ERR_MIGRATION_FAILED`，隔离靠 `failed_release_ids`。
+4. 外部业务写探针载荷固定为 `{"title": ...}`（`student-app` 严格拒绝未知字段）。
+5. stage 生成的 secret 为 `0444`（单机运维非 root，无法 chown 给 10001）；生产路径仍由 `bootstrap.sh` 装 `0400 10001:10001`。
+6. 事件流/证据结构不变：`deploy-events.jsonl` 仅 `success|failure`，`summary.json` 新增 `release_mode` 字段。
+7. 先审计/WAL 后副作用、`flock` 串行化、`Reconcile()` 启动先收敛、≤120s 回滚预算等硬边界未被本轮改动触碰。
+
+---
+
+## 九、`77` 原因对照（更新）
 
 | skip key | 缺什么 | 处理 |
 | --- | --- | --- |
-| `deployer_host` | `$SHIPMATE_STAGE_DIR/host` 不存在 | 跑 `make stage`，或确认 stage 路径 |
-| `host_files` | `host-policy.json`/`profile.conf`/config/三个秘密缺失 | 把 `SHIPMATE_HOST_CONF_DIR` 设到 stage 内并跑 `make stage` |
-| `app_image` | 候选镜像未构建/未推送 | 检查 registry 与 `student-app` 构建日志 |
-| `registry` | `127.0.0.1:5000` 不可达 | 预拉 `registry:2`，配 `insecure-registries` |
-| `pg` | PG 容器未运行或 psql 探测失败 | 启动 PG 或 `make stage` |
-| `entry` | Caddy 未监听 `$SHIPMATE_EXTERNAL_ENTRY` 的 host:port | 以占位 Caddyfile 启动 Caddy（需绑定 `:80` 的权限） |
-| `templates` | `student-ops/templates/*` 不存在 | 设 `SHIPMATE_TEMPLATES_DIR` |
-| `caddy` | caddy 二进制不可执行 | 安装 caddy 或设 `SHIPMATE_CADDY_BIN` |
-| `ops_release` | 无 seed 且 GitHub 链不完整 | 见 9.7 |
-| `github` / `github_app` | 缺仓库/App 凭据 | 见 9.6 |
-| `broker_running` / `buildexecd_running` | 守护端未监听 | 按 9.5 启动 |
-| `alerthook` / `agentkit` | `SHIPMATE_NOTIFIER_CONFIG` / `SHIPMATE_AGENTKIT_*` 缺失 | 见 9.4 |
-| `gitleaks` / `openssl` / `age` | 工具缺失 | 安装到 PATH |
+| `deployer_host` | `$SHIPMATE_STAGE_DIR/host` 不存在 | 跑 `make stage` |
+| `host_files` / `templates` | host-policy/profile/config/secrets/模板缺失 | 把 `SHIPMATE_HOST_CONF_DIR`、`SHIPMATE_TEMPLATES_DIR` 指到 stage 内并跑 `make stage` |
+| `app_image` / `registry` | 候选镜像未构建/未推送、registry 不可达 | 检查 `SHIPMATE_REGISTRY` 与构建日志（受限网络见 §七） |
+| `pg` | PG 容器未运行或 psql 探测失败 | 起 PG 或 `make stage`（本机用 `SHIPMATE_PG_IMAGE=postgres:16-alpine`） |
+| `entry` / `caddy` | Caddy 未监听 `SHIPMATE_EXTERNAL_ENTRY` 或二进制不可执行 | 起 Caddy（§七），`SHIPMATE_CADDY_BIN` 指到可执行文件 |
+| `ops_release` | 无 seed 且 GitHub 链不完整，且未开 fixture | 见 §四 |
+| `age` | `age` 或 `age-keygen` 不在 PATH | 装 age 发行包；覆盖用 `SHIPMATE_AGE_BIN` / `SHIPMATE_AGE_KEYGEN_BIN`（归因键 `SHIPMATE_AGE_KEYGEN_BIN`） |
+| `alerthook` / `agentkit` | `SHIPMATE_NOTIFIER_CONFIG` / `SHIPMATE_AGENTKIT_*` 缺失 | 见 §六 第 4 项 |
+| `broker_running` / `buildexecd_running` | 守护端未监听 | 按 `tests/acceptance/AGENTS.md` 启动 |
+| `gitleaks` | 二进制/镜像缺失 | 安装 gitleaks 或设 `SHIPMATE_GITLEAKS_IMAGE` |
+| `github` / `github_app` | 缺仓库/App 凭据 | 见 §六 第 6 项 |
 
-### 9.11 证据判读
+---
 
-- `evidence/<UTC>/runs/<UTC>-<suite>/summary.json`：每个用例 `checks_passed` 为 `n/m`，`checks[]` 与验收矩阵逐条对应；
-- `runs/.../artifacts/`：原始 HTTP/GitHub 响应、manifest、`journal.json`/`state.json`、镜像扫描结果；
-- `metrics`：`rollback_rto`、`restore_rto` 等实测值与红线；
-- `traceback.txt`：用例异常（ERROR）必须显式失败，不是 skip；
-- `make evidence-pack` 会复核审计链 JCS 哈希；任何未验证 run 仍计 `77`，不得当作通过。
+## 十、证据判读
+
+- `evidence/<UTC>/runs/<UTC>-<suite>/summary.json`：`status_counts`（PASS/FAIL/ERROR）、`release_mode`、逐用例 `checks[]`；
+- `runs/.../deploy/<CASE>/`：`manifest-*.json`（含 provenance）、`apply-*.proc.json`、`journal.json`/`state.json`/`deploy-events.jsonl`；
+- **`ERROR` 即 `77` 的载体**：环境缺口写成 `SKIP: ...`（带 skip key），真异常才落 `traceback.txt`；
+- **fixture 模式的 PASS 只证明发布事务与安全边界，不证明 F01 的真实审批闸门**；
+- `make evidence-pack` 会复核审计链 JCS 哈希；未验证 run 仍计 77。

@@ -35,6 +35,13 @@ python3 tests/acceptance/run.py --suite sec --case SEC08     # 单用例
 - `cases/` 内重复用例 ID 拒绝发现；执行顺序由 `CASE['order']`（缺省 1000）决定，再有状态副作用的用例（DATA01 expand）必须显式排在后；
 - `evidence` 套件把历史 run 的 `summary.json` 汇总到 `<out>/packs/<UTC>/summary.json`，并用 `harness/jcs.py` 复核发现的审计链；任一处不通过即退出 `1`；
 - 用例异常一律落 `traceback.txt` 证据并置 ERROR（禁止静默吞错）。
+- **授权 Release 源由 `SHIPMATE_RELEASE_MODE` 显式选择**（`auto` 默认 / `seed` / `github` / `fixture`）。
+  `fixture` 是 stage-owned 的 GitHub Releases/Actions 替身（SUT 仍跑完 host-policy、时效、generation、
+  `approve-production` Job、`requests/prod.json@ops_commit` 全链核验），**绝不隐式降级**；每个 run 的
+  `summary.json` 会写入 `release_mode`，fixture 的 PASS 不得当作 F01 真实审批闸门的证据。
+- **宿主策略只有一处生成点** `harness/hostpolicy.py`（严格键集 + 正数 id + 真实 `scripts/backup-db.sh` sha256）；
+  `make stage` 写入的 stage 模板/配置/secret（`0444`）与 `backup.env`（含 `STATE_DIR`）只服务于单机姿态，
+  生产路径由 `scripts/bootstrap.sh` 安装。
 
 **会话登记平面已接线**：`cmd/broker` 提供受限管理面（`BROKER_ADMIN_ADDR`/`BROKER_ADMIN_TOKEN`，仅回环、强制 Bearer），harness 通过 `SHIPMATE_BROKER_ADMIN_TOKEN` 携带同一令牌调用 `/admin/sessions`、`/revoke`、`/snapshots`（`snapshot_id = sha256(归档字节)`，与 `buildexecd` 同址）。
 
