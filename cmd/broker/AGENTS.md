@@ -71,6 +71,9 @@
 | `BROKER_TOKEN_OUT` | ✅ | 签发的短期 `session_token` 原子输出文件（`0600`，调度方收取） |
 | `BROKER_AUDIT_SINK` | — | 审计链外部只读锚定端点（HTTPS） |
 | `BROKER_GITHUB_API_BASE` | — | GitHub API HTTPS 基址覆盖；仅用于离线回环验收夹具，生产不得设置 |
+| `BROKER_BUILDEXECD_ADDR` | — | `buildexecd` unix socket 路径；与 `BROKER_BUILDEXECD_SESSIONS` **必须同时配置或同时缺省**，只配其一即启动失败 |
+| `BROKER_BUILDEXECD_SESSIONS` | — | 与 `buildexecd` 共用的 `{session_id: token}` JSON 文件（每次请求现读，token ≥16 字节）；缺省时 `sandbox.build` 返回 `503 ERR_BUILDEXECD_UNAVAILABLE` |
+| `BROKER_CI_WORKFLOWS` | — | `ci.read` 允许的 workflow 文件名，逗号分隔，默认 `ci.yaml`；每项必须是单段 `*.yaml`/`*.yml` |
 
 验收命令：`go test -mod=readonly -race -count=1 ./cmd/broker/... ./internal/auth/ ./internal/gitops/`（真实子进程 + 回环 mTLS + 离线 GitHub 固件，覆盖握手拒绝、401/403、请求体覆盖与重复键 400、`repo.read` 成功与出口脱敏、缺配置退出、`SIGTERM` 退出码 0）。
 

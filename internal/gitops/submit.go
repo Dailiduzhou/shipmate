@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -68,10 +69,12 @@ type SubmitRequest struct {
 
 // SubmitResult 为受管分支与 PR 的最终状态。
 type SubmitResult struct {
-	Branch   string
-	HeadSHA  string
-	PRNumber int64
-	PRURL    string
+	Branch          string
+	HeadSHA         string
+	PreviousHeadSHA string
+	ParentSHA       string
+	PRNumber        int64
+	PRURL           string
 }
 
 // Submitter 经 GitHub Git Data API 全程在内存构造 Blob -> Tree -> Commit 并
@@ -81,31 +84,58 @@ type Submitter struct {
 	client *github.Client
 }
 
-// NewSubmitter 使用只读安装令牌之上的受控写传输构造提交器。
+// NewSubmitter 使用 student-app 受限安装令牌与受控写传输构造提交器。
 func NewSubmitter(owner, token string) (*Submitter, error) {
 	return newSubmitter(owner, token, http.DefaultTransport)
 }
 
 func newSubmitter(owner, token string, transport http.RoundTripper) (*Submitter, error) {
+	return newSubmitterWithBase(owner, token, "https://api.github.com", transport)
+}
+
+// NewSubmitterWithBase constructs a submitter for an offline HTTPS GitHub
+// fixture. Production wiring uses NewSubmitter, which fixes api.github.com.
+func NewSubmitterWithBase(owner, token, apiBase string, transport http.RoundTripper) (*Submitter, error) {
+	return newSubmitterWithBase(owner, token, apiBase, transport)
+}
+
+func newSubmitterWithBase(owner, token, apiBase string, transport http.RoundTripper) (*Submitter, error) {
 	if !validOwner.MatchString(owner) || token == "" {
 		return nil, errors.New("GitHub submitter requires repository owner and installation token")
+	}
+	u, err := url.Parse(apiBase)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" ||
+		u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return nil, errors.New("GitHub submitter requires an absolute https base URL without path, credentials, query or fragment")
+	}
+	if transport == nil {
+		transport = http.DefaultTransport
 	}
 	client := &http.Client{
 		Timeout: 30 * time.Second,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
-		Transport: submitTransport{transport},
+		Transport: submitTransport{next: transport, apiHost: u.Host},
 	}
-	return &Submitter{owner: owner, client: github.NewClient(client).WithAuthToken(token)}, nil
+	gh := github.NewClient(client).WithAuthToken(token)
+	gh.BaseURL = &url.URL{Scheme: u.Scheme, Host: u.Host, Path: "/"}
+	return &Submitter{owner: owner, client: gh}, nil
 }
 
-// submitTransport 只放行 api.github.com 上 proposal.submit 所需的固定读端点
-// 与写端点；其余方法/路径在拨号前硬拒绝。
-type submitTransport struct{ next http.RoundTripper }
+// submitTransport 只放行固定 GitHub API 主机上 proposal.submit 所需的
+// 读端点与写端点；其余方法/路径在拨号前硬拒绝。
+type submitTransport struct {
+	next    http.RoundTripper
+	apiHost string
+}
 
 func (t submitTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	if r.URL.Scheme != "https" || r.URL.Host != "api.github.com" || !submitAllowed(r.Method, r.URL.Path) {
+	apiHost := t.apiHost
+	if apiHost == "" {
+		apiHost = "api.github.com"
+	}
+	if r.URL.Scheme != "https" || r.URL.Host != apiHost || !submitAllowed(r.Method, r.URL.Path) {
 		return nil, errSubmit
 	}
 	resp, err := t.next.RoundTrip(r)
@@ -138,9 +168,11 @@ func submitAllowed(method, p string) bool {
 
 // Submit 执行 proposal.submit 的纯内存补丁落实与远端对象构造。
 //
-// 顺序：补丁解析 -> 形态/受保护路径/迁移追加性门禁 -> 基准树内存落实与
-// 二次差量复验 -> 创建 Blob/Tree/Commit -> CAS 更新受管分支 -> 建立或更新 PR。
-// 任一门禁拒绝时不创建任何远端 Git 对象。
+// 顺序：补丁解析 -> 形态/受保护路径门禁 -> 读取并 CAS 核对受管分支 head
+// （不存在时使用会话 base_sha）-> 以该 head 的树落实补丁与迁移门禁 ->
+// 二次差量复验 -> 创建 Blob/Tree/Commit -> 更新受管分支 -> 建立或更新 PR。
+// base_sha 只约束会话起点；增量提交始终以远端当前 head 为父提交，避免覆盖
+// 前一次提案。任一门禁拒绝时不创建任何远端 Git 对象。
 func (s *Submitter) Submit(ctx context.Context, req SubmitRequest) (SubmitResult, error) {
 	if !sessionBranch.MatchString(req.SessionID) || strings.Contains(req.SessionID, "..") {
 		return SubmitResult{}, submitf(ErrCodeSubmitFailed, http.StatusBadRequest, "session_id 非法")
@@ -159,7 +191,24 @@ func (s *Submitter) Submit(ctx context.Context, req SubmitRequest) (SubmitResult
 		return SubmitResult{}, perr
 	}
 
-	base, baseTreeSHA, serr := s.fetchBaseTree(ctx, req.BaseSHA)
+	branch := "agent/" + req.SessionID
+	branchExists, branchHeadSHA, serr := s.lookupBranch(ctx, branch)
+	if serr != nil {
+		return SubmitResult{}, serr
+	}
+	parentSHA := req.BaseSHA
+	if branchExists {
+		if branchHeadSHA != req.ExpectedHeadSHA {
+			return SubmitResult{}, submitf(ErrCodeCASConflict, statusCASConflict,
+				"受管分支 %s 当前 head %s 与 expected_head_sha %s 不一致", branch, branchHeadSHA, req.ExpectedHeadSHA)
+		}
+		parentSHA = branchHeadSHA
+	} else if req.ExpectedHeadSHA != req.BaseSHA {
+		return SubmitResult{}, submitf(ErrCodeCASConflict, statusCASConflict,
+			"受管分支不存在时 expected_head_sha 必须绑定 base_sha")
+	}
+
+	base, baseTreeSHA, serr := s.fetchBaseTree(ctx, parentSHA)
 	if serr != nil {
 		return SubmitResult{}, serr
 	}
@@ -184,21 +233,6 @@ func (s *Submitter) Submit(ctx context.Context, req SubmitRequest) (SubmitResult
 		return SubmitResult{}, perr
 	}
 
-	branch := "agent/" + req.SessionID
-	branchExists, branchHeadSHA, serr := s.lookupBranch(ctx, branch)
-	if serr != nil {
-		return SubmitResult{}, serr
-	}
-	if branchExists {
-		if branchHeadSHA != req.ExpectedHeadSHA {
-			return SubmitResult{}, submitf(ErrCodeCASConflict, statusCASConflict,
-				"受管分支 %s 当前 head %s 与 expected_head_sha %s 不一致", branch, branchHeadSHA, req.ExpectedHeadSHA)
-		}
-	} else if req.ExpectedHeadSHA != req.BaseSHA {
-		return SubmitResult{}, submitf(ErrCodeCASConflict, statusCASConflict,
-			"受管分支不存在时 expected_head_sha 必须绑定 base_sha")
-	}
-
 	blobSHAs, serr := s.createBlobs(ctx, resolved)
 	if serr != nil {
 		return SubmitResult{}, serr
@@ -209,10 +243,6 @@ func (s *Submitter) Submit(ctx context.Context, req SubmitRequest) (SubmitResult
 	}
 	if serr := s.verifyRemoteTree(ctx, newTreeSHA, candidate); serr != nil {
 		return SubmitResult{}, serr
-	}
-	parentSHA := req.BaseSHA
-	if branchExists {
-		parentSHA = branchHeadSHA
 	}
 	newCommitSHA, serr := s.createCommit(ctx, req, newTreeSHA, parentSHA)
 	if serr != nil {
@@ -225,7 +255,10 @@ func (s *Submitter) Submit(ctx context.Context, req SubmitRequest) (SubmitResult
 	if serr != nil {
 		return SubmitResult{}, serr
 	}
-	return SubmitResult{Branch: branch, HeadSHA: newCommitSHA, PRNumber: prNumber, PRURL: prURL}, nil
+	return SubmitResult{
+		Branch: branch, HeadSHA: newCommitSHA, PreviousHeadSHA: parentSHA,
+		ParentSHA: parentSHA, PRNumber: prNumber, PRURL: prURL,
+	}, nil
 }
 
 // fetchBaseTree 读取 base_sha 的不可变递归树并构造内存索引，返回树对象 SHA。

@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -51,7 +52,7 @@ type config struct {
 	clientCAPath    string // 客户端受信 CA PEM 路径
 	auditDir        string // 审计哈希链目录（链文件 audit.jsonl）
 	repoOwner       string // student-app 仓库 owner
-	githubToken     string // 只读 GitHub 安装令牌（不进日志/审计）
+	githubToken     string // student-app 受限安装令牌（不进日志/审计）
 	sessionID       string // bootstrap 会话 ID
 	sessionIdentity string // bootstrap 会话绑定的 mTLS 身份键（CN/首个 SAN）
 	baseSHA         string // bootstrap 会话基准 commit（40 位小写 hex）
@@ -59,6 +60,10 @@ type config struct {
 
 	auditSinkURL  string // 可选：外部只读日志端 HTTPS 锚定端点
 	githubAPIBase string // 可选：GitHub API https 基址（离线回环验收夹具专用）
+
+	buildexecdAddr     string   // 可选：buildexecd unix socket 路径
+	buildexecdSessions string   // 可选：与 buildexecd 共用的 {session_id: token} 文件
+	ciWorkflows        []string // ci.read 允许的 workflow 文件名（默认 ci.yaml）
 
 	adminAddr    string // 可选：受限会话登记平面监听地址（必须回环）
 	adminPath    string // 管理面路径前缀，默认 /admin
@@ -85,6 +90,9 @@ func loadConfig() (config, []string) {
 	cfg.adminPath = os.Getenv("BROKER_ADMIN_PATH")
 	cfg.adminToken = os.Getenv("BROKER_ADMIN_TOKEN")
 	cfg.repoFullName = os.Getenv("BROKER_REPO_FULL_NAME")
+	cfg.buildexecdAddr = os.Getenv("BROKER_BUILDEXECD_ADDR")
+	cfg.buildexecdSessions = os.Getenv("BROKER_BUILDEXECD_SESSIONS")
+	cfg.ciWorkflows = splitWorkflows(os.Getenv("BROKER_CI_WORKFLOWS"))
 	if cfg.adminPath == "" {
 		cfg.adminPath = "/admin"
 	}
@@ -112,6 +120,20 @@ func main() {
 }
 
 func run(cfg config, logger *slog.Logger) error {
+	// buildexecd 接线是二选一：只配 ADDR 或只配 SESSIONS 属于半装配，
+	// 启动即失败；两者都缺时 sandbox.build 以 503 Fail-Closed 拒绝。
+	if (cfg.buildexecdAddr == "") != (cfg.buildexecdSessions == "") {
+		missing := "BROKER_BUILDEXECD_SESSIONS"
+		if cfg.buildexecdSessions == "" {
+			missing = "BROKER_BUILDEXECD_ADDR"
+		}
+		return fmt.Errorf("buildexecd 接线不完整：缺少 %s（ADDR 与 SESSIONS 必须同时配置或同时缺省）", missing)
+	}
+	for _, wf := range cfg.ciWorkflows {
+		if !ciWorkflowRe.MatchString(wf) {
+			return fmt.Errorf("BROKER_CI_WORKFLOWS 含非法 workflow 文件名 %q", wf)
+		}
+	}
 	serverCert, err := os.ReadFile(cfg.serverCertPath)
 	if err != nil {
 		return fmt.Errorf("读取服务端证书 %s: %w", cfg.serverCertPath, err)
@@ -158,8 +180,11 @@ func run(cfg config, logger *slog.Logger) error {
 		return fmt.Errorf("写入 session_token 输出文件: %w", err)
 	}
 
-	// 仓库读取器：repo.read 现读、ci.read 后续复用同一 GitHub 接线。
+	// repo.read 与 proposal.submit 共用固定仓库和受控 HTTPS 信任配置；
+	// 两个适配器分别执行只读与 Git Data/PR 方法白名单。
 	var reader *gitops.GitHubReader
+	var submitter *gitops.Submitter
+	var fixtureTransport http.RoundTripper
 	if cfg.githubAPIBase != "" {
 		pool := x509.NewCertPool()
 		if !pool.AppendCertsFromPEM(clientCA) {
@@ -173,16 +198,46 @@ func run(cfg config, logger *slog.Logger) error {
 			}).DialContext,
 			TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13},
 		}
+		fixtureTransport = transport
 		reader, err = gitops.NewGitHubReaderWithBase(cfg.repoOwner, cfg.githubToken, cfg.githubAPIBase, transport)
+		if err == nil {
+			submitter, err = gitops.NewSubmitterWithBase(cfg.repoOwner, cfg.githubToken, cfg.githubAPIBase, transport)
+		}
 	} else {
 		reader, err = gitops.NewGitHubReader(cfg.repoOwner, cfg.githubToken)
+		if err == nil {
+			submitter, err = gitops.NewSubmitter(cfg.repoOwner, cfg.githubToken)
+		}
 	}
 	if err != nil {
 		ledger.Close()
-		return fmt.Errorf("构造 GitHub 读取器: %w", err)
+		return fmt.Errorf("构造 GitHub 适配器: %w", err)
 	}
 
-	handler := mcp.NewHandler(registry, ledger, reader)
+	var buildClient *BuildExecClient
+	if cfg.buildexecdAddr != "" && cfg.buildexecdSessions != "" {
+		buildClient, err = NewBuildExecClient(cfg.buildexecdAddr, cfg.buildexecdSessions)
+		if err != nil {
+			ledger.Close()
+			return fmt.Errorf("构造 buildexecd 客户端: %w", err)
+		}
+	}
+	var ciReader *gitops.CIReader
+	if cfg.githubAPIBase != "" {
+		// 复用上方离线夹具传输（同一 TLS 信任锚）。
+		ciReader, err = gitops.NewCIReaderWithBase(cfg.repoOwner, cfg.githubToken, cfg.githubAPIBase, fixtureTransport)
+	} else {
+		ciReader, err = gitops.NewCIReader(cfg.repoOwner, cfg.githubToken)
+	}
+	if err != nil {
+		ledger.Close()
+		return fmt.Errorf("构造 CI 读取器: %w", err)
+	}
+	var builds mcp.BuildRequests
+	if buildClient != nil {
+		builds = buildRequests{client: buildClient}
+	}
+	handler := mcp.NewHandlerWithActions(registry, ledger, reader, submitter, builds, ciReader, cfg.ciWorkflows)
 	mux := http.NewServeMux()
 	mux.Handle("/mcp", handler)
 	mux.HandleFunc("/livez", func(w http.ResponseWriter, _ *http.Request) {
@@ -320,4 +375,29 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(body)
+}
+
+// ciWorkflowRe 限定单段 workflow 文件名（无路径分隔符/上跳），
+// 与 internal/gitops 的 allowlist 校验同形态。
+var ciWorkflowRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.ya?ml$`)
+
+// splitWorkflows 解析 BROKER_CI_WORKFLOWS（逗号分隔；缺省 ci.yaml）。
+// 每项必须是单段 workflow 文件名，避免路径穿越与任意 workflow 读取。
+func splitWorkflows(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return []string{"ci.yaml"}
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		name := strings.TrimSpace(part)
+		if name == "" {
+			continue
+		}
+		out = append(out, name)
+	}
+	if len(out) == 0 {
+		return []string{"ci.yaml"}
+	}
+	return out
 }

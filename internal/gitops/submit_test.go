@@ -37,6 +37,7 @@ type fakeGitHub struct {
 	owner     string
 	baseSHA   string
 	commits   map[string]string              // commit SHA -> tree SHA
+	parents   map[string]string              // commit SHA -> parent commit SHA
 	trees     map[string]map[string]treeNode // tree SHA -> path -> blob node
 	blobs     map[string][]byte              // blob SHA -> content
 	branches  map[string]string              // "agent/x" -> head SHA
@@ -72,6 +73,7 @@ func newFakeGitHub(t *testing.T, files map[string]string) *fakeGitHub {
 	f := &fakeGitHub{
 		owner:    "fixture-owner",
 		commits:  map[string]string{},
+		parents:  map[string]string{},
 		trees:    map[string]map[string]treeNode{},
 		blobs:    map[string][]byte{},
 		branches: map[string]string{},
@@ -267,6 +269,7 @@ func (f *fakeGitHub) createCommit(w http.ResponseWriter, r *http.Request) {
 	sha := sha1hex("commit:" + body.Tree + ":" + body.Parents[0] + ":" + body.Message)
 	f.mu.Lock()
 	f.commits[sha] = body.Tree
+	f.parents[sha] = body.Parents[0]
 	f.mu.Unlock()
 	writeJSONBody(w, map[string]string{"sha": sha})
 }
@@ -451,6 +454,9 @@ func TestSubmitCreateFlow(t *testing.T) {
 		!strings.HasSuffix(res.PRURL, "/pull/1") || !gitSHA.MatchString(res.HeadSHA) {
 		t.Fatalf("unexpected result: %+v", res)
 	}
+	if res.PreviousHeadSHA != fake.baseSHA || res.ParentSHA != fake.baseSHA || fake.parents[res.HeadSHA] != fake.baseSHA {
+		t.Fatalf("first submit must parent the session base: %+v", res)
+	}
 	if head := fake.branches["agent/sess-1"]; head != res.HeadSHA {
 		t.Fatalf("branch head %q != result %q", head, res.HeadSHA)
 	}
@@ -469,34 +475,49 @@ func TestSubmitCreateFlow(t *testing.T) {
 
 func TestSubmitUpdateFlow(t *testing.T) {
 	fake := newFakeGitHub(t, baseFiles())
-	// 已存在受管分支与 PR：第二次提交走 CAS 更新路径。
-	priorHead := sha1hex("prior-head")
-	fake.branches["agent/sess-2"] = priorHead
-	fake.nextPR = 3
-	fake.prs[3] = &fakePR{Number: 3, Head: "agent/sess-2", URL: "https://github.com/fixture-owner/student-app/pull/3"}
 	submitter := submitServer(t, fake, submitToken)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	res, err := submitter.Submit(ctx, SubmitRequest{
-		SessionID:       "sess-2",
-		BaseSHA:         fake.baseSHA,
-		ExpectedHeadSHA: priorHead,
-		Title:           "feat: iterate",
-		Body:            "second",
-		UnifiedDiff:     addDoc,
+
+	first, err := submitter.Submit(ctx, SubmitRequest{
+		SessionID: "sess-2", BaseSHA: fake.baseSHA, ExpectedHeadSHA: fake.baseSHA,
+		Title: "feat: first", Body: "first", UnifiedDiff: modifyReadme,
 	})
 	if err != nil {
-		t.Fatalf("submit: %v", err)
+		t.Fatalf("first submit: %v", err)
 	}
-	if res.PRNumber != 3 {
-		t.Fatalf("expected PR 3, got %d", res.PRNumber)
+	fake.mu.Lock()
+	fake.ops = nil
+	fake.mu.Unlock()
+
+	// 第二次提案仍以原会话 base_sha 为输入，但必须读取远端最新 head 的
+	// Tree，并以第一次提案的新 head 为父提交，保留增量修改。
+	res, err := submitter.Submit(ctx, SubmitRequest{
+		SessionID: "sess-2", BaseSHA: fake.baseSHA, ExpectedHeadSHA: first.HeadSHA,
+		Title: "feat: iterate", Body: "second", UnifiedDiff: addDoc,
+	})
+	if err != nil {
+		t.Fatalf("incremental submit: %v", err)
+	}
+	if res.PRNumber != first.PRNumber {
+		t.Fatalf("expected managed PR %d, got %d", first.PRNumber, res.PRNumber)
+	}
+	if res.PreviousHeadSHA != first.HeadSHA || res.ParentSHA != first.HeadSHA || fake.parents[res.HeadSHA] != first.HeadSHA {
+		t.Fatalf("incremental submit must parent remote head %s: %+v", first.HeadSHA, res)
+	}
+	finalTree := fake.trees[fake.commits[res.HeadSHA]]
+	if got := finalTree["README.md"].SHA; got != policy.BlobSHA([]byte("line1\nLINE2\nline3\n")) {
+		t.Fatalf("incremental tree lost first submit's README change: %s", got)
+	}
+	if _, ok := finalTree["docs/new.md"]; !ok {
+		t.Fatal("incremental tree is missing docs/new.md")
 	}
 	want := []string{
 		"POST /repos/fixture-owner/student-app/git/blobs",
 		"POST /repos/fixture-owner/student-app/git/trees",
 		"POST /repos/fixture-owner/student-app/git/commits",
 		"PATCH /repos/fixture-owner/student-app/git/refs/heads/agent/sess-2",
-		"PATCH /repos/fixture-owner/student-app/pulls/3",
+		"PATCH /repos/fixture-owner/student-app/pulls/1",
 	}
 	if got := fake.writes(); !equalStrings(got, want) {
 		t.Fatalf("write sequence %v, want %v", got, want)
@@ -622,7 +643,7 @@ func TestSubmitRemoteTreeMismatch(t *testing.T) {
 
 func TestSubmitRejectsForeignHost(t *testing.T) {
 	// 受控传输必须拒绝非 https://api.github.com 的拨号目标。
-	tr := submitTransport{transportFunc(func(*http.Request) (*http.Response, error) {
+	tr := submitTransport{next: transportFunc(func(*http.Request) (*http.Response, error) {
 		t.Fatal("transport must not dial a foreign host")
 		return nil, io.EOF
 	})}
