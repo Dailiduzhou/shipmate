@@ -230,7 +230,8 @@ def pack_evidence(out_dir: Path) -> tuple[int, dict]:
     pack_dir = out_dir / "packs" / time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     pack_dir.mkdir(parents=True, exist_ok=True)
     index = {"packs_at": pack_dir.name, "runs": [], "audit_chains": []}
-    failures = []
+    failures: list[str] = []
+    unverified: list[str] = []
     for run in runs:
         summary = run / "summary.json"
         entry = {"run": run.name, "summary": None, "exit_code": None}
@@ -241,8 +242,10 @@ def pack_evidence(out_dir: Path) -> tuple[int, dict]:
                 "redline": data.get("redline"), "exit_code": data.get("exit_code"),
             }
             entry["exit_code"] = data.get("exit_code")
-            if data.get("exit_code") not in (0,):
+            if data.get("exit_code") == 1:
                 failures.append(run.name)
+            elif data.get("exit_code") not in (0, 1):
+                unverified.append(run.name)
         index["runs"].append(entry)
         for chain in run.rglob("*.jsonl"):
             try:
@@ -256,7 +259,14 @@ def pack_evidence(out_dir: Path) -> tuple[int, dict]:
             if not verdict["ok"]:
                 failures.append(verdict["chain"])
     index["failures"] = sorted(set(failures))
-    index["exit_code"] = 1 if failures else 0
+    index["unverified_runs"] = sorted(set(unverified))
+    # 证据完整性（审计链）失败或有用例 FAIL → 1；存在未验证 run → 77；否则 0。
+    if failures:
+        index["exit_code"] = 1
+    elif unverified:
+        index["exit_code"] = 77
+    else:
+        index["exit_code"] = 0
     (pack_dir / "summary.json").write_text(
         json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
     return index["exit_code"], index

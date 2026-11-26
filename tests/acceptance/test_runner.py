@@ -163,6 +163,14 @@ class EvidencePackTest(unittest.TestCase):
             self.assertEqual(summary["failures"], [])
             self.assertTrue(list((Path(tmp) / "packs").glob("*/summary.json")))
 
+    def test_unverified_run_reports_77(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._fake_run(Path(tmp), 77)
+            code, summary = run.pack_evidence(Path(tmp))
+            self.assertEqual(code, 77)
+            self.assertTrue(summary["unverified_runs"])
+            self.assertEqual(summary["failures"], [])
+
     def test_failed_run_is_reported(self):
         with tempfile.TemporaryDirectory() as tmp:
             self._fake_run(Path(tmp), 1)
