@@ -1,0 +1,528 @@
+package builder
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Dailiduzhou/shipmate/internal/sandbox"
+)
+
+// ---- 假件：Runner / Prober ----
+
+type fakeRunner struct {
+	mu    sync.Mutex
+	calls [][]string
+	// buildctlExit 非 0 时模拟构建失败。
+	buildctlExit int
+	// migrateExit 非 0 时模拟迁移失败。
+	migrateExit int
+	// extraPS 是 docker ps 兜底返回的孤儿容器 id。
+	extraPS    string
+	terminated atomic.Bool
+}
+
+func (f *fakeRunner) Run(ctx context.Context, argv []string, _ sandbox.ExecBudget) (sandbox.ExecResult, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, append([]string(nil), argv...))
+	f.mu.Unlock()
+
+	base := filepath.Base(argv[0])
+	switch base {
+	case "buildkitd":
+		for i, a := range argv {
+			if a == "--address" && i+1 < len(argv) {
+				sock := strings.TrimPrefix(argv[i+1], "unix://")
+				_ = os.MkdirAll(filepath.Dir(sock), 0o700)
+				_ = os.WriteFile(sock, []byte("s"), 0o600)
+			}
+		}
+		<-ctx.Done()
+		return sandbox.ExecResult{ExitCode: 0}, nil
+	case "buildctl":
+		return sandbox.ExecResult{ExitCode: f.buildctlExit}, nil
+	case "docker":
+		sub := strings.Join(argv[1:], " ")
+		switch {
+		case strings.Contains(sub, "ps -aq"):
+			return sandbox.ExecResult{Stdout: []byte(f.extraPS)}, nil
+		case strings.Contains(sub, "network ls -q"):
+			return sandbox.ExecResult{}, nil
+		case strings.Contains(sub, "inspect -f {{.State.ExitCode}}"):
+			return sandbox.ExecResult{Stdout: []byte("0")}, nil
+		case strings.Contains(sub, "inspect -f {{range .NetworkSettings.Networks}}"):
+			return sandbox.ExecResult{Stdout: []byte("172.18.0.9")}, nil
+		case strings.Contains(sub, "run --rm") && strings.Contains(sub, "/app/app migrate") && f.migrateExit != 0:
+			return sandbox.ExecResult{ExitCode: f.migrateExit}, nil
+		case strings.Contains(sub, "kill -s TERM"):
+			f.terminated.Store(true)
+			return sandbox.ExecResult{ExitCode: 0}, nil
+		default:
+			return sandbox.ExecResult{ExitCode: 0}, nil
+		}
+	case "sh":
+		// 执行预算用例用（sleep）。
+		return sandbox.ExecResult{ExitCode: 0}, nil
+	}
+	return sandbox.ExecResult{ExitCode: 0}, nil
+}
+
+func (f *fakeRunner) argv() [][]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([][]string(nil), f.calls...)
+}
+
+type fakeProber struct {
+	runner   *fakeRunner
+	livezHit int
+	mu       sync.Mutex
+	calls    []string
+}
+
+func (p *fakeProber) Do(_ context.Context, method, url string, _ time.Duration) (ProbeResponse, error) {
+	p.mu.Lock()
+	p.calls = append(p.calls, method+" "+url)
+	p.mu.Unlock()
+	switch {
+	case strings.HasSuffix(url, "/livez"):
+		p.mu.Lock()
+		p.livezHit++
+		hit := p.livezHit
+		p.mu.Unlock()
+		if hit < 2 {
+			return ProbeResponse{Status: 503}, nil
+		}
+		return ProbeResponse{Status: 200}, nil
+	case strings.HasSuffix(url, "/readyz"):
+		if p.terminated() {
+			return ProbeResponse{Status: 503}, nil
+		}
+		return ProbeResponse{Status: 200}, nil
+	case strings.HasSuffix(url, "/version"):
+		return ProbeResponse{Status: 200, Body: []byte(
+			`{"app_id":"student-app","source_sha":"` + strings.Repeat("a", 40) + `","build_id":"42"}`)}, nil
+	case strings.HasSuffix(url, "/internal/smoke"):
+		if method != "POST" {
+			return ProbeResponse{Status: 405}, nil
+		}
+		return ProbeResponse{Status: 200}, nil
+	}
+	return ProbeResponse{Status: 404}, nil
+}
+
+func (p *fakeProber) terminated() bool {
+	return p.runner != nil && p.runner.terminated.Load()
+}
+
+// ---- 夹具 ----
+
+func testPreset() Preset {
+	return Preset{
+		Name:                    "test",
+		Platform:                "linux/amd64",
+		PostgresRef:             "postgres:16@sha256:" + strings.Repeat("a", 64),
+		AppPort:                 8080,
+		ServeArgs:               []string{"/app/app", "serve"},
+		MigrateArgs:             []string{"/app/app", "migrate", "--target-version={{TARGET_VERSION}}", "--expected-tree-sha256={{TREE_SHA256}}", "--release-id={{RELEASE_ID}}"},
+		ConfigYAML:              "db:\n  host: {{PG_HOST}}\n  name: {{DB_NAME}}\n  serve_user: postgres\n  migrate_user: postgres\n",
+		MigrationsTargetVersion: 2,
+		MigrationsSHA256:        strings.Repeat("b", 64),
+		VersionFields:           []string{"app_id", "source_sha", "build_id"},
+		ReadyTimeout:            3 * time.Second,
+		GracePeriod:             3 * time.Second,
+	}
+}
+
+func newTestExecutor(t *testing.T) (*Executor, *fakeRunner, *fakeProber) {
+	t.Helper()
+	cfg := DefaultConfig(t.TempDir())
+	cfg.Presets = map[string]Preset{"test": testPreset()}
+	cfg.BuildkitReadyTimeout = 3 * time.Second
+	cfg.JobDeadline = 30 * time.Second
+	cfg.CandidateImage = func(snapshotID, jobID string) string { return "candidate/" + jobID }
+	runner := &fakeRunner{}
+	prober := &fakeProber{runner: runner}
+	cfg.Prober = prober
+	ex, err := NewExecutor(cfg)
+	if err != nil {
+		t.Fatalf("NewExecutor: %v", err)
+	}
+	ex.runner = runner
+	return ex, runner, prober
+}
+
+// mintSnapshot 用真实快照库造一份冻结归档（会话 sess-1）。
+func mintSnapshot(t *testing.T, ex *Executor, session string, files map[string]string) string {
+	t.Helper()
+	dir := t.TempDir()
+	for name, body := range files {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ref, err := ex.SnapshotStore().Mint(session, func(w io.Writer) (sandbox.ArchiveStats, error) {
+		return sandbox.WriteDirArchive(w, dir, sandbox.DefaultArchiveLimits())
+	})
+	if err != nil {
+		t.Fatalf("mint snapshot: %v", err)
+	}
+	return ref.ID
+}
+
+func spec(snapshotID string) BuildSpec {
+	return BuildSpec{SessionID: "sess-1", SnapshotID: snapshotID, Preset: "test", IdempotencyKey: "key-1"}
+}
+
+func waitTerminal(t *testing.T, ex *Executor, id JobID) JobState {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		state, err := ex.Status(context.Background(), id)
+		if err != nil {
+			t.Fatalf("Status: %v", err)
+		}
+		switch state.Status {
+		case JobSucceeded, JobFailed, JobCanceled:
+			return state
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("job %s never reached a terminal state", id)
+	return JobState{}
+}
+
+// ---- 用例 ----
+
+func TestSubmitRunsContractChecksWithHardenedFlags(t *testing.T) {
+	ex, runner, prober := newTestExecutor(t)
+	snapshot := mintSnapshot(t, ex, "sess-1", map[string]string{
+		"Dockerfile": "FROM scratch\n",
+		"main.go":    "package main\n",
+	})
+	id, err := ex.Submit(context.Background(), spec(snapshot))
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	state := waitTerminal(t, ex, id)
+	if state.Status != JobSucceeded {
+		result, _ := ex.Result(context.Background(), id)
+		t.Fatalf("job failed: %s %s\n%s", result.ErrCode, result.Message, result.LogTail)
+	}
+
+	result, err := ex.Result(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []CheckKind{CheckMigrate, CheckLivez, CheckReadyz, CheckVersion, CheckSmoke, CheckSigterm} {
+		found := false
+		for _, check := range result.Checks {
+			if check.Check == kind && check.Passed {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("check %s missing or failed: %+v", kind, result.Checks)
+		}
+	}
+
+	var appRun, daemon, buildctl []string
+	for _, argv := range runner.argv() {
+		joined := strings.Join(argv, " ")
+		if strings.Contains(joined, "--privileged") || strings.Contains(joined, "docker.sock") {
+			t.Fatalf("forbidden flag/socket in argv: %v", argv)
+		}
+		switch {
+		case filepath.Base(argv[0]) == "buildkitd":
+			daemon = argv
+		case filepath.Base(argv[0]) == "buildctl":
+			buildctl = argv
+		case strings.Contains(joined, "--read-only") && strings.Contains(joined, "candidate/"):
+			if !strings.Contains(joined, "network create") {
+				appRun = argv
+			}
+		}
+	}
+	if daemon == nil || !contains(daemon, "--network=none") {
+		t.Fatalf("buildkitd must run with --network=none: %v", daemon)
+	}
+	if buildctl == nil || !containsPrefix(buildctl, "context=") {
+		t.Fatalf("buildctl must build from the frozen snapshot context: %v", buildctl)
+	}
+	if appRun == nil {
+		t.Fatalf("candidate container run argv not recorded: %v", runner.argv())
+	}
+	for _, want := range [][2]string{
+		{"--user", "10001:10001"},
+		{"--cap-drop", "ALL"},
+		{"--security-opt", "no-new-privileges"},
+		{"--tmpfs", "/tmp:noexec,nosuid,nodev"},
+		{"--read-only", ""},
+		{"--init", ""},
+	} {
+		if !containsPair(appRun, want[0], want[1]) {
+			t.Fatalf("candidate argv missing %q %q: %v", want[0], want[1], appRun)
+		}
+	}
+
+	// 迁移参数由受信预设渲染（版本/树哈希/发布标识），并先于应用启动完成。
+	migrateRendered := false
+	for _, argv := range runner.argv() {
+		if contains(argv, "/app/app") && contains(argv, "migrate") {
+			migrateRendered = contains(argv, "--target-version=2") &&
+				contains(argv, "--expected-tree-sha256="+strings.Repeat("b", 64)) &&
+				containsPrefix(argv, "--release-id=build-")
+		}
+	}
+	if !migrateRendered {
+		t.Fatalf("migrate argv was not rendered from the trusted preset: %v", runner.argv())
+	}
+
+	// 收敛：容器与网络被销毁、作业目录被删除（跨任务零残留）。
+	if !runner.terminated.Load() {
+		t.Fatal("candidate container was never sent SIGTERM")
+	}
+	var removed int
+	for _, argv := range runner.argv() {
+		if contains(argv, "rm") && containsPair(argv, "-f", "") {
+			removed++
+		}
+	}
+	if removed < 2 {
+		t.Fatalf("expected app and postgres containers to be removed, got %d rm calls", removed)
+	}
+	if _, err := os.Stat(filepath.Join(ex.cfg.RootDir, "jobs", string(id))); !os.IsNotExist(err) {
+		t.Fatalf("job dir must be removed after completion: %v", err)
+	}
+	if len(prober.calls) == 0 {
+		t.Fatal("prober was never called")
+	}
+}
+
+func TestSubmitRejectsInvalidSpecAndCrossSessionSnapshot(t *testing.T) {
+	ex, _, _ := newTestExecutor(t)
+	snapshot := mintSnapshot(t, ex, "sess-1", map[string]string{"Dockerfile": "FROM scratch\n"})
+
+	if _, err := ex.Submit(context.Background(), BuildSpec{
+		SessionID: "sess-1", SnapshotID: snapshot, Preset: "nope", IdempotencyKey: "k",
+	}); !errors.Is(err, ErrInvalidSpec) {
+		t.Fatalf("unknown preset must be ErrInvalidSpec, got %v", err)
+	}
+	if _, err := ex.Submit(context.Background(), BuildSpec{
+		SessionID: "../evil", SnapshotID: snapshot, Preset: "test", IdempotencyKey: "k",
+	}); !errors.Is(err, ErrInvalidSpec) {
+		t.Fatalf("malformed session id must be ErrInvalidSpec, got %v", err)
+	}
+	if _, err := ex.Submit(context.Background(), BuildSpec{
+		SessionID: "sess-1", SnapshotID: snapshot, Preset: "test", IdempotencyKey: "",
+	}); !errors.Is(err, ErrInvalidSpec) {
+		t.Fatalf("missing idempotency key must be ErrInvalidSpec, got %v", err)
+	}
+	// 跨会话引用在 store.Open 处被拒绝（先于任何副作用）。
+	if _, err := ex.Submit(context.Background(), BuildSpec{
+		SessionID: "sess-2", SnapshotID: snapshot, Preset: "test", IdempotencyKey: "k",
+	}); !errors.Is(err, sandbox.ErrOwnership) {
+		t.Fatalf("cross-session snapshot must be rejected with ErrOwnership, got %v", err)
+	}
+}
+
+func TestSubmitIsIdempotentPerKey(t *testing.T) {
+	ex, _, _ := newTestExecutor(t)
+	snapshot := mintSnapshot(t, ex, "sess-1", map[string]string{"Dockerfile": "FROM scratch\n"})
+	first, err := ex.Submit(context.Background(), spec(snapshot))
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := ex.Submit(context.Background(), spec(snapshot))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first != second {
+		t.Fatalf("duplicate submit must return the same job: %s != %s", first, second)
+	}
+	entries, err := os.ReadDir(filepath.Join(ex.cfg.RootDir, "jobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) > 1 {
+		t.Fatalf("duplicate submit created %d job dirs", len(entries))
+	}
+	waitTerminal(t, ex, first)
+}
+
+func TestBuildFailureIsReportedAndCleanedUp(t *testing.T) {
+	ex, runner, _ := newTestExecutor(t)
+	runner.buildctlExit = 1
+	snapshot := mintSnapshot(t, ex, "sess-1", map[string]string{"Dockerfile": "FROM scratch\n"})
+	id, err := ex.Submit(context.Background(), spec(snapshot))
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := waitTerminal(t, ex, id)
+	if state.Status != JobFailed || state.ErrCode != ErrCodeBuildFailed {
+		t.Fatalf("want failed/%s, got %s/%s (%s)", ErrCodeBuildFailed, state.Status, state.ErrCode, state.Message)
+	}
+	if _, err := os.Stat(filepath.Join(ex.cfg.RootDir, "jobs", string(id))); !os.IsNotExist(err) {
+		t.Fatal("failed job dir must still be cleaned up")
+	}
+}
+
+func TestContractFailureIsClassified(t *testing.T) {
+	ex, runner, _ := newTestExecutor(t)
+	runner.migrateExit = 44
+	snapshot := mintSnapshot(t, ex, "sess-1", map[string]string{"Dockerfile": "FROM scratch\n"})
+	id, err := ex.Submit(context.Background(), spec(snapshot))
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := waitTerminal(t, ex, id)
+	if state.Status != JobFailed || state.ErrCode != ErrCodeContractFailed {
+		t.Fatalf("want failed/%s, got %s/%s", ErrCodeContractFailed, state.Status, state.ErrCode)
+	}
+	result, _ := ex.Result(context.Background(), id)
+	var migrate *CheckResult
+	for i := range result.Checks {
+		if result.Checks[i].Check == CheckMigrate {
+			migrate = &result.Checks[i]
+		}
+	}
+	if migrate == nil || migrate.Passed || migrate.Actual != "exit 44" {
+		t.Fatalf("migrate check must record the failing exit code: %+v", result.Checks)
+	}
+	if result.Message == "" || result.ErrCode != ErrCodeContractFailed {
+		t.Fatalf("failure result must carry a message and the contract code: %+v", result)
+	}
+}
+
+func TestCancelStopsJobAndCleansUp(t *testing.T) {
+	ex, runner, _ := newTestExecutor(t)
+	snapshot := mintSnapshot(t, ex, "sess-1", map[string]string{"Dockerfile": "FROM scratch\n"})
+	// 让 buildkitd 永不就绪：把就绪窗口拉长，并在 Cancel 前提交。
+	ex.cfg.BuildkitReadyTimeout = 30 * time.Second
+	id, err := ex.Submit(context.Background(), spec(snapshot))
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := ex.Cancel(ctx, id); err != nil {
+		t.Fatalf("Cancel: %v", err)
+	}
+	state, err := ex.Status(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.Status != JobCanceled {
+		t.Fatalf("want canceled, got %s (%s)", state.Status, state.ErrCode)
+	}
+	if _, err := os.Stat(filepath.Join(ex.cfg.RootDir, "jobs", string(id))); !os.IsNotExist(err) {
+		t.Fatal("canceled job dir must be removed")
+	}
+	// 幂等：再次 Cancel 不报错。
+	if err := ex.Cancel(context.Background(), id); err != nil {
+		t.Fatalf("second Cancel must be a no-op: %v", err)
+	}
+	if _, err := ex.Status(context.Background(), "does-not-exist"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unknown job must be ErrNotFound, got %v", err)
+	}
+	_ = runner
+}
+
+func TestReconcileRemovesOrphanJobsContainersAndNetworks(t *testing.T) {
+	ex, runner, _ := newTestExecutor(t)
+	orphan := filepath.Join(ex.cfg.RootDir, "jobs", "orphan-1")
+	if err := os.MkdirAll(orphan, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rec := jobRecord{
+		ID: "orphan-1", SessionID: "sess-1", SnapshotID: "snap", Preset: "test",
+		Status: string(JobRunning), AppContainer: "app-1", PGContainer: "pg-1", Network: "net-1",
+	}
+	raw, _ := json.Marshal(rec)
+	if err := os.WriteFile(filepath.Join(orphan, "job.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runner.extraPS = "stray-container"
+
+	out, err := ex.Reconcile(context.Background())
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if len(out.Failures) != 0 {
+		t.Fatalf("unexpected reconcile failures: %v", out.Failures)
+	}
+	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+		t.Fatal("orphan job dir must be removed")
+	}
+	for _, want := range []string{"app-1", "pg-1", "stray-container"} {
+		found := false
+		for _, got := range out.RemovedContainers {
+			if got == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("container %s not reaped: %+v", want, out)
+		}
+	}
+	if len(out.RemovedNetworks) == 0 {
+		t.Fatalf("orphan network not reaped: %+v", out)
+	}
+}
+
+func TestExecRunnerEnforcesWallClockBudget(t *testing.T) {
+	budget := sandbox.DefaultExecBudget()
+	budget.WallClock = 100 * time.Millisecond
+	res, err := ExecRunner{}.Run(context.Background(), []string{"sh", "-c", "sleep 5"}, budget)
+	if err == nil && res.ExitCode == 0 {
+		t.Fatalf("budget must terminate the command, got %+v", res)
+	}
+	if !res.TimedOut && !res.Canceled && res.ExitCode == 0 {
+		t.Fatalf("expected timeout/cancel signal, got %+v", res)
+	}
+}
+
+// ---- 小工具 ----
+
+func contains(argv []string, want string) bool {
+	for _, arg := range argv {
+		if arg == want {
+			return true
+		}
+	}
+	return false
+}
+
+func containsPrefix(argv []string, prefix string) bool {
+	for _, arg := range argv {
+		if strings.HasPrefix(arg, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsPair(argv []string, flag, value string) bool {
+	if value == "" {
+		return contains(argv, flag)
+	}
+	for i := 0; i+1 < len(argv); i++ {
+		if argv[i] == flag && argv[i+1] == value {
+			return true
+		}
+	}
+	return false
+}

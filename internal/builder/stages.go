@@ -1,0 +1,371 @@
+package builder
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Dailiduzhou/shipmate/internal/sandbox"
+)
+
+// buildStage：在作业目录内起私有 buildkitd（--network=none），再以 buildctl
+// 从冻结快照上下文构建镜像（--output type=docker，仅本机，不推送）。
+func (e *Executor) buildStage(j *job) error {
+	sock := filepath.Join(j.dir, "buildkit.sock")
+	state := filepath.Join(j.dir, "buildkit-state")
+	if err := os.MkdirAll(state, 0o700); err != nil {
+		return err
+	}
+	daemonArgv := []string{e.cfg.BuildkitBinary, "--network=none", "--root", state, "--address", "unix://" + sock}
+	dctx, dcancel := context.WithCancel(j.ctx)
+	defer dcancel()
+
+	daemonErr := make(chan error, 1)
+	go func() {
+		res, err := e.runner.Run(dctx, daemonArgv, e.cfg.JobBudget)
+		j.capture(res)
+		if err != nil {
+			daemonErr <- err
+			return
+		}
+		if res.ExitCode != 0 {
+			daemonErr <- fmt.Errorf("%w: exit %d", ErrDaemonExited, res.ExitCode)
+			return
+		}
+		daemonErr <- nil
+	}()
+
+	if err := waitForSocket(j.ctx, sock, e.cfg.BuildkitReadyTimeout, daemonErr); err != nil {
+		return err
+	}
+
+	contextDir := filepath.Join(j.dir, "context")
+	buildArgv := []string{e.cfg.BuildctlBinary, "--addr", "unix://" + sock, "build",
+		"--frontend", "dockerfile.v0",
+		"--local", "context=" + contextDir,
+		"--local", "dockerfile=" + contextDir,
+		"--output", "type=docker,name=" + j.image}
+	res, err := e.runner.Run(j.ctx, buildArgv, e.cfg.JobBudget)
+	j.capture(res)
+	if err != nil {
+		return err
+	}
+	if res.ExitCode != 0 {
+		return fmt.Errorf("buildkit build failed: exit %d", res.ExitCode)
+	}
+	dcancel()
+	select {
+	case <-daemonErr:
+	case <-time.After(5 * time.Second):
+	}
+	return nil
+}
+
+// checksStage：临时库 + 一次性迁移 + 候选容器启动 + 契约黑盒验证 + SIGTERM 收敛。
+func (e *Executor) checksStage(j *job) error {
+	p := j.preset
+	label := "shipmate.build=" + string(j.id)
+	network := "shipmate-build-" + string(j.id)
+
+	docker := func(argv ...string) (sandbox.ExecResult, error) {
+		res, err := e.runner.Run(j.ctx, append([]string{e.cfg.DockerBinary}, argv...), e.cfg.JobBudget)
+		j.capture(res)
+		return res, err
+	}
+
+	if _, err := docker("network", "create", "--label", label, network); err != nil {
+		return err
+	}
+	j.setNetwork(network)
+
+	pgName := network + "-pg"
+	pgEnv := filepath.Join(j.dir, "pg.env")
+	if err := os.WriteFile(pgEnv, []byte(strings.Join([]string{
+		"POSTGRES_DB=shipmate_build",
+		"POSTGRES_USER=postgres",
+		"POSTGRES_HOST_AUTH_METHOD=trust",
+		"POSTGRES_PASSWORD=" + ephemeralSecret(),
+	}, "\n")+"\n"), 0o600); err != nil {
+		return err
+	}
+	if res, err := docker("run", "-d", "--name", pgName, "--network", network,
+		"--label", label, "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+		"--env-file", pgEnv, p.PostgresRef); err != nil {
+		return err
+	} else if res.ExitCode != 0 {
+		return fmt.Errorf("start postgres: exit %d", res.ExitCode)
+	}
+	j.setPostgres(pgName)
+	if err := e.execUntil(j, docker, pgName, []string{"pg_isready", "-U", "postgres"}, p.ReadyTimeout); err != nil {
+		return fmt.Errorf("postgres never became ready: %w", err)
+	}
+
+	cfgPath, secretsDir, appEnv, err := writeAppFiles(j, p, pgName)
+	if err != nil {
+		return err
+	}
+
+	// 一次性迁移（先于应用启动，与生产 expand 顺序一致）。
+	migrateArgv := append([]string{"run", "--rm", "--network", network, "--label", label,
+		"--user", "10001:10001", "--read-only", "--tmpfs", "/tmp:noexec,nosuid,nodev",
+		"--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+		"--mount", "type=bind,src=" + cfgPath + ",dst=/run/config/app.yaml,ro",
+		"--mount", "type=bind,src=" + secretsDir + ",dst=/run/secrets,ro",
+		"--env-file", appEnv, j.image}, renderArgs(p.MigrateArgs, j)...)
+	started := time.Now()
+	migrateRes, err := docker(migrateArgv...)
+	if err != nil {
+		return err
+	}
+	if migrateRes.ExitCode != 0 {
+		j.addCheck(CheckMigrate, false, "exit 0", "exit "+strconv.Itoa(migrateRes.ExitCode), started)
+		return fmt.Errorf("migrate exited %d", migrateRes.ExitCode)
+	}
+	j.addCheck(CheckMigrate, true, "exit 0", "exit 0", started)
+
+	appName := network + "-app"
+	appArgv := append([]string{"run", "-d", "--name", appName, "--network", network, "--label", label,
+		"--user", "10001:10001", "--read-only", "--tmpfs", "/tmp:noexec,nosuid,nodev",
+		"--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--init",
+		"--mount", "type=bind,src=" + cfgPath + ",dst=/run/config/app.yaml,ro",
+		"--mount", "type=bind,src=" + secretsDir + ",dst=/run/secrets,ro",
+		"--env-file", appEnv, j.image}, p.ServeArgs...)
+	if res, err := docker(appArgv...); err != nil {
+		return err
+	} else if res.ExitCode != 0 {
+		return fmt.Errorf("start candidate container: exit %d", res.ExitCode)
+	}
+	j.setApp(appName)
+
+	ip, err := e.inspectIP(j, docker, appName)
+	if err != nil {
+		return err
+	}
+	base := "http://" + ip + ":" + strconv.Itoa(p.AppPort)
+
+	started = time.Now()
+	if err := e.probeUntil(j, "GET", base+"/livez", 200, p.ReadyTimeout); err != nil {
+		j.addCheck(CheckLivez, false, "200", err.Error(), started)
+		return fmt.Errorf("livez not ready: %w", err)
+	}
+	j.addCheck(CheckLivez, true, "200", "200", started)
+
+	started = time.Now()
+	if err := e.probeOnce(j, "GET", base+"/readyz", 200); err != nil {
+		j.addCheck(CheckReadyz, false, "200", err.Error(), started)
+		return fmt.Errorf("readyz failed: %w", err)
+	}
+	j.addCheck(CheckReadyz, true, "200", "200", started)
+
+	started = time.Now()
+	ver, err := e.probeBody(j, "GET", base+"/version")
+	if err != nil {
+		j.addCheck(CheckVersion, false, "200 JSON", err.Error(), started)
+		return fmt.Errorf("version failed: %w", err)
+	}
+	if err := verifyVersionPayload(ver, p.VersionFields); err != nil {
+		j.addCheck(CheckVersion, false, "required fields", err.Error(), started)
+		return err
+	}
+	j.addCheck(CheckVersion, true, "required fields", "ok", started)
+
+	started = time.Now()
+	if err := e.probeOnce(j, "POST", base+"/internal/smoke", 200); err != nil {
+		j.addCheck(CheckSmoke, false, "200", err.Error(), started)
+		return fmt.Errorf("smoke failed: %w", err)
+	}
+	j.addCheck(CheckSmoke, true, "200", "200", started)
+
+	started = time.Now()
+	if res, err := docker("kill", "-s", "TERM", appName); err != nil {
+		return err
+	} else if res.ExitCode != 0 {
+		return fmt.Errorf("send SIGTERM: exit %d", res.ExitCode)
+	}
+	if err := e.probeUntilStatus(j, "GET", base+"/readyz", 503, p.GracePeriod); err != nil {
+		j.addCheck(CheckSigterm, false, "readyz 503 while draining", err.Error(), started)
+		return fmt.Errorf("SIGTERM did not flip readyz to 503: %w", err)
+	}
+	if err := e.waitExitZero(j, docker, appName, p.GracePeriod); err != nil {
+		j.addCheck(CheckSigterm, false, "container exit 0", err.Error(), started)
+		return fmt.Errorf("graceful shutdown failed: %w", err)
+	}
+	j.addCheck(CheckSigterm, true, "container exit 0", "exit 0", started)
+	return nil
+}
+
+// writeAppFiles 生成宿主配置与临时秘密（0600），供候选容器只读挂载。
+func writeAppFiles(j *job, p Preset, pgHost string) (cfgPath, secretsDir, appEnv string, err error) {
+	dir := filepath.Join(j.dir, "appsec")
+	secretsDir = filepath.Join(dir, "secrets")
+	if err := os.MkdirAll(secretsDir, 0o700); err != nil {
+		return "", "", "", err
+	}
+	cfg := strings.NewReplacer("{{PG_HOST}}", pgHost, "{{DB_NAME}}", "shipmate_build").Replace(p.ConfigYAML)
+	cfgPath = filepath.Join(dir, "app.yaml")
+	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
+		return "", "", "", err
+	}
+	for _, name := range []string{"db_app_password", "db_migrator_password"} {
+		if err := os.WriteFile(filepath.Join(secretsDir, name), []byte(ephemeralSecret()), 0o600); err != nil {
+			return "", "", "", err
+		}
+	}
+	appEnv = filepath.Join(dir, "app.env")
+	env := strings.Join([]string{
+		"APP_CONFIG_FILE=/run/config/app.yaml",
+		"DB_PASSWORD_FILE=/run/secrets/db_app_password",
+	}, "\n") + "\n"
+	if err := os.WriteFile(appEnv, []byte(env), 0o600); err != nil {
+		return "", "", "", err
+	}
+	return cfgPath, secretsDir, appEnv, nil
+}
+
+// renderArgs 用受信值替换迁移参数占位符。
+func renderArgs(args []string, j *job) []string {
+	replacer := strings.NewReplacer(
+		"{{TARGET_VERSION}}", strconv.Itoa(j.preset.MigrationsTargetVersion),
+		"{{TREE_SHA256}}", j.preset.MigrationsSHA256,
+		"{{RELEASE_ID}}", "build-"+string(j.id),
+	)
+	out := make([]string, 0, len(args))
+	for _, arg := range args {
+		out = append(out, replacer.Replace(arg))
+	}
+	return out
+}
+
+func (e *Executor) inspectIP(j *job, docker func(...string) (sandbox.ExecResult, error), name string) (string, error) {
+	res, err := docker("inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", name)
+	if err != nil {
+		return "", err
+	}
+	ip := strings.TrimSpace(string(res.Stdout))
+	if res.ExitCode != 0 || ip == "" {
+		return "", fmt.Errorf("inspect container ip: exit %d", res.ExitCode)
+	}
+	return ip, nil
+}
+
+func (e *Executor) execUntil(j *job, docker func(...string) (sandbox.ExecResult, error), container string, argv []string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		res, err := docker(append([]string{"exec", container}, argv...)...)
+		if err == nil && res.ExitCode == 0 {
+			return nil
+		}
+		if err := sleepOrDone(j.ctx, deadline); err != nil {
+			return err
+		}
+	}
+}
+
+func (e *Executor) probeOnce(j *job, method, url string, want int) error {
+	resp, err := e.cfg.Prober.Do(j.ctx, method, url, 5*time.Second)
+	if err != nil {
+		return err
+	}
+	if resp.Status != want {
+		return fmt.Errorf("%s %s = %d, want %d", method, url, resp.Status, want)
+	}
+	return nil
+}
+
+func (e *Executor) probeBody(j *job, method, url string) ([]byte, error) {
+	resp, err := e.cfg.Prober.Do(j.ctx, method, url, 5*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if resp.Status != 200 {
+		return nil, fmt.Errorf("%s %s = %d, want 200", method, url, resp.Status)
+	}
+	return resp.Body, nil
+}
+
+func (e *Executor) probeUntil(j *job, method, url string, want int, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		if resp, err := e.cfg.Prober.Do(j.ctx, method, url, 2*time.Second); err == nil && resp.Status == want {
+			return nil
+		}
+		if err := sleepOrDone(j.ctx, deadline); err != nil {
+			return err
+		}
+	}
+}
+
+func (e *Executor) probeUntilStatus(j *job, method, url string, want int, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		if resp, err := e.cfg.Prober.Do(j.ctx, method, url, 2*time.Second); err == nil && resp.Status == want {
+			return nil
+		}
+		if err := sleepOrDone(j.ctx, deadline); err != nil {
+			return err
+		}
+	}
+}
+
+func (e *Executor) waitExitZero(j *job, docker func(...string) (sandbox.ExecResult, error), name string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		res, err := docker("inspect", "-f", "{{.State.ExitCode}}", name)
+		if err == nil && res.ExitCode == 0 && strings.TrimSpace(string(res.Stdout)) == "0" {
+			return nil
+		}
+		if err := sleepOrDone(j.ctx, deadline); err != nil {
+			return err
+		}
+	}
+}
+
+// waitForSocket 等待 buildkitd 的 unix socket 出现；守护端提前退出或超时即失败。
+func waitForSocket(ctx context.Context, path string, timeout time.Duration, daemonErr <-chan error) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return nil
+		}
+		select {
+		case err := <-daemonErr:
+			if err != nil {
+				return err
+			}
+			return ErrDaemonExited
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(pollInterval):
+		}
+		if time.Now().After(deadline) {
+			return ErrDaemonNotReady
+		}
+	}
+}
+
+func sleepOrDone(ctx context.Context, deadline time.Time) error {
+	if time.Now().After(deadline) {
+		return errors.New("timeout")
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(pollInterval):
+	}
+	return nil
+}
+
+func ephemeralSecret() string {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		panic("builder: crypto/rand unavailable: " + err.Error())
+	}
+	return hex.EncodeToString(buf)
+}

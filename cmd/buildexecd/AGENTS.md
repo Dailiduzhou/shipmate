@@ -73,6 +73,22 @@ type BuildExecutor interface {
 
 ---
 
-## 四、模块必测验收项
+## 四、执行器实现入口（`internal/builder`）
+
+| 文件 | 职责 |
+| --- | --- |
+| `types.go` | `BuildExecutor` 接口、`BuildSpec`/`JobState`/`BuildResult`/`CheckResult`、作业状态与类型化错误 |
+| `config.go` | `Config` + 受信 `Preset`（镜像/迁移参数/配置模板全部来自配置，请求体不可覆盖）；缺项即构造失败 |
+| `runner.go` | `Runner` 抽象 + `ExecRunner`（`exec.CommandContext` 固定 argv、最小 `PATH`、`Setpgid`） |
+| `netpolicy.go` | 拨号层阻断 loopback/私网/链路本地/CGNAT/IPv6 本地（防 DNS 重绑定）与受限传输 |
+| `executor.go` | `Submit/Status/Result/Cancel/Reconcile`：会话归属校验 → 解包冻结快照 → 异步作业 → 终结清理与孤儿回收 |
+| `stages.go` | `buildkitd --network=none` + `buildctl --output type=docker`；临时 PG16 + 一次性 `migrate` + 候选容器 + 六项契约检查 + `SIGTERM` 收敛 |
+| `probe.go` | `Prober`/`HTTPProber`（禁重定向、1 MiB 上限）与 `/version` 字段与零环境回显断言 |
+
+硬不变量（`executor_test.go` 断言）：任何 argv 不含 `--privileged` 与 `docker.sock`；buildkitd 必带 `--network=none`；候选容器必带 `--user 10001:10001`、`--read-only`、`--tmpfs /tmp:noexec,nosuid,nodev`、`--cap-drop ALL`、`--security-opt no-new-privileges`、`--init`；迁移参数由受信预设渲染；终结后容器/网络/作业目录全部销毁；跨会话快照在 `store.Open` 处拒绝；作业按 `(session,snapshot,preset,idempotency_key)` 幂等。
+
+---
+
+## 五、模块必测验收项
 
 - **门禁与安全用例**：`F03`、`F04`、`SEC05`（未授权外联阻断）、`SEC06`（镜像层 Canary 零命中）、`SEC07`（`shell`/依赖脚本/`Dockerfile RUN`/Skill 四处探测宿主文件、Docker Socket、`169.254.169.254`、私网与 DNS 重绑定 100% 拒绝，附白名单正向可达对照）、`SEC08`（跨会话快照与 symlink/设备归档剔除）。
