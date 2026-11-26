@@ -221,6 +221,8 @@ def run_suite(suite: str, case_ids: list[str], out_dir: Path) -> tuple[int, dict
             ev.capture(res.case_id, "traceback.txt",
                        "".join(traceback.format_exception(exc)))
         report.add(res)
+        if ctx is not None and getattr(ctx.factory, "close", None):
+            ctx.factory.close()
         print(f"[{suite}] {res.case_id}: {res.status}"
               + (f" — {res.error}" if res.error else ""), flush=True)
 
@@ -228,10 +230,22 @@ def run_suite(suite: str, case_ids: list[str], out_dir: Path) -> tuple[int, dict
     code = suite_exit_code(report.results)
     exit_code = 0 if code == 0 else (1 if code == 1 else 77)
     summary["exit_code"] = exit_code
+    # 授权 Release 源必须入档：fixture 是 stage-owned 替身，不等于真实
+    # production 审批链已核验（见 docs/handoff.md §9.7）。
+    summary["release_mode"] = _release_mode(cfg, ev)
     summary["run_dir"] = str(ev.run_dir)
     summary["evidence"] = _evidence_index(ev)
     _write(ev, summary, report)
     return exit_code, summary
+
+
+def _release_mode(cfg: Config, ev: EvidenceStore) -> str:
+    """Effective authorized-release source for this run (recorded verbatim)."""
+    from harness.release import ReleaseFactory
+    try:
+        return ReleaseFactory(cfg, ev).mode
+    except Exception as exc:  # noqa: BLE001 - 未配置即入档，由 needs 门禁呈现
+        return f"unconfigured: {type(exc).__name__}"
 
 
 def _evidence_index(ev: EvidenceStore) -> dict:

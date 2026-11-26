@@ -1,12 +1,16 @@
 """Authorized-release provisioning for DEP/DATA/OPS positive flows.
 
 A *valid* manifest only ever comes from a genuinely approved chain — the
-harness never self-signs one. Two modes (see harness/gh.py docstring):
+harness never self-signs one. Three modes (see harness/gh.py docstring):
 
-``seed``   pre-recorded one-time human approval chain entries
-           (`SHIPMATE_RELEASE_SEED`, schema in README §4);
-``github`` live ops-repo flow: commit requests/prod.json → PR → merge →
-           release.yaml → production-approval → manifest.json Release asset.
+``seed``    pre-recorded one-time human approval chain entries
+            (`SHIPMATE_RELEASE_SEED`, schema in README §4);
+``github``  live ops-repo flow: commit requests/prod.json → PR → merge →
+            release.yaml → production-approval → manifest.json Release asset;
+``fixture`` stage-owned GitHub Releases/Actions stand-in
+            (`SHIPMATE_RELEASE_MODE=fixture`). Explicitly selected, never
+            implied: the real approval chain stays unverified and the run
+            records `release_mode=fixture` in evidence.
 
 Every minted manifest plus its provenance lands in the evidence dir.
 """
@@ -14,16 +18,20 @@ Every minted manifest plus its provenance lands in the evidence dir.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
+import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
+from . import hostpolicy
 from .config import Config
 from .evidence import EvidenceStore
 from .gh import GithubClient
 from .process import run
+from .release_fixture import ReleaseFixture
 from .report import EnvNotProvisioned
 
 SEED_SCHEMA_VERSION = 1
@@ -59,19 +67,66 @@ class ReleaseFactory:
             self._seed = json.loads(Path(cfg.github.release_seed).read_text())
         self._mint_dir = cfg.stage_dir / "manifests"
         self._mint_dir.mkdir(parents=True, exist_ok=True)
+        self._fixture: Optional[ReleaseFixture] = None
+        self._generation = 0
 
     @property
     def mode(self) -> str:
+        want = self.cfg.github.release_mode
+        g = self.cfg.github
+        has_github_chain = bool(g.app_repo and g.ops_repo and g.release_workflow_id and (
+            g.app_token or (g.app_id and g.app_key_path and g.installation_id)))
+        if want == "fixture":
+            return "fixture"
+        if want == "seed":
+            if self._seed is None:
+                raise EnvNotProvisioned(
+                    "SHIPMATE_RELEASE_MODE=seed but no SHIPMATE_RELEASE_SEED file",
+                    "SHIPMATE_RELEASE_SEED")
+            return "seed"
+        if want == "github":
+            if not has_github_chain:
+                raise EnvNotProvisioned(
+                    "SHIPMATE_RELEASE_MODE=github but the ops-repo chain is incomplete",
+                    "SHIPMATE_OPS_REPO+SHIPMATE_RELEASE_WORKFLOW_ID")
+            return "github"
+        if want != "auto":
+            raise EnvNotProvisioned(
+                f"unknown SHIPMATE_RELEASE_MODE={want!r} "
+                "(expected auto|seed|github|fixture)", "SHIPMATE_RELEASE_MODE")
         if self._seed is not None:
             return "seed"
-        g = self.cfg.github
-        if g.app_repo and g.ops_repo and g.release_workflow_id and (
-                g.app_token or (g.app_id and g.app_key_path and g.installation_id)):
+        if has_github_chain:
             return "github"
         raise EnvNotProvisioned(
-            "no authorized-release source configured: neither SHIPMATE_RELEASE_SEED "
-            "nor complete GitHub ops-repo chain credentials are present",
+            "no authorized-release source configured: set SHIPMATE_RELEASE_SEED or the "
+            "complete GitHub ops-repo chain, or opt into the stage-owned fixture "
+            "(SHIPMATE_RELEASE_MODE=fixture) for contract verification",
             "SHIPMATE_RELEASE_SEED or SHIPMATE_OPS_REPO+SHIPMATE_RELEASE_WORKFLOW_ID")
+
+    # ------------------------------------------------------------------
+    @property
+    def fixture_base_url(self) -> str:
+        """Base URL of the stage-owned GitHub stand-in (fixture mode only).
+
+        Started lazily so `deployer rollback/status/reconcile` keep a valid
+        `STUDENT_DEPLOYER_GITHUB_API` even when no case minted a manifest.
+        """
+        if self.mode != "fixture":
+            return ""
+        if self._fixture is None:
+            ids = hostpolicy.repo_ids(self.cfg)
+            self._fixture = ReleaseFixture(
+                ops_repo_id=int(ids["ops_repo_id"]),
+                workflow_id=int(ids["release_workflow_id"]),
+                port=int(os.environ.get("SHIPMATE_RELEASE_FIXTURE_PORT", "17871")))
+            self._fixture.start()
+        return self._fixture.base_url()
+
+    def close(self) -> None:
+        if self._fixture is not None:
+            self._fixture.stop()
+            self._fixture = None
 
     # ------------------------------------------------------------------
     def mint(self, scenario: str, *, case_id: str = "release-factory",
@@ -82,6 +137,8 @@ class ReleaseFactory:
         mode = self.mode
         if mode == "seed":
             release = self._mint_from_seed(scenario, fresh_ttl_hours=fresh_ttl_hours)
+        elif mode == "fixture":
+            release = self._mint_from_fixture(scenario)
         else:
             release = self._mint_from_github(scenario)
         if mutate:
@@ -92,6 +149,12 @@ class ReleaseFactory:
                 else:
                     release.manifest[k] = v
             release.provenance["mutated"] = list(mutate.keys())
+            if self.mode == "fixture":
+                # 负例注入必须让 SUT 真的拉到被篡改的字节：只改本地对象的话
+                # deployer 仍从 fixture 取到未篡改 manifest（DEP03 Leg B 会误判成功）。
+                assert self._fixture is not None
+                self._fixture.register_release(
+                    release.manifest, tag=f"mutant-{release.release_id}")
         release.path = self._write(release, case_id)
         self.ev.capture(case_id, f"manifest-{release.scenario}-{release.release_id}.json",
                         {"manifest": release.manifest, "provenance": release.provenance})
@@ -128,6 +191,81 @@ class ReleaseFactory:
                        generation=int(manifest.get("generation", 0) or 0),
                        provenance={"mode": "seed", "ops_commit": ops_commit,
                                    "recorded_generation": int(entry.get("generation", 0) or 0)})
+
+    # ------------------------------------------------------------------
+    # fixture mode (stage-owned GitHub Releases/Actions stand-in)
+    # ------------------------------------------------------------------
+    def _next_generation(self) -> int:
+        """Monotonic per-suite generation: the verifier rejects
+        `generation <= last_successful_generation` and DEP06 re-applies the same
+        minted manifest, so callers mint exactly once per deploy."""
+        current = 0
+        state_file = Path(self.cfg.deployer.state_dir) / "state.json"
+        if state_file.exists():
+            try:
+                current = int(json.loads(state_file.read_text()).get(
+                    "last_successful_generation") or 0)
+            except (ValueError, json.JSONDecodeError):
+                current = 0
+        self._generation = max(self._generation, current) + 1
+        return self._generation
+
+    def _mint_from_fixture(self, scenario: str) -> Release:
+        """Build the manifest from the stage-recorded candidate field set and
+        publish it through the fixture exactly as GitHub would serve it.
+
+        The SUT still runs every check (`internal/releaseauth.Verifier`):
+        policy, expiry, generation monotonicity, approval run + job, and the
+        `requests/prod.json` binding at `ops_commit`. Only the GitHub side of
+        that chain is stage-owned.
+        """
+        prod = self._prod_for(scenario)
+        ids = hostpolicy.repo_ids(self.cfg)
+        base_url = self.fixture_base_url
+        assert self._fixture is not None
+        generation = self._next_generation()
+        stamp = time.strftime("%Y%m%dt%H%M%Sz", time.gmtime())
+        run_id = 900000 + generation
+        ops_commit = hashlib.sha1(
+            f"{scenario}:{generation}:{ids['ops_repo_id']}".encode()).hexdigest()
+        manifest = {
+            "schema_version": 1,
+            "app_id": "student-app",
+            "environment": "production",
+            # 带运行时间戳：上一轮的 release_id 可能已被 deployer 计入
+            # failed_release_ids（隔离），复用同一 id 会让本轮的首次发布被
+            # 「已隔离，跳过重试」直接跳过。generation 语义不变。
+            "release_id": f"acceptance-{scenario}-{stamp}-g{generation}",
+            "generation": generation,
+            "source_repository_id": ids["app_repo_id"],
+            "source_sha": prod["source_sha"],
+            "build_run_id": str(prod["build_run_id"]),
+            "image": prod["image"],
+            "platform": "linux/amd64",
+            "config_revision": prod["config_revision"],
+            "migration_mode": prod["migration_mode"],
+            "migration_target_version": int(prod["migration_target_version"]),
+            "migrations_sha256": prod["migrations_sha256"],
+            "ops_commit": ops_commit,
+            "approval_run_id": str(run_id),
+            "approval_run_attempt": 1,
+            "expires_at": time.strftime(
+                "%Y-%m-%dT%H:%M:%SZ",
+                time.gmtime(time.time() + 24 * 3600)),
+        }
+        self._fixture.register_run(run_id, run_number=generation,
+                                   head_sha=ops_commit, attempt=1,
+                                   workflow_id=int(ids["release_workflow_id"]))
+        self._fixture.register_prod_record(ops_commit, prod)
+        self._fixture.register_release(manifest, tag=f"{scenario}-g{generation}")
+        return Release(scenario=scenario, manifest=manifest, path=Path(""),
+                       release_id=manifest["release_id"], generation=generation,
+                       provenance={"mode": "fixture", "ops_commit": ops_commit,
+                                   "approval_run_id": str(run_id),
+                                   "github_api": base_url,
+                                   "note": "stage-owned GitHub Releases/Actions stand-in; "
+                                           "the real production approval chain is NOT "
+                                           "exercised by this run"})
 
     # ------------------------------------------------------------------
     # github mode
