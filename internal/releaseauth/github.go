@@ -2,6 +2,7 @@ package releaseauth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -50,16 +51,16 @@ type Release struct {
 }
 
 type Asset struct {
-	ID         int64
-	Name       string
-	URL        string
-	BrowserURL string
+	ID   int64
+	Name string
+	URL  string // GitHub REST API asset URL, not browser_download_url.
 }
 
 // ghAPI 为基于 google/go-github v66 的生产实现（只读面，测试注入伪实现不触网）。
 type ghAPI struct {
 	client   *gh.Client
 	http     *http.Client
+	token    string
 	refCache map[int64][2]string
 	mu       sync.Mutex
 }
@@ -102,7 +103,17 @@ func NewGHClientWithBaseURL(token, apiBaseURL string) GHClient {
 		upload, _ := url.Parse("https://uploads." + u.Host + "/")
 		ghClient.UploadURL = upload
 	}
-	return &ghAPI{client: ghClient, http: &http.Client{Timeout: 30 * time.Second}, refCache: map[int64][2]string{}}
+	assetHTTP := &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("too many GitHub asset redirects")
+		}
+		if ghClient.BaseURL.Scheme == "https" && req.URL.Scheme != "https" {
+			return errors.New("GitHub asset redirect must use HTTPS")
+		}
+		req.Header.Del("Authorization")
+		return nil
+	}}
+	return &ghAPI{client: ghClient, http: assetHTTP, token: token, refCache: map[int64][2]string{}}
 }
 
 // brokenGH 在配置错误时呈现 Fail-Closed（所有调用立即报错）。
@@ -230,7 +241,7 @@ func (g *ghAPI) ListReleases(ctx context.Context, owner, repo string, pageLimit 
 			for _, a := range r.Assets {
 				rel.Assets = append(rel.Assets, Asset{
 					ID: a.GetID(), Name: a.GetName(),
-					URL: a.GetURL(), BrowserURL: a.GetBrowserDownloadURL(),
+					URL: a.GetURL(),
 				})
 			}
 			out = append(out, rel)
@@ -242,11 +253,19 @@ func (g *ghAPI) ListReleases(ctx context.Context, owner, repo string, pageLimit 
 	return out, nil
 }
 
-// DownloadReleaseAsset 以 If-None-Match 条件请求下载资产；跟随 302 至 CDN。
-func (g *ghAPI) DownloadReleaseAsset(ctx context.Context, url, etag string, maxBytes int64) ([]byte, string, bool, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+// DownloadReleaseAsset 鉴权请求 API 资产；CDN 重定向不携带 GitHub 令牌。
+func (g *ghAPI) DownloadReleaseAsset(ctx context.Context, assetURL, etag string, maxBytes int64) ([]byte, string, bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, assetURL, nil)
 	if err != nil {
 		return nil, "", false, err
+	}
+	base := g.client.BaseURL
+	if req.URL.Scheme != base.Scheme || req.URL.Host != base.Host || req.URL.User != nil {
+		return nil, "", false, errors.New("release asset URL must use the configured GitHub API origin")
+	}
+	req.Header.Set("Accept", "application/octet-stream")
+	if g.token != "" {
+		req.Header.Set("Authorization", "Bearer "+g.token)
 	}
 	if etag != "" {
 		req.Header.Set("If-None-Match", etag)

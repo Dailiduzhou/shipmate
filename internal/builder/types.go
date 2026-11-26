@@ -1,7 +1,7 @@
 // Package builder 实现 BuildExecutor（F03/F04 构建侧）：消费不可变 snapshot_id
 // 执行无特权多阶段试构建与契约黑盒验证。硬不变量（由测试断言）：
 //   - 不挂载宿主 docker.sock、从不传 --privileged；
-//   - buildkitd 编译阶段强制 --network=none；
+//   - buildkitd 编译阶段运行在 RootlessKit --net=none 命名空间；
 //   - 构建上下文来自冻结快照（store.Open 归属+完整性校验后解包）；
 //   - 候选容器非 root（10001:10001）、只读根、tmpfs noexec/nosuid/nodev、
 //     cap_drop ALL、no-new-privileges；

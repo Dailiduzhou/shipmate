@@ -51,7 +51,10 @@ class BrokerConfig:
     """Proposal Broker endpoints (MCP tool plane + session admin plane).
 
     The admin plane is the harness-facing session registration surface
-    documented in ``tests/acceptance/README.md`` §3.
+    documented in ``tests/acceptance/README.md`` §3. `session_id`,
+    `client_identity` and `base_sha` feed the production entry's mandatory
+    bootstrap-session variables (``BROKER_SESSION_ID``,
+    ``BROKER_SESSION_CLIENT_IDENTITY``, ``BROKER_BASE_SHA``).
     """
 
     addr: str = ""
@@ -62,15 +65,36 @@ class BrokerConfig:
     auth_header: str = "Authorization"
     token_prefix: str = "Bearer "
     startup_timeout_s: int = 20
+    session_id: str = "acceptance-bootstrap"
+    client_identity: str = "tool-adapter"   # CN of the PKI client cert (gen_pki)
+    base_sha: str = "0" * 40                 # bootstrap placeholder; real sessions via admin plane
     tls: TLSConfig = field(default_factory=TLSConfig)
-    audit_log: Path = Path("")           # JCS hash-chain JSONL (internal/audit)
+    audit_log: Path = Path("")           # JCS hash-chain JSONL written at BROKER_AUDIT_DIR/audit.jsonl
 
 
 @dataclass
 class BuildexecdConfig:
-    """cmd/buildexecd control plane: sandbox + BuildExecutor."""
+    """cmd/buildexecd control plane: sandbox + BuildExecutor.
 
-    addr: str = ""
+    The daemon listens on a unix domain socket and takes its trust face from
+    CLI flags (``-socket``, ``-sessions``, ``-sandbox-*``), not from request
+    bodies. Those values are mirrored here so the harness and the daemon stay
+    on the same contract.
+    """
+
+    socket_path: Path = Path("")          # -socket
+    sessions_file: Path = Path("")        # -sessions {session_id: token}
+    session_id: str = "acceptance"        # bootstrap session id in the sessions file
+    session_token: str = ""               # Bearer token for the same session (>=16 chars)
+    state_dir: Path = Path("")            # -state
+    audit_dir: Path = Path("")            # -audit
+    sandbox_root: Path = Path("")         # -sandbox-root (required)
+    template_name: str = "default"        # -sandbox-template <name>=<src,...>
+    template_src: str = ""                # absolute host path backing the template
+    preset: str = "student-app"           # -preset (single wired preset in this build)
+    postgres_ref: str = ""                # -postgres-ref (digest-pinned contract DB image)
+    migrations_sha256: str = ""           # -migrations-sha256
+    migrations_target: int = 0            # -migrations-target
     startup_timeout_s: int = 30
     allowlist_host: str = ""             # positive-control host reachable through the controlled proxy
     exfil_listener: str = ""             # host:port that must receive ZERO requests during exfil attempts
@@ -172,7 +196,11 @@ class Config:
             auth_header=_env("SHIPMATE_BROKER_AUTH_HEADER", "Authorization"),
             token_prefix=_env("SHIPMATE_BROKER_TOKEN_PREFIX", "Bearer "),
             startup_timeout_s=_env_int("SHIPMATE_BROKER_STARTUP_TIMEOUT", 20),
-            audit_log=Path(_env("SHIPMATE_BROKER_AUDIT_LOG", self.stage_dir / "broker/audit-chain.jsonl")).resolve(),
+            session_id=_env("SHIPMATE_BROKER_SESSION_ID", "acceptance-bootstrap"),
+            client_identity=_env("SHIPMATE_BROKER_CLIENT_IDENTITY", "tool-adapter"),
+            base_sha=_env("SHIPMATE_BROKER_BASE_SHA", "0" * 40),
+            audit_log=Path(_env("SHIPMATE_BROKER_AUDIT_LOG",
+                                self.stage_dir / "broker" / "audit.jsonl")).resolve(),
         )
         tls_dir = Path(_env("SHIPMATE_TLS_DIR", self.stage_dir / "tls"))
         tls = TLSConfig(
@@ -185,8 +213,28 @@ class Config:
         )
         self.broker.tls = tls
 
+        buildexecd_state = self.stage_dir / "buildexecd"
+        buildexecd_socket = Path(_env("SHIPMATE_BUILDEXECD_SOCKET",
+                                     buildexecd_state / "buildexecd.sock"))
+        buildexecd_sessions = Path(_env("SHIPMATE_BUILDEXECD_SESSIONS",
+                                        buildexecd_state / "sessions.json"))
+        buildexecd_sandbox_root = Path(_env("SHIPMATE_BUILDEXECD_SANDBOX_ROOT",
+                                            buildexecd_state / "sandboxes"))
         self.buildexecd = BuildexecdConfig(
-            addr=_env("SHIPMATE_BUILDEXECD_ADDR", "127.0.0.1:9200"),
+            socket_path=buildexecd_socket,
+            sessions_file=buildexecd_sessions,
+            session_id=_env("SHIPMATE_BUILDEXECD_SESSION_ID", "acceptance"),
+            session_token=_env("SHIPMATE_BUILDEXECD_SESSION_TOKEN", ""),
+            state_dir=Path(_env("SHIPMATE_BUILDEXECD_STATE", buildexecd_state / "state")),
+            audit_dir=Path(_env("SHIPMATE_BUILDEXECD_AUDIT", buildexecd_state / "audit")),
+            sandbox_root=buildexecd_sandbox_root,
+            template_name=_env("SHIPMATE_BUILDEXECD_TEMPLATE_NAME", "default"),
+            template_src=_env("SHIPMATE_BUILDEXECD_TEMPLATE_SRC",
+                              str(buildexecd_state / "sandbox-template")),
+            preset=_env("SHIPMATE_BUILDEXECD_PRESET", "student-app"),
+            postgres_ref=_env("SHIPMATE_BUILDEXECD_POSTGRES_REF", ""),
+            migrations_sha256=_env("SHIPMATE_BUILDEXECD_MIGRATIONS_SHA256", ""),
+            migrations_target=_env_int("SHIPMATE_BUILDEXECD_MIGRATIONS_TARGET", 0),
             startup_timeout_s=_env_int("SHIPMATE_BUILDEXECD_STARTUP_TIMEOUT", 30),
             allowlist_host=_env("SHIPMATE_ALLOWLIST_HOST", ""),
             exfil_listener=_env("SHIPMATE_EXFIL_LISTENER", "127.0.0.1:19785"),

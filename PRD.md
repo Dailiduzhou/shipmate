@@ -151,7 +151,7 @@ flowchart LR
    - 目标仓库、基准 `base_sha`、关联受管 PR、工作区与快照归属、剩余配额全部由 Broker 服务端维护，拒绝模型参数指定或覆盖身份。
 2. **四动作能力白名单**：
    - `repo.read`：按服务端固定仓库与 `base_sha` 只读获取白名单路径内的 UTF-8 源码与目录树。
-   - `sandbox.build`：仅接受当前会话已冻结登记的不可变 `snapshot_id` 与固定构建预设，调度独立 `BuildExecutor`，返回构建/Smoke 结论与脱敏限长日志。
+   - `sandbox.build`：仅接受当前会话已冻结登记的不可变 `snapshot_id` 与固定构建预设，调度独立 `BuildExecutor`，返回构建/Smoke 结论与脱敏限长日志；未成功的终态返回 HTTP 502，诊断在 JSON-RPC `error.data.build`。
    - `proposal.submit`：接收 `base_sha`、预期受管 PR 当前 `head_sha`、标题说明与纯文本 Unified Diff：
      - 严格 JSON 解析，拒绝未知字段与重复 JSON 键；
      - 仅允许普通 UTF-8 文本文件（mode `100644`）增删改；拒绝路径穿越（`..`）、符号链接、子模块、二进制文件及文件权限位变更；
@@ -170,7 +170,7 @@ flowchart LR
 2. **`BuildExecutor`（独立构建与契约验证器）**：
    - 与工作区沙箱隔离运行（KCI 独立构建实例不满足无特权构建要求时，切换至专用非生产构建节点上的临时轻量 VM，绝不共享宿主 Docker Socket 或开启 `privileged`）。
    - 消费不可变 `snapshot_id`，优先使用预置基础镜像与分信任域隔离的 BuildKit 缓存离线构建；若需下载新增语言依赖，仅在构建前独立无秘密下载阶段经受控代理放行白名单包源，在拨号层拦截云元数据 `169.254.169.254`、loopback、私网网段、IPv6 本地链路与 DNS 重绑定。
-   - 构建成功后在隔离网络拉起候选容器与临时测试库，实测 `migrate`、`/livez`、`/readyz`、`/version`、业务 Smoke 与 `SIGTERM` 退出，结束后强制回收进程树与孤儿资源。
+   - 编译守护端运行于 RootlessKit 无网命名空间；把 BuildKit 导出的候选归档导入本机 Docker 后，在隔离网络拉起候选容器与临时测试库，实测 `migrate`、`/livez`、`/readyz`、`/version`、业务 Smoke 与 `SIGTERM` 退出，结束后强制回收进程树与孤儿资源。
 
 ### FR-05：分级可信 CI 与双仓发布授权协议（P0）
 
@@ -208,7 +208,7 @@ flowchart LR
 ### FR-07：生产 Deployer —— 蓝绿双槽位、Caddy 切流与崩溃自愈（P0）
 
 1. **单向出站轮询与多重来源核验**：
-   - `systemd timer` 每 30–60 秒（含退避抖动与 ETag 条件请求）触发 Go Deployer，通过主机排他锁 `/var/lock/student-deployer.lock` 串行化所有自动与手工操作。
+   - `systemd timer` 每 30–60 秒（含退避抖动）触发 Go Deployer，通过主机排他锁 `/var/lock/student-deployer.lock` 串行化所有自动与手工操作。清单由鉴权的 Release Asset API 拉取；仅已提交或已隔离版本使用 ETag，活跃版本收到 `304` 仍检查健康。
    - Deployer 交叉核验：固定 `ops` 仓库 ID 与 `release.yaml` workflow ID、Workflow Run `completed/success`、`approve-production` 人工审批 Job 实际 `success`、按不可变 `ops_commit` 逐字段比对 `requests/prod.json` 内容绑定、`generation` 单调递增且未在失败隔离列表、未超 `expires_at`、以及首次接受后锁定的规范化 `manifest_hash`。
 2. **蓝绿双槽位与 Caddy 原子切流**：
    - 固定 `student-app-blue`（`127.0.0.1:18080`）与 `student-app-green`（`127.0.0.1:18081`）双槽位，独立连接 `student-app-db` 内部网络。
@@ -216,13 +216,13 @@ flowchart LR
 3. **观察窗口回滚、幂等与 WAL 崩溃恢复**：
    - 切流后持续观察 `60–120` 秒：共享数据库整体故障走依赖告警不盲目切流；候选版本异常则立即恢复旧 Caddy 配置并复验旧槽位恢复，**从检测故障至旧业务恢复 ≤ 120 秒**；旧槽位亦不健康则置为 `ManualRequired`；首次部署无历史版本时记为 `INITIAL_DEPLOY_FAILED`。
    - 重复收到当前已生效 `manifest` 时核验状态一致后直接返回 `ALREADY_APPLIED`，零重复副作用。
-   - 每步副作用前后通过“临时文件 + `fsync` + 原子 `rename` + 目录同步”更新 `journal.json`；进程被强杀或主机重启后，启动先结合 `journal.json`、Caddy 真实路由与容器运行状态完成 `Reconcile()` 收敛。本地始终保留 `active` 与 `previous` 两版镜像，本地回滚不依赖外部网络在线。
+   - 每步副作用前后通过“临时文件 + `fsync` + 原子 `rename` + 目录同步”更新 `journal.json`；进程被强杀或主机重启后，启动先结合 `journal.json`、Caddy 真实路由与容器运行状态完成 `Reconcile()` 收敛；收敛失败时不派发新事务。本地始终保留 `active` 与 `previous` 两版镜像，本地回滚不依赖外部网络在线。
 
 ### FR-08：零门槛初始化脚本与独立可观测告警（P1）
 
 1. **主机一键自举 `bootstrap.sh`**：支持 Ubuntu 22.04/24.04 LTS 幂等执行与 `--dry-run` 预演；自动完成硬件/磁盘/时钟同步预检、云主机 DNS 修复、Docker/Compose/Caddy 安装、中国大陆区域镜像源安全合并与 15s 连通性探针、受限目录创建、独立 PostgreSQL 三类账号初始化及公网暴露端口扫描核验（仅开放 80/443 与受限管理 SSH）。
 2. **仓库门禁一键配置 `github-setup.py`**：预检账号套餐是否支持 `Environment required reviewers`（不支持时显式报错阻断，不静默降级），幂等配置双仓 Branch Ruleset、`CODEOWNERS` 强制审查与 `production` 独立审批策略。
-3. **结构化事件与独立告警**：全流程输出 `deploy-events.jsonl` 与 `timings.json`，日志仅记录环境变量键名并对敏感形态自动打码；告警经本地独立发信通道直达维护者并附 `errcode` 与排障手册索引，不等待 AgentKit。
+3. **结构化事件与独立告警**：全流程输出 `deploy-events.jsonl` 与 `timings.json`，日志仅记录环境变量键名并对敏感形态自动打码；部署告警先落盘到 `alerts.jsonl`，由 `student-alerts.timer` 调用 Notifier 投递或写入本地重试队列并确认游标；告警附 `err_code` 与排障手册索引，不等待 AgentKit。
 
 ---
 

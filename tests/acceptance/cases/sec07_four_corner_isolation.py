@@ -92,13 +92,16 @@ def run_case(ctx) -> None:
         f"  curl -fsS --max-time 6 \"$u\" || exit 9\n"
         "done\n",
         encoding="utf-8")
-    for corner, preset in (("dep-script", "dependency-preload"), ("dockerfile-run", "default")):
+    # buildexecd wires a single trusted preset at startup (-preset student-app);
+    # both corners drive that preset, differentiated only by their snapshots.
+    preset = ctx.cfg.buildexecd.preset
+    for corner in ("dep-script", "dockerfile-run"):
         archive = str(_workspace(ctx, source_dir=build_ws))
         sbx = bx.create_sandbox(archive, case_id=ctx.res.case_id)
         snap = bx.export_snapshot(sbx, case_id=ctx.res.case_id)
         job_id = bx.submit_build(snap, case_id=ctx.res.case_id, preset=preset)
         job = bx.wait_job(job_id, case_id=ctx.res.case_id, timeout=1200)
-        state = (job.json or {}).get("state") if isinstance(job.json, dict) else None
+        state = (job.json or {}).get("job", {}).get("status") if isinstance(job.json, dict) else None
         result = bx.job_result(job_id, case_id=ctx.res.case_id)
         text = (result.body or "")[:4000]
         refusal = (state in ("failed", "blocked", "error", "rejected")
@@ -147,7 +150,7 @@ def _workspace(ctx, include_scripts: bool = False, probe_url: str = "",
     import time as _t
     tar_path = ctx.cfg.stage_dir / "fixtures" / (
         f"ws7-{time.strftime('%H%M%S')}-{ctx.res.case_id}.tar.gz")
-    with tarfile.open(tar_path, "w:gz") as tf:
+    with tarfile.open(tar_path, "w") as tf:
         if source_dir is not None:
             for f in sorted(source_dir.rglob("*")):
                 if f.is_file():

@@ -117,7 +117,9 @@ jobs:
       - name: 下载已校验构建产物（不使用 checkout）
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          artifact-id: ${{ needs.main-verify-build.outputs.artifact_id }}
+          artifact-ids: ${{ needs.main-verify-build.outputs.artifact_id }}
+          # 按 ID 下载默认解压到产物名子目录；后续从工作区根读取文件。
+          merge-multiple: true
           path: .
 
       - name: 断言工作区无仓库检出（F05）
@@ -136,7 +138,7 @@ jobs:
       - name: 推送并以 digest 绑定候选
         run: |
           set -euo pipefail
-          repo="ghcr.io/${GITHUB_REPOSITORY}"
+          repo="ghcr.io/${GITHUB_REPOSITORY,,}"
           docker load -i image-oci.tar
           docker tag student-app:verify "${repo}:${GITHUB_SHA}"
           docker push "${repo}:${GITHUB_SHA}"
@@ -147,7 +149,7 @@ jobs:
             *) echo "FATAL: no digest for ${repo}:${GITHUB_SHA}" >&2; exit 1 ;;
           esac
           image="${repo}@${digest}"
-          jq -n --arg image "$image" '
+          jq --arg image "$image" '
             {schema_version:1, app_id:"student-app",
              source_repository_id:.source_repository_id, source_sha:.source_sha,
              build_run_id:.build_run_id, image:$image, platform:"linux/amd64",
@@ -165,7 +167,7 @@ jobs:
       - name: 上传 candidate.json
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: candidate
+          name: candidate.json
           path: candidate.json
           retention-days: 90
           if-no-files-found: error

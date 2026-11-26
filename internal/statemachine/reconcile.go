@@ -196,7 +196,7 @@ func (m *Machine) resumeSwitched(ctx context.Context, st *State, j *Journal) (*R
 		msg := "shared PostgreSQL down while resuming Switched phase; refusing blind flip (route left as-is)"
 		_ = m.Events.Emit(m.now(), j.ReleaseID, StepObserveWindow, EventStatusFailed, dur,
 			releaseauth.ErrCodeDependencyDBDown, msg)
-		_ = j.finish(m.Paths.JournalFile, m.now())
+		// 保留 Switched WAL，下一轮在原路由上复验；此轮不得启动新事务。
 		m.sendAlarm(ctx, j.ReleaseID, releaseauth.ErrCodeDependencyDBDown, msg)
 		return &Result{Code: releaseauth.ErrCodeDependencyDBDown, Message: msg}, nil
 	case observeCandidateFault:

@@ -184,11 +184,11 @@ func (m *Machine) Execute(ctx context.Context, cmd Command) (*Result, error) {
 	if err != nil {
 		return &Result{Code: releaseauth.ErrCodeStateDamaged, Message: err.Error()}, nil
 	}
+	if recRes != nil && (recRes.Code != "" || cmd == CmdReconcile) {
+		return recRes, nil
+	}
 	switch cmd {
 	case CmdReconcile:
-		if recRes != nil {
-			return recRes, nil
-		}
 		return &Result{Message: "journal converged, no in-flight transaction"}, nil
 	case CmdRollback:
 		return m.rollbackCommand(ctx, st)
@@ -206,8 +206,14 @@ func (m *Machine) Execute(ctx context.Context, cmd Command) (*Result, error) {
 // Apply 执行一次单向轮询发布（apply 命令主体）：
 // 拉取（ETag/退避）→ 五项核验 → 幂等短路 → 部署事务。
 func (m *Machine) Apply(ctx context.Context, st *State) (*Result, error) {
+	// 仅已提交或已隔离的版本可使用缓存，包括升级前保存的状态。
+	last := st.LastPolledReleaseID
+	etagToSend := ""
+	if !m.AllowManualOverride && last != "" && (last == st.ActiveReleaseID || st.IsFailedRelease(last)) {
+		etagToSend = st.LastETag
+	}
 	start := m.now()
-	raw, etag, notMod, err := m.Source.Fetch(ctx, st.LastETag)
+	raw, etag, notMod, err := m.Source.Fetch(ctx, etagToSend)
 	dur := m.now().Sub(start)
 	if err != nil {
 		if errors.Is(err, releaseauth.ErrNoManifest) {
@@ -220,8 +226,13 @@ func (m *Machine) Apply(ctx context.Context, st *State) (*Result, error) {
 		return &Result{Code: releaseauth.ErrCodeManifestFetchFailed, Message: err.Error()}, nil
 	}
 	if notMod {
-		return &Result{NotModified: true,
-			Message: fmt.Sprintf("manifest unchanged since last poll (etag %s)", etag)}, nil
+		if etagToSend == "" {
+			return &Result{Code: releaseauth.ErrCodeManifestFetchFailed, Message: "unexpected 304 without a terminal release ETag"}, nil
+		}
+		if last == st.ActiveReleaseID {
+			return m.verifyAlreadyApplied(ctx, st)
+		}
+		return &Result{NotModified: true, Skipped: true, Message: "isolated manifest unchanged"}, nil
 	}
 	_ = m.Events.Emit(m.now(), "", StepReleasePoll, EventStatusSuccess, dur, "",
 		fmt.Sprintf("fetched candidate manifest (%d bytes, etag %s)", len(raw), etag))
@@ -239,24 +250,28 @@ func (m *Machine) Apply(ctx context.Context, st *State) (*Result, error) {
 	}
 	_ = m.Events.Emit(m.now(), res.Manifest.ReleaseID, StepVerifyAuthorization, EventStatusSuccess, vDur, "", res.Reason)
 
-	// 首次接受即锁定 ETag 与轮询记录（幂等/跳过路径同样持久化，避免重复下载）。
-	if etag != "" {
-		st.LastETag = etag
-	}
-	st.LastPolledReleaseID = res.Manifest.ReleaseID
-	if err := st.Save(m.Paths.StateFile, m.now()); err != nil {
-		return nil, fmt.Errorf("persist state: %w", err)
-	}
-
+	var result *Result
 	switch res.Outcome {
 	case releaseauth.OutcomeSkippedFailed:
-		return &Result{Skipped: true, Message: res.Reason}, nil
+		result = &Result{Skipped: true, Message: res.Reason}
 	case releaseauth.OutcomeAlreadyApplied:
-		return m.verifyAlreadyApplied(ctx, st, res)
+		result, err = m.verifyAlreadyApplied(ctx, st)
 	case releaseauth.OutcomeAuthorized:
-		return m.deployTransaction(ctx, st, res)
+		result, err = m.deployTransaction(ctx, st, res)
+	default:
+		return nil, fmt.Errorf("unknown verify outcome %q", string(res.Outcome))
 	}
-	return nil, fmt.Errorf("unknown verify outcome %q", string(res.Outcome))
+	if err != nil {
+		return result, err
+	}
+	id := res.Manifest.ReleaseID
+	if (id == st.ActiveReleaseID || st.IsFailedRelease(id)) && (st.LastETag != etag || st.LastPolledReleaseID != id) {
+		st.LastETag, st.LastPolledReleaseID = etag, id
+		if err := st.Save(m.Paths.StateFile, m.now()); err != nil {
+			return nil, fmt.Errorf("persist terminal release ETag: %w", err)
+		}
+	}
+	return result, nil
 }
 
 func releaseIDOf(res *releaseauth.VerifyResult) string {
@@ -268,8 +283,7 @@ func releaseIDOf(res *releaseauth.VerifyResult) string {
 
 // verifyAlreadyApplied 落实 §二.5：同 release 同哈希必须先核容器与路由健康，
 // 才能以退出码 0 幂等返回（DEP06），否则按共享 DB 断连/需人工分类。
-func (m *Machine) verifyAlreadyApplied(ctx context.Context, st *State, res *releaseauth.VerifyResult) (*Result, error) {
-	manifest := res.Manifest
+func (m *Machine) verifyAlreadyApplied(ctx context.Context, st *State) (*Result, error) {
 	if st.ActiveSlot == "" {
 		return &Result{Code: releaseauth.ErrCodeManifestUnauthorized,
 			Message: "manifest claims applied but local state has no active slot"}, nil
@@ -287,31 +301,31 @@ func (m *Machine) verifyAlreadyApplied(ctx context.Context, st *State, res *rele
 	if extErr == nil {
 		extVer, extVerErr = m.Prober.ExternalVersion(ctx)
 	}
-	healthy := localErr == nil && verErr == nil && ver.SourceSha == manifest.SourceSha &&
-		extErr == nil && extVerErr == nil && extVer.SourceSha == manifest.SourceSha
+	healthy := localErr == nil && verErr == nil && ver.SourceSha == st.ActiveSourceSHA &&
+		extErr == nil && extVerErr == nil && extVer.SourceSha == st.ActiveSourceSHA
 	dur := m.now().Sub(start)
 	if healthy {
-		_ = m.Events.Emit(m.now(), manifest.ReleaseID, StepAlreadyAppliedCheck, EventStatusSuccess, dur, "",
+		_ = m.Events.Emit(m.now(), st.ActiveReleaseID, StepAlreadyAppliedCheck, EventStatusSuccess, dur, "",
 			releaseauth.ErrCodeAlreadyApplied+": active slot + external route verified healthy, zero side effects")
 		return &Result{AlreadyApplied: true, Message: fmt.Sprintf(
 			"ALREADY_APPLIED release %s generation %d verified healthy (manifest_hash %s)",
-			manifest.ReleaseID, manifest.Generation, res.ManifestHash)}, nil
+			st.ActiveReleaseID, st.ActiveGeneration, st.ActiveManifestHash)}, nil
 	}
 	// 分类：应用存活但 503（DB 依赖断连）vs 进程死亡/路由错乱。
 	readErr := m.Prober.LocalRead(ctx, st.ActiveSlot)
 	if (localErr != nil && probeKind(localErr) == ProbeUnhealthy) ||
 		(readErr != nil && probeKind(readErr) == ProbeUnhealthy) {
-		msg := fmt.Sprintf("shared PostgreSQL appears down while verifying applied release %s: local= %v; read= %v; external= %v", manifest.ReleaseID, localErr, readErr, extErr)
-		_ = m.Events.Emit(m.now(), manifest.ReleaseID, StepAlreadyAppliedCheck, EventStatusFailed, dur,
+		msg := fmt.Sprintf("shared PostgreSQL appears down while verifying applied release %s: local= %v; read= %v; external= %v", st.ActiveReleaseID, localErr, readErr, extErr)
+		_ = m.Events.Emit(m.now(), st.ActiveReleaseID, StepAlreadyAppliedCheck, EventStatusFailed, dur,
 			releaseauth.ErrCodeDependencyDBDown, msg)
-		m.sendAlarm(ctx, manifest.ReleaseID, releaseauth.ErrCodeDependencyDBDown, msg)
+		m.sendAlarm(ctx, st.ActiveReleaseID, releaseauth.ErrCodeDependencyDBDown, msg)
 		return &Result{Code: releaseauth.ErrCodeDependencyDBDown, Message: msg}, nil
 	}
 	msg := fmt.Sprintf("active deployment %s unhealthy during already-applied verify: local=%v version=%v external=%v",
-		manifest.ReleaseID, localErr, verErr, extErr)
-	_ = m.Events.Emit(m.now(), manifest.ReleaseID, StepAlreadyAppliedCheck, EventStatusFailed, dur,
+		st.ActiveReleaseID, localErr, verErr, extErr)
+	_ = m.Events.Emit(m.now(), st.ActiveReleaseID, StepAlreadyAppliedCheck, EventStatusFailed, dur,
 		releaseauth.ErrCodeManualRequired, msg)
-	return m.freezeManualRequired(ctx, st, manifest.ReleaseID, msg)
+	return m.freezeManualRequired(ctx, st, st.ActiveReleaseID, msg)
 }
 
 // freezeManualRequired 冻结自动轮询并告警（P0）。
@@ -610,7 +624,7 @@ func (m *Machine) switchAndObserve(ctx context.Context, st *State, j *Journal, m
 		msg := "shared PostgreSQL down during observation window; refusing blind traffic flip (candidate remains routed)"
 		_ = m.Events.Emit(m.now(), manifest.ReleaseID, StepObserveWindow, EventStatusFailed, dur,
 			releaseauth.ErrCodeDependencyDBDown, msg)
-		_ = j.finish(m.Paths.JournalFile, m.now())
+		// 路由已切换但 state 尚未提交；保留 Switched WAL 供依赖恢复后继续收敛。
 		m.sendAlarm(ctx, manifest.ReleaseID, releaseauth.ErrCodeDependencyDBDown, msg)
 		return &Result{Code: releaseauth.ErrCodeDependencyDBDown, Message: msg}, nil
 	case observeCandidateFault:

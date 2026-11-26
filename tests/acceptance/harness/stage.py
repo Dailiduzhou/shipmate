@@ -15,6 +15,7 @@ import json
 import os
 import shutil
 import socket
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -637,22 +638,86 @@ class Stage:
     # ------------------------------------------------------------------
     # daemons
     # ------------------------------------------------------------------
+    def _resolve_broker_github_token(self) -> str:
+        """The broker requires a real (limited) GitHub token at startup.
+        Prefer the supplied installation token; otherwise mint one from the
+        App credential chain, exactly as the harness GitHub client would."""
+        if self.cfg.github.app_token:
+            return self.cfg.github.app_token
+        g = self.cfg.github
+        if g.app_id and g.app_key_path and g.installation_id:
+            from .gh import GithubClient
+            return GithubClient(self.cfg, self.ev).app_installation_token()
+        raise EnvNotProvisioned(
+            "broker cannot start without a GitHub installation token: set "
+            "SHIPMATE_GH_APP_TOKEN or the App credential triple "
+            "(SHIPMATE_GH_APP_ID/KEY/INSTALLATION_ID)", "SHIPMATE_GH_APP_TOKEN")
+
+    def _ensure_buildexecd_sessions_file(self) -> None:
+        """Both broker and buildexecd read the same {session_id: token} file;
+        it must exist (with at least one entry) before broker startup, because
+        the broker validates the file while wiring sandbox.build."""
+        bx = self.cfg.buildexecd
+        bx.sessions_file.parent.mkdir(parents=True, exist_ok=True)
+        entries: dict[str, str] = {}
+        if bx.sessions_file.exists():
+            try:
+                entries = json.loads(bx.sessions_file.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError) as exc:
+                raise EnvNotProvisioned(f"invalid buildexecd sessions file: {bx.sessions_file}") from exc
+            if not isinstance(entries, dict) or any(not isinstance(v, str) or len(v) < 16 for v in entries.values()):
+                raise EnvNotProvisioned(f"invalid buildexecd session entries: {bx.sessions_file}")
+        expected = (bx.session_id, self.cfg.broker.session_id)
+        if all(sid in entries for sid in expected):
+            return
+        entries.setdefault(bx.session_id, bx.session_token or _new_session_token())
+        entries.setdefault(self.cfg.broker.session_id, _new_session_token())
+        with tempfile.NamedTemporaryFile(mode="w", dir=bx.sessions_file.parent, encoding="utf-8", delete=False) as f:
+            tmp = Path(f.name)
+            try:
+                json.dump(entries, f)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+                os.replace(tmp, bx.sessions_file)
+            finally:
+                tmp.unlink(missing_ok=True)
+
     def start_broker(self, extra_env: Optional[dict] = None) -> None:
         if "broker" in self.daemons:
             return
-        tls = self.cfg.stage_dir / "tls" / "server"
+        # Production entry (cmd/broker/AGENTS.md §4) reads BROKER_* only.
+        self.gen_pki()
+        tls = self.cfg.broker.tls
+        repo = (self.cfg.github.app_repo or "owner/app").split("/", 1)
+        owner = repo[0]
+        broker_dir = self.cfg.broker.audit_log.parent
+        broker_dir.mkdir(parents=True, exist_ok=True)
         env = {
-            "SHIPMATE_TLS_DIR": str(tls.parent),
-            "SHIPMATE_BROKER_ADDR": self.cfg.broker.addr,
-            "SHIPMATE_BROKER_ADMIN_ADDR": self.cfg.broker.admin_addr,
-            "SHIPMATE_GH_API": self.cfg.github.api_url,
-            "SHIPMATE_GH_APP_ID": self.cfg.github.app_id,
-            "SHIPMATE_GH_APP_KEY": str(self.cfg.github.app_key_path),
-            "SHIPMATE_GH_INSTALLATION_ID": self.cfg.github.installation_id,
-            "SHIPMATE_GH_APP_TOKEN": self.cfg.github.app_token,
-            "SHIPMATE_APP_REPO": self.cfg.github.app_repo,
-            "SHIPMATE_BROKER_AUDIT_LOG": str(self.cfg.broker.audit_log),
+            "BROKER_LISTEN_ADDR": self.cfg.broker.addr,
+            "BROKER_SERVER_CERT": str(tls.dir / "server" / "broker.crt"),
+            "BROKER_SERVER_KEY": str(tls.dir / "server" / "broker.key"),
+            "BROKER_CLIENT_CA": str(tls.ca_cert),
+            "BROKER_AUDIT_DIR": str(broker_dir),
+            "BROKER_REPO_OWNER": owner,
+            "BROKER_GITHUB_TOKEN": self._resolve_broker_github_token(),
+            "BROKER_SESSION_ID": self.cfg.broker.session_id,
+            "BROKER_SESSION_CLIENT_IDENTITY": self.cfg.broker.client_identity,
+            "BROKER_BASE_SHA": self.cfg.broker.base_sha,
+            "BROKER_TOKEN_OUT": str(self.cfg.stage_dir / "broker" / "session-token.json"),
         }
+        if self.cfg.broker.admin_addr:
+            env["BROKER_ADMIN_ADDR"] = self.cfg.broker.admin_addr
+            env["BROKER_ADMIN_PATH"] = self.cfg.broker.admin_path
+            env["BROKER_ADMIN_TOKEN"] = self.cfg.broker.admin_token
+            if self.cfg.github.app_repo:
+                env["BROKER_REPO_FULL_NAME"] = self.cfg.github.app_repo
+        # buildexecd wiring: ADDR/SESSIONS must be configured together (or not at all).
+        if self.cfg.buildexecd.socket_path != Path("") and self.cfg.buildexecd.sessions_file != Path(""):
+            self._ensure_buildexecd_sessions_file()
+            env["BROKER_BUILDEXECD_ADDR"] = str(self.cfg.buildexecd.socket_path)
+            env["BROKER_BUILDEXECD_SESSIONS"] = str(self.cfg.buildexecd.sessions_file)
+        env["BROKER_CI_WORKFLOWS"] = self.cfg.github.pr_checks_workflow or "ci.yaml"
         env.update(extra_env or {})
         proc = BackgroundProc([str(self._bin("broker"))],
                               self.cfg.stage_dir / "logs" / "broker.log", env=env)
@@ -662,22 +727,62 @@ class Stage:
             proc.kill()
             raise EnvNotProvisioned("broker did not come up: " + log[-2000:])
 
-    def start_buildexecd(self, extra_env: Optional[dict] = None) -> None:
+    def start_buildexecd(self, extra_env: Optional[dict] = None,
+                         extra_args: Optional[list] = None) -> None:
         if "buildexecd" in self.daemons:
             return
-        env = {
-            "SHIPMATE_BUILDEXECD_ADDR": self.cfg.buildexecd.addr,
-            "SHIPMATE_ALLOWLIST_HOST": self.cfg.buildexecd.allowlist_host,
-            "SHIPMATE_EXFIL_LISTENER": self.cfg.buildexecd.exfil_listener,
-        }
-        env.update(extra_env or {})
-        proc = BackgroundProc([str(self._bin("buildexecd"))],
-                              self.cfg.stage_dir / "logs" / "buildexecd.log", env=env)
+        # Production entry (cmd/buildexecd/AGENTS.md §5) takes trust-face config
+        # from CLI flags; -sandbox-root and -sandbox-template are mandatory.
+        bx = self.cfg.buildexecd
+        if not Path(bx.template_src).is_dir():
+            raise EnvNotProvisioned("buildexecd sandbox template directory missing", "SHIPMATE_BUILDEXECD_TEMPLATE_SRC")
+        for d in (bx.state_dir, bx.audit_dir, bx.sandbox_root):
+            d.mkdir(parents=True, exist_ok=True)
+        self._ensure_buildexecd_sessions_file()
+        args = [
+            str(self._bin("buildexecd")),
+            "-socket", str(bx.socket_path),
+            "-sessions", str(bx.sessions_file),
+            "-state", str(bx.state_dir),
+            "-audit", str(bx.audit_dir),
+            "-preset", bx.preset,
+            "-sandbox-backend", "local",
+            "-sandbox-root", str(bx.sandbox_root),
+            "-sandbox-template", f"{bx.template_name}={bx.template_src}",
+        ]
+        if bx.postgres_ref:
+            args += ["-postgres-ref", bx.postgres_ref]
+        if bx.migrations_sha256:
+            args += ["-migrations-sha256", bx.migrations_sha256]
+        if bx.migrations_target:
+            args += ["-migrations-target", str(bx.migrations_target)]
+        args += list(extra_args or [])
+        env = dict(extra_env or {})
+        proc = BackgroundProc(args, self.cfg.stage_dir / "logs" / "buildexecd.log",
+                              env=env)
         self.daemons["buildexecd"] = proc
-        if not wait_tcp(self.cfg.buildexecd.addr, self.cfg.buildexecd.startup_timeout_s):
-            log = proc.log_text()
-            proc.kill()
-            raise EnvNotProvisioned("buildexecd did not come up: " + log[-2000:])
+        deadline = time.monotonic() + bx.startup_timeout_s
+        while time.monotonic() < deadline:
+            if bx.socket_path.exists() and self._unix_listening(bx.socket_path):
+                return
+            if not proc.is_running():
+                break
+            time.sleep(0.25)
+        log = proc.log_text()
+        proc.kill()
+        raise EnvNotProvisioned("buildexecd did not come up: " + log[-2000:])
+
+    @staticmethod
+    def _unix_listening(path: Path) -> bool:
+        try:
+            import socket as _socket
+            sock = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+            sock.settimeout(1)
+            sock.connect(str(path))
+            sock.close()
+            return True
+        except OSError:
+            return False
 
     # ------------------------------------------------------------------
     # helpers exposing stage artifacts to cases
@@ -717,6 +822,11 @@ class Stage:
         tmp.write_text(json.dumps(self.state, indent=2, sort_keys=True, default=str),
                        encoding="utf-8")
         os.replace(tmp, self.state_path)
+
+
+def _new_session_token() -> str:
+    import secrets as _secrets
+    return _secrets.token_hex(32)
 
 
 def _write_policy(cfg: Config, path: Path) -> None:

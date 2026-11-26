@@ -28,6 +28,8 @@ type jobRecord struct {
 	AppContainer   string `json:"app_container"`
 	PGContainer    string `json:"pg_container"`
 	Network        string `json:"network"`
+	Image          string `json:"image,omitempty"`
+	BuildRunDir    string `json:"build_run_dir,omitempty"`
 	ErrCode        string `json:"err_code"`
 	Message        string `json:"message"`
 	UpdatedAt      string `json:"updated_at"`
@@ -45,18 +47,19 @@ type job struct {
 	dir    string
 	image  string
 
-	mu        sync.Mutex
-	status    JobStatus
-	stage     string
-	checks    []CheckResult
-	log       []byte
-	errCode   string
-	message   string
-	exitCode  int
-	app       string
-	pg        string
-	network   string
-	startedAt time.Time
+	mu          sync.Mutex
+	status      JobStatus
+	stage       string
+	checks      []CheckResult
+	log         []byte
+	errCode     string
+	message     string
+	exitCode    int
+	app         string
+	pg          string
+	network     string
+	buildRunDir string
+	startedAt   time.Time
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -65,6 +68,12 @@ type job struct {
 	// pendingStatus 在收尾清理完成后才翻转为终态：Status 一旦报告终态，
 	// 容器/网络/作业目录必然已销毁（避免"终态但残留"的观测窗口）。
 	pendingStatus JobStatus
+}
+
+func (j *job) setBuildRunDir(dir string) {
+	j.mu.Lock()
+	j.buildRunDir = dir
+	j.mu.Unlock()
 }
 
 func (j *job) setStatus(status JobStatus) {
@@ -235,10 +244,13 @@ func (e *Executor) Submit(ctx context.Context, spec BuildSpec) (JobID, error) {
 		ctx: jctx, cancel: cancel, done: make(chan struct{}),
 	}
 
+	if err := e.persist(j); err != nil {
+		cancel()
+		_ = os.RemoveAll(dir)
+		return "", fmt.Errorf("builder: persist queued job: %w", err)
+	}
 	e.jobs[id] = j
 	e.byKey[key] = id
-	e.persist(j)
-
 	go e.run(j)
 	return id, nil
 }
@@ -325,7 +337,7 @@ func (e *Executor) fail(j *job, code string, err error) {
 	j.mu.Unlock()
 }
 
-// finish 是唯一的收尾路径：销毁容器/网络/作业目录并落终态记录（跨任务零残留）。
+// finish 清理作业资源后发布内存终态，供轮询和 Cancel 观察。
 func (e *Executor) finish(j *job) {
 	e.cleanup(j)
 	j.mu.Lock()
@@ -333,7 +345,6 @@ func (e *Executor) finish(j *job) {
 		j.status = j.pendingStatus
 	}
 	j.mu.Unlock()
-	e.persist(j)
 }
 
 func (e *Executor) cleanup(j *job) {
@@ -342,32 +353,34 @@ func (e *Executor) cleanup(j *job) {
 	j.mu.Unlock()
 	ctx := context.Background()
 	if app != "" {
-		_, _ = e.runner.Run(ctx, []string{e.cfg.DockerBinary, "rm", "-f", app}, e.cfg.JobBudget)
+		_, _ = e.runner.Run(ctx, []string{e.cfg.DockerBinary, "rm", "-f", "-v", app}, e.cfg.JobBudget)
 	}
 	if pg != "" {
-		_, _ = e.runner.Run(ctx, []string{e.cfg.DockerBinary, "rm", "-f", pg}, e.cfg.JobBudget)
+		_, _ = e.runner.Run(ctx, []string{e.cfg.DockerBinary, "rm", "-f", "-v", pg}, e.cfg.JobBudget)
 	}
 	if network != "" {
 		_, _ = e.runner.Run(ctx, []string{e.cfg.DockerBinary, "network", "rm", network}, e.cfg.JobBudget)
 	}
+	_, _ = e.runner.Run(ctx, []string{e.cfg.DockerBinary, "image", "rm", j.image}, e.cfg.JobBudget)
 	_ = os.RemoveAll(j.dir)
 }
 
-func (e *Executor) persist(j *job) {
+func (e *Executor) persist(j *job) error {
 	j.mu.Lock()
 	rec := jobRecord{
 		ID: string(j.id), SessionID: j.spec.SessionID, SnapshotID: j.spec.SnapshotID,
 		Preset: j.spec.Preset, IdempotencyKey: j.spec.IdempotencyKey,
 		Status: string(j.status), Stage: j.stage, AppContainer: j.app,
-		PGContainer: j.pg, Network: j.network, ErrCode: j.errCode, Message: j.message,
+		PGContainer: j.pg, Network: j.network, Image: j.image, BuildRunDir: j.buildRunDir,
+		ErrCode: j.errCode, Message: j.message,
 		UpdatedAt: time.Now().UTC().Format(time.RFC3339),
 	}
 	j.mu.Unlock()
 	raw, err := json.Marshal(rec)
 	if err != nil {
-		return
+		return err
 	}
-	_ = sandbox.AtomicWriteFile(filepath.Join(j.dir, "job.json"), raw, 0o600)
+	return sandbox.AtomicWriteFile(filepath.Join(j.dir, "job.json"), raw, 0o600)
 }
 
 // Reconcile 回收崩溃遗留的作业目录、容器与网络（启动时与周期任务调用）。
@@ -397,14 +410,24 @@ func (e *Executor) Reconcile(ctx context.Context) (OrphanCleanupResults, error) 
 		if rerr == nil {
 			var rec jobRecord
 			if json.Unmarshal(raw, &rec) == nil {
+				if filepath.Dir(rec.BuildRunDir) == "/tmp" && strings.HasPrefix(filepath.Base(rec.BuildRunDir), "shipmate-bk-") {
+					if err := os.RemoveAll(rec.BuildRunDir); err != nil {
+						out.Failures = append(out.Failures, "rm build runtime dir "+rec.BuildRunDir+": "+err.Error())
+					}
+				}
 				for _, name := range []string{rec.AppContainer, rec.PGContainer} {
 					if name == "" {
 						continue
 					}
-					if _, err := e.runner.Run(ctx, []string{e.cfg.DockerBinary, "rm", "-f", name}, e.cfg.JobBudget); err != nil {
+					if _, err := e.runner.Run(ctx, []string{e.cfg.DockerBinary, "rm", "-f", "-v", name}, e.cfg.JobBudget); err != nil {
 						out.Failures = append(out.Failures, "rm container "+name+": "+err.Error())
 					} else {
 						out.RemovedContainers = append(out.RemovedContainers, name)
+					}
+				}
+				if rec.Image != "" {
+					if _, err := e.runner.Run(ctx, []string{e.cfg.DockerBinary, "image", "rm", rec.Image}, e.cfg.JobBudget); err != nil {
+						out.Failures = append(out.Failures, "rm job image "+rec.Image+": "+err.Error())
 					}
 				}
 				if rec.Network != "" {
@@ -423,31 +446,36 @@ func (e *Executor) Reconcile(ctx context.Context) (OrphanCleanupResults, error) 
 		out.RemovedJobDirs = append(out.RemovedJobDirs, dir)
 	}
 
-	// 标签兜底：任何带 shipmate.build 标签的容器/网络都属本执行器。
-	if res, err := e.runner.Run(ctx, []string{e.cfg.DockerBinary, "ps", "-aq", "--filter", "label=shipmate.build"}, e.cfg.JobBudget); err == nil {
-		for _, line := range strings.Split(strings.TrimSpace(string(res.Stdout)), "\n") {
-			id := strings.TrimSpace(line)
-			if id == "" {
-				continue
-			}
-			if _, err := e.runner.Run(ctx, []string{e.cfg.DockerBinary, "rm", "-f", id}, e.cfg.JobBudget); err != nil {
-				out.Failures = append(out.Failures, "rm orphan container "+id+": "+err.Error())
-				continue
-			}
-			out.RemovedContainers = append(out.RemovedContainers, id)
+	// 周期回收只处理孤儿：列出资源及所属作业，再查实时登记表，避免误删运行中任务。
+	for _, kind := range []struct {
+		list, remove []string
+		removed      *[]string
+	}{
+		{[]string{"ps", "-a"}, []string{"rm", "-f", "-v"}, &out.RemovedContainers},
+		{[]string{"network", "ls"}, []string{"network", "rm"}, &out.RemovedNetworks},
+	} {
+		list := append([]string{e.cfg.DockerBinary}, kind.list...)
+		list = append(list, "--filter", "label=shipmate.build", "--format", `{{.ID}} {{.Label "shipmate.build"}}`)
+		res, err := e.runner.Run(ctx, list, e.cfg.JobBudget)
+		if err != nil || res.ExitCode != 0 {
+			out.Failures = append(out.Failures, fmt.Sprintf("list %s resources: exit %d: %v", kind.list[0], res.ExitCode, err))
+			continue
 		}
-	}
-	if res, err := e.runner.Run(ctx, []string{e.cfg.DockerBinary, "network", "ls", "-q", "--filter", "label=shipmate.build"}, e.cfg.JobBudget); err == nil {
 		for _, line := range strings.Split(strings.TrimSpace(string(res.Stdout)), "\n") {
-			id := strings.TrimSpace(line)
-			if id == "" {
+			fields := strings.Fields(line)
+			if len(fields) != 2 {
 				continue
 			}
-			if _, err := e.runner.Run(ctx, []string{e.cfg.DockerBinary, "network", "rm", id}, e.cfg.JobBudget); err != nil {
-				out.Failures = append(out.Failures, "rm orphan network "+id+": "+err.Error())
+			if j, err := e.lookup(JobID(fields[1])); err == nil && !j.terminal() {
 				continue
 			}
-			out.RemovedNetworks = append(out.RemovedNetworks, id)
+			argv := append([]string{e.cfg.DockerBinary}, kind.remove...)
+			res, err := e.runner.Run(ctx, append(argv, fields[0]), e.cfg.JobBudget)
+			if err != nil || res.ExitCode != 0 {
+				out.Failures = append(out.Failures, fmt.Sprintf("remove orphan %s: exit %d: %v", fields[0], res.ExitCode, err))
+				continue
+			}
+			*kind.removed = append(*kind.removed, fields[0])
 		}
 	}
 	return out, nil

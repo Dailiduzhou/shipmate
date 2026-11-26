@@ -1,9 +1,17 @@
 # 同舟（Shipmate）实现进度 Handoff
 
-> 生成时间：2026-11-26 · 分支 `main` · 工作树干净 · `make self-check` 退出码 `0`
+> 基线快照：2026-11-26 · `main` / `f04d752` · 当时工作树干净 · `make self-check` 退出码 `0`
 > 关联文档：[`implementation.md`](../implementation.md) · [`PRD.md`](../PRD.md) · [`AGENTS.md`](../AGENTS.md)
 
 ---
+
+## 评审修复更新
+
+- App/Ops 固定可信工作流、候选 Artifact 和审批 Job 的名称；Deployer 从鉴权的 Release Asset API 读私有清单，重定向时不携带令牌。
+- WAL 收敛失败停止派发，只为已生效或已隔离版本缓存 ETag；BuildKit 经 RootlessKit 无网运行，导出归档经 `docker load` 后再跑隔离探针。
+- `student-alerts.timer` 消费 Deployer outbox；Broker 保留失败构建的脱敏诊断。
+- 验收 harness 对齐 Unix socket 和 `/v1` 契约。未评审草稿保留在 `tests/acceptance/drafts/`，不计入已实现用例。
+- F01–F10 仍需真实环境执行。下文第一至四节中的提交和测试计数描述原交接基线。
 
 ## 一、一句话状态
 
@@ -62,7 +70,7 @@
 2. **先审计后副作用**：所有动作 `AppendIntent → 副作用 → AppendResult`，失败 `AppendRejected`；账本不可用一律 `503 ERR_AUDIT_UNAVAILABLE`。`rejected` 行必须带真实动作名。
 3. **会话与配额**：会话身份只来自 mTLS + `session_token`；`sandbox.build` 每会话 6 次，**在调用 buildexecd 之前扣减**，失败不退还；跨会话 `snapshot_id` 403。
 4. **buildexecd 双面共用一条信任面**：`BROKER_BUILDEXECD_SESSIONS` 与 buildexecd `-sessions` 必须指向同一份 `{session_id: token}` 文件；broker 侧 `ADDR`/`SESSIONS` 只配其一即启动失败。
-5. **构建硬不变量**：`buildkitd --network=none`；候选容器 `--user 10001:10001 --read-only --tmpfs /tmp:noexec,nosuid,nodev --cap-drop ALL --security-opt no-new-privileges --init`，三类容器均带 `--memory 512m --memory-swap 512m --cpus 1.0 --pids-limit 128`；探针前用 `docker inspect` 实测，任一不符 `ERR_BUILD_CONTRACT_FAILED`。
+5. **构建硬不变量**：`rootlesskit --net=none` 隔离 BuildKit，导出归档后才导入 Docker；候选容器 `--user 10001:10001 --read-only --tmpfs /tmp:noexec,nosuid,nodev --cap-drop ALL --security-opt no-new-privileges --init`，三类容器均带 `--memory 512m --memory-swap 512m --cpus 1.0 --pids-limit 128`；探针前用 `docker inspect` 实测，任一不符 `ERR_BUILD_CONTRACT_FAILED`。
 6. **事件流**：`deploy-events.jsonl` 仅 `success|failure`；`skipped/info` 映射为 success 并加 `"[skipped] "`/`"[info] "` 前缀；成功行的原始 `err_code` 移入 message；无 release 的主机级事件用 `release_id="host"`；`timings.json` 为 per-release `TimingsDoc`。
 7. **deployer 状态文件**：`state.json`/`journal.json` 必须能被收紧后的 `internal/schema` 严格解码（空值合法，非空值必须匹配 `release_id`/`image_digest_ref`/`sha256_hex`）。
 
@@ -72,11 +80,8 @@
 
 1. **真实环境验收（F01–F10）全部未执行**。需要：真实 GitHub 双仓 + Ruleset、`production` Environment 审批、KCI/构建节点、docker 宿主、云主机。
 2. **验收用例缺口**：`SEC08–10`、`DEP01–07`、`DATA01–03`、`OPS01–02` 尚无 `cases/*.py`，对应 `make verify-deploy`/`verify-dr` 会返回 `77`。
-3. **验收 harness 与实现的既有偏差**（跑验收前必须先对齐，属 `tests/acceptance` 模块）：
-   - `harness/buildexec_client.py` 用 `/sandboxes`、`/jobs`、`/health`；实现是 `/v1/sandboxes`、`/v1/builds`、`/v1/builds/{id}`。
-   - `harness/stage.py` 给 broker/buildexecd 的环境变量名与生产入口不一致（生产为 `BROKER_*`、`-sessions`/`-sandbox-*`，并需新增 `BROKER_BUILDEXECD_ADDR`/`_SESSIONS`/`BROKER_CI_WORKFLOWS`）。
-   - `harness/broker_scen.py` 默认 `preset="default"`，buildexecd 默认 `-preset student-app` → 会直接 400。
-4. **受控正向代理（预下载阶段）未实现**：目前只有 `internal/builder/netpolicy.go` 的拨号阻断与 `RestrictedTransport`，`buildkitd` 强制 `--network=none`，新增语言依赖必须预置/预缓存。AGENTS §三.1 的「白名单包源 GET/HEAD 代理」尚缺端点与预下载阶段。
+3. **验收接线已做离线契约校验，未在宿主验证**：harness 使用 Unix socket、真实 `/v1` 路由、生产启动参数和默认 `student-app` preset。尚需 Linux/Docker 宿主验证真实调用；草稿重复用例不参与发现。
+4. **受控正向代理（预下载阶段）未实现**：目前只有 `internal/builder/netpolicy.go` 的拨号阻断与 `RestrictedTransport`，编译期 BuildKit 运行在 RootlessKit 无网命名空间。默认 App Dockerfile 引用外部 frontend、基础镜像和 Go 模块；当前未自动向每作业 BuildKit 预置这些输入，Docker 守护端已有镜像不等同于 BuildKit 的离线缓存。AGENTS §三.1 的「白名单包源 GET/HEAD 代理」尚缺端点与预下载阶段。
 5. **KCI 后端未装配**：`internal/sandbox/kci.go` 已实现，但 `cmd/buildexecd` 只装配 `local`（`-sandbox-backend` 非 `local` 直接启动失败），KCI 接缝留给受信调度器。
 6. **agent 模块不是可运行编排**：按规范是离线骨架，真实 KSADK/LangGraph 绑定与 KCI 沙箱接入未做。
 7. **`AtomicWriteFile` 存在多份副本**（audit/statemachine/sandbox/notifier），当前按「底层包禁止内部依赖」豁免，未收敛。
@@ -85,7 +90,7 @@
 
 ## 七、下一步建议（按顺序）
 
-1. **对齐 acceptance harness 契约**（第 6 节第 3 项），再补 `SEC08–10 / DEP / DATA / OPS` case；否则 `make verify-*` 永远 `77`。
+1. **验证实际 harness 接线**（第 6 节第 3 项），评审和补齐 `SEC08–10 / DEP / DATA / OPS` 用例；未完成的验收不计为通过。
 2. **阶段一/二真机验收**：`github-setup.py` 建双仓与 Ruleset → 跑 F01/F02/F05；构建节点跑 F03/F04；宿主跑 `make dev-up && make smoke`。
 3. **阶段三**：`make verify-deploy`（DEP01–07、DATA01–03）+ 观察窗口回滚计时。
 4. **阶段四**：`SIGKILL` 收敛（F07）、`bootstrap.sh` 空白机（F08）、断 AgentKit（F09）、`restore-verify.sh` RTO（F10）。

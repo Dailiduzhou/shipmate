@@ -62,7 +62,7 @@ type BuildExecutor interface {
 ## 三、防 DNS 重绑定受控代理与资源回收
 
 1. **两阶段网络隔离**：
-   - `buildkitd` 镜像编译阶段强制 `--network=none`，仅使用预置基础镜像（锁定 `@sha256:digest`）与按信任域物理隔离的缓存（不可信试构建缓存与 `main` 发布缓存严禁混用）。
+   - Linux 构建节点安装 `rootlesskit`、BuildKit 与 Docker，并为 buildexecd 的非特权账号配置 user namespace、subuid 与 subgid。每个作业以 `rootlesskit --net=none --port-driver=none --pidns` 启动独立 `buildkitd`；OCI worker 的 `host` 指该无网命名空间，不是宿主网络。基础镜像和依赖须预置，试构建缓存与 `main` 发布缓存不混用。
    - 若需预下载新增语言依赖，仅在独立无秘密预下载阶段经 `buildexecd` 内置受控正向代理访问白名单包源（限制域名、方法 `GET/HEAD`、响应大小上限，禁跨域重定向），并在 `net.Dialer.Control` 层对 DNS 解析后的最终目标 IP 强制阻断：
      - **IPv4 阻断网段**：`127.0.0.0/8`、`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`169.254.0.0/16`（含云元数据 `169.254.169.254`）、`100.64.0.0/10`；
      - **IPv6 阻断网段**：`::1/128`、`fc00::/7`、`fe80::/10` 及 IPv4-mapped IPv6 私网地址。
@@ -82,10 +82,10 @@ type BuildExecutor interface {
 | `runner.go` | `Runner` 抽象 + `ExecRunner`（`exec.CommandContext` 固定 argv、最小 `PATH`、`Setpgid`） |
 | `netpolicy.go` | 拨号层阻断 loopback/私网/链路本地/CGNAT/IPv6 本地（防 DNS 重绑定）与受限传输 |
 | `executor.go` | `Submit/Status/Result/Cancel/Reconcile`：会话归属校验 → 解包冻结快照 → 异步作业 → 终结清理与孤儿回收 |
-| `stages.go` | `buildkitd --network=none` + `buildctl --output type=docker`；临时 PG16 + 一次性 `migrate` + 候选容器 + 契约检查（hardening/migrate/livez/readyz/version/smoke/sigterm）+ `SIGTERM` 收敛 |
+| `stages.go` | RootlessKit 无网构建 → `buildctl` 导出作业私有 Docker tar → `docker load` → Docker 内部网络上的临时 PG16、迁移、候选容器与契约检查 |
 | `probe.go` | `Prober`/`HTTPProber`（禁重定向、1 MiB 上限）与 `/version` 字段与零环境回显断言 |
 
-硬不变量（`executor_test.go` 断言）：任何 argv 不含 `--privileged` 与 `docker.sock`；buildkitd 必带 `--network=none`；候选容器（以及 `--read-only` 的迁移容器）必带 `--user 10001:10001`、`--read-only`、`--tmpfs /tmp:noexec,nosuid,nodev`、`--cap-drop ALL`、`--security-opt no-new-privileges`，候选容器另带 `--init`；临时 PG、迁移与候选容器一律带 `--memory 512m`、`--memory-swap 512m`、`--cpus 1.0`、`--pids-limit 128`；候选容器启动后以 `docker inspect` 实测 user/readonly/init/capdrop/no-new-privileges，任一不符即 `ERR_BUILD_CONTRACT_FAILED`；迁移参数由受信预设渲染；终结后容器/网络/作业目录全部销毁；跨会话快照在 `store.Open` 处拒绝；作业按 `(session,snapshot,preset,idempotency_key)` 幂等。
+硬不变量（`executor_test.go` 断言）：任何 argv 不含 `--privileged` 与 `docker.sock`；BuildKit 守护进程必须由 RootlessKit 启动并带 `--net=none --port-driver=none`，Docker 归档导入成功后才启动契约检查；候选容器（以及 `--read-only` 的迁移容器）必带 `--user 10001:10001`、`--read-only`、`--tmpfs /tmp:noexec,nosuid,nodev`、`--cap-drop ALL`、`--security-opt no-new-privileges`，候选容器另带 `--init`；临时 PG、迁移与候选容器一律带 `--memory 512m`、`--memory-swap 512m`、`--cpus 1.0`、`--pids-limit 128`；候选容器启动后以 `docker inspect` 实测 user/readonly/init/capdrop/no-new-privileges，任一不符即 `ERR_BUILD_CONTRACT_FAILED`；迁移参数由受信预设渲染；终结后清理容器、匿名卷、作业镜像、内部网络与作业目录；跨会话快照在 `store.Open` 处拒绝；作业按 `(session,snapshot,preset,idempotency_key)` 幂等。
 
 ---
 

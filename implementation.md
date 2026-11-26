@@ -95,9 +95,10 @@ shipmate/                                  # 工作区根（对应控制面主�
 | **Broker** | `ERR_MCP_METHOD_NOT_FOUND` | MCP 方法/工具不在四动作白名单 | JSON-RPC 错误 + `rejected` 审计 |
 | **Broker** | `ERR_REPO_READ_FAILED` | 仓库读取适配器失败（哈希不符、截断 tree、symlink、超限、重定向） | 502，响应零内容外泄 |
 | **Broker** | `ERR_QUOTA_EXCEEDED` | 会话配额或速率超限 | 429/403 拒绝 |
-| **BuildExecutor** | `ERR_BUILD_FAILED` | `buildkitd`/`buildctl` 失败、超时或超出执行预算 | 作业置 `failed`，销毁临时库/候选容器与作业目录，反馈脱敏日志尾巴 |
+| **BuildExecutor** | `ERR_BUILD_FAILED` | 隔离 BuildKit 启动、构建或 Docker 导入失败，或超出执行预算 | 作业置 `failed`，清理作业资源；Broker HTTP 502 `error.data.build` 附脱敏日志和检查项 |
 | **BuildExecutor** | `ERR_BUILD_CONTRACT_FAILED` | 候选镜像契约黑盒验证失败（启动/`/livez`/`/readyz`/`/version`/`/internal/smoke`/迁移/SIGTERM） | 记录失败项与期望/实际，销毁全部临时资源，不产出候选 |
-| **BuildExecutor** | `ERR_BUILD_CANCELED` | 作业被 `Cancel` 取消 | 终止进程组、销毁容器/网络/作业目录，状态置 `canceled` |
+| **BuildExecutor** | `ERR_BUILD_CANCELED` | 作业被 `Cancel` 取消 | 终止并回收作业资源；Broker HTTP 502 `error.data.build` 附脱敏诊断 |
+| **Notifier** | `drain-deployer` 退出 `2/4/5` | 分别为参数错误、通道配置错误和部署 outbox 处理失败 | 不推进未投递且未入重试队列告警的游标；由 `student-alerts.timer` 再次投递 |
 | **Notifier** | `ERR_SESSION_CLOSED` | Webhook 命中的会话已关闭/超预算 | 丢弃该事件，记录结构化日志，不唤醒 |
 | **Notifier** | `ERR_SESSION_HEAD_REWIND` | 事件 `head_sha` 早于会话当前基线（回退/重放） | 丢弃并记录，不唤醒 |
 | **Deployer** | `ERR_CANDIDATE_REJECTED` (`8`) | 切流前候选未就绪（healthy/`/readyz`/`/version`/`/internal/smoke` 任一失败） | 中止并销毁候选槽位，活跃旧槽位零中断 |

@@ -402,20 +402,11 @@ func (h *Handler) sandboxBuild(w http.ResponseWriter, r *http.Request, session *
 			&rpcError{id: request.id, number: -32000, message: "Build failed"})
 		return
 	}
-	if _, err := h.audit.AppendResult("broker", session.SessionID, buildTool, nil); err != nil {
-		writeError(w, http.StatusServiceUnavailable, audit.ErrCodeAuditUnavailable)
-		return
-	}
-	if out.Status == "failed" || out.Status == "canceled" {
-		code := "ERR_BUILD_FAILED"
-		if out.Status == "canceled" {
-			code = "ERR_BUILD_CANCELED"
-		}
-		h.rejectAction(w, session.SessionID, http.StatusBadGateway, code, buildTool,
-			&rpcError{id: request.id, number: -32000, message: "Build did not succeed"})
-		return
-	}
 	logs := h.filter.Clean(out.LogTail)
+	for i := range out.Checks {
+		out.Checks[i].Expected = h.filter.Clean(out.Checks[i].Expected).Text
+		out.Checks[i].Actual = h.filter.Clean(out.Checks[i].Actual).Text
+	}
 	result := struct {
 		JobID           string       `json:"job_id"`
 		Status          string       `json:"status"`
@@ -425,6 +416,24 @@ func (h *Handler) sandboxBuild(w http.ResponseWriter, r *http.Request, session *
 		LogTail         string       `json:"log_tail"`
 		BuildsRemaining int          `json:"builds_remaining"`
 	}{out.JobID, out.Status, out.ExitCode, out.ErrCode, out.Checks, logs.Text, remaining}
+	if out.Status == "failed" || out.Status == "canceled" {
+		code := "ERR_BUILD_FAILED"
+		if out.Status == "canceled" {
+			code = "ERR_BUILD_CANCELED"
+		}
+		if _, err := h.audit.AppendRejected("broker", session.SessionID, buildTool, nil); err != nil {
+			writeError(w, http.StatusServiceUnavailable, audit.ErrCodeAuditUnavailable)
+			return
+		}
+		writeJSON(w, http.StatusBadGateway, map[string]any{"jsonrpc": "2.0", "id": request.id, "error": map[string]any{
+			"code": -32000, "message": "Build did not succeed", "data": map[string]any{"code": code, "build": result},
+		}})
+		return
+	}
+	if _, err := h.audit.AppendResult("broker", session.SessionID, buildTool, nil); err != nil {
+		writeError(w, http.StatusServiceUnavailable, audit.ErrCodeAuditUnavailable)
+		return
+	}
 	text, _ := json.Marshal(result)
 	respond(w, request.id, map[string]any{
 		"structuredContent": result,

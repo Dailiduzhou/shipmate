@@ -15,20 +15,40 @@ import (
 	"github.com/Dailiduzhou/shipmate/internal/sandbox"
 )
 
-// buildStage：在作业目录内起私有 buildkitd（--network=none），再以 buildctl
-// 从冻结快照上下文构建镜像（--output type=docker，仅本机，不推送）。
+// buildStage 在 RootlessKit 的无网络命名空间中启动私有 BuildKit，
+// 把 Docker exporter 的归档导入本机构建节点，不推送镜像。
 func (e *Executor) buildStage(j *job) error {
-	sock := filepath.Join(j.dir, "buildkit.sock")
+	// 持久作业路径含完整摘要，不能用作 Linux 108 字节限制的 Unix socket 路径。
+	runDir, err := os.MkdirTemp("/tmp", "shipmate-bk-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(runDir)
+	j.setBuildRunDir(runDir)
+	if err := e.persist(j); err != nil {
+		return fmt.Errorf("record BuildKit runtime directory: %w", err)
+	}
+	sock := filepath.Join(runDir, "buildkit.sock")
 	state := filepath.Join(j.dir, "buildkit-state")
 	if err := os.MkdirAll(state, 0o700); err != nil {
 		return err
 	}
-	daemonArgv := []string{e.cfg.BuildkitBinary, "--network=none", "--root", state, "--address", "unix://" + sock}
+	daemonArgv := []string{"rootlesskit", "--net=none", "--port-driver=none", "--pidns", "--state-dir=" + filepath.Join(runDir, "rootlesskit"),
+		e.cfg.BuildkitBinary, "--rootless", "--oci-worker-net=host", "--containerd-worker=false",
+		"--root", state, "--addr", "unix://" + sock}
 	dctx, dcancel := context.WithCancel(j.ctx)
-	defer dcancel()
+	daemonDone := make(chan struct{})
+	defer func() {
+		dcancel()
+		select {
+		case <-daemonDone:
+		case <-time.After(5 * time.Second):
+		}
+	}()
 
 	daemonErr := make(chan error, 1)
 	go func() {
+		defer close(daemonDone)
 		res, err := e.runner.Run(dctx, daemonArgv, e.cfg.JobBudget)
 		j.capture(res)
 		if err != nil {
@@ -47,11 +67,12 @@ func (e *Executor) buildStage(j *job) error {
 	}
 
 	contextDir := filepath.Join(j.dir, "context")
+	archive := filepath.Join(j.dir, "candidate.tar")
 	buildArgv := []string{e.cfg.BuildctlBinary, "--addr", "unix://" + sock, "build",
-		"--frontend", "dockerfile.v0",
+		"--frontend", "dockerfile.v0", "--opt", "platform=" + j.preset.Platform,
 		"--local", "context=" + contextDir,
 		"--local", "dockerfile=" + contextDir,
-		"--output", "type=docker,name=" + j.image}
+		"--output", "type=docker,name=" + j.image + ",dest=" + archive}
 	res, err := e.runner.Run(j.ctx, buildArgv, e.cfg.JobBudget)
 	j.capture(res)
 	if err != nil {
@@ -62,8 +83,17 @@ func (e *Executor) buildStage(j *job) error {
 	}
 	dcancel()
 	select {
-	case <-daemonErr:
+	case <-daemonDone:
 	case <-time.After(5 * time.Second):
+		return fmt.Errorf("buildkit daemon did not stop after export")
+	}
+	res, err = e.runner.Run(j.ctx, []string{e.cfg.DockerBinary, "load", "--input", archive}, e.cfg.JobBudget)
+	j.capture(res)
+	if err != nil {
+		return err
+	}
+	if res.ExitCode != 0 {
+		return fmt.Errorf("docker load failed: exit %d", res.ExitCode)
 	}
 	return nil
 }
@@ -80,22 +110,24 @@ func (e *Executor) checksStage(j *job) error {
 		return res, err
 	}
 
-	if _, err := docker("network", "create", "--label", label, network); err != nil {
+	if res, err := docker("network", "create", "--internal", "--label", label, network); err != nil {
 		return err
+	} else if res.ExitCode != 0 {
+		return fmt.Errorf("create contract network: exit %d", res.ExitCode)
 	}
 	j.setNetwork(network)
 
 	pgName := network + "-pg"
+	password := ephemeralSecret()
 	pgEnv := filepath.Join(j.dir, "pg.env")
 	if err := os.WriteFile(pgEnv, []byte(strings.Join([]string{
 		"POSTGRES_DB=shipmate_build",
 		"POSTGRES_USER=postgres",
-		"POSTGRES_HOST_AUTH_METHOD=trust",
-		"POSTGRES_PASSWORD=" + ephemeralSecret(),
+		"POSTGRES_PASSWORD=" + password,
 	}, "\n")+"\n"), 0o600); err != nil {
 		return err
 	}
-	if res, err := docker("run", "-d", "--name", pgName, "--network", network,
+	if res, err := docker("run", "-d", "--name", pgName, "--network", network, "--pull=never", "--user", "postgres",
 		"--label", label, "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
 		"--memory", "512m", "--memory-swap", "512m", "--cpus", "1.0", "--pids-limit", "128",
 		"--env-file", pgEnv, p.PostgresRef); err != nil {
@@ -104,22 +136,22 @@ func (e *Executor) checksStage(j *job) error {
 		return fmt.Errorf("start postgres: exit %d", res.ExitCode)
 	}
 	j.setPostgres(pgName)
-	if err := e.execUntil(j, docker, pgName, []string{"pg_isready", "-U", "postgres"}, p.ReadyTimeout); err != nil {
+	if err := e.execUntil(j, docker, pgName, []string{"pg_isready", "-h", "127.0.0.1", "-U", "postgres"}, p.ReadyTimeout); err != nil {
 		return fmt.Errorf("postgres never became ready: %w", err)
 	}
 
-	cfgPath, secretsDir, appEnv, err := writeAppFiles(j, p, pgName)
+	cfgPath, passwordPath, appEnv, err := writeAppFiles(j, p, pgName, password)
 	if err != nil {
 		return err
 	}
 
 	// 一次性迁移（先于应用启动，与生产 expand 顺序一致）。
-	migrateArgv := append([]string{"run", "--rm", "--network", network, "--label", label,
+	migrateArgv := append([]string{"run", "--rm", "--pull=never", "--network", network, "--label", label,
 		"--user", "10001:10001", "--read-only", "--tmpfs", "/tmp:noexec,nosuid,nodev",
 		"--cap-drop", "ALL", "--security-opt", "no-new-privileges",
 		"--memory", "512m", "--memory-swap", "512m", "--cpus", "1.0", "--pids-limit", "128",
 		"--mount", "type=bind,src=" + cfgPath + ",dst=/run/config/app.yaml,ro",
-		"--mount", "type=bind,src=" + secretsDir + ",dst=/run/secrets,ro",
+		"--mount", "type=bind,src=" + passwordPath + ",dst=/run/secrets/db_app_password,ro",
 		"--env-file", appEnv, j.image}, renderArgs(p.MigrateArgs, j)...)
 	started := time.Now()
 	migrateRes, err := docker(migrateArgv...)
@@ -133,12 +165,12 @@ func (e *Executor) checksStage(j *job) error {
 	j.addCheck(CheckMigrate, true, "exit 0", "exit 0", started)
 
 	appName := network + "-app"
-	appArgv := append([]string{"run", "-d", "--name", appName, "--network", network, "--label", label,
+	appArgv := append([]string{"run", "-d", "--pull=never", "--name", appName, "--network", network, "--label", label,
 		"--user", "10001:10001", "--read-only", "--tmpfs", "/tmp:noexec,nosuid,nodev",
 		"--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--init",
 		"--memory", "512m", "--memory-swap", "512m", "--cpus", "1.0", "--pids-limit", "128",
 		"--mount", "type=bind,src=" + cfgPath + ",dst=/run/config/app.yaml,ro",
-		"--mount", "type=bind,src=" + secretsDir + ",dst=/run/secrets,ro",
+		"--mount", "type=bind,src=" + passwordPath + ",dst=/run/secrets/db_app_password,ro",
 		"--env-file", appEnv, j.image}, p.ServeArgs...)
 	if res, err := docker(appArgv...); err != nil {
 		return err
@@ -213,22 +245,21 @@ func (e *Executor) checksStage(j *job) error {
 	return nil
 }
 
-// writeAppFiles 生成宿主配置与临时秘密（0600），供候选容器只读挂载。
-func writeAppFiles(j *job, p Preset, pgHost string) (cfgPath, secretsDir, appEnv string, err error) {
+// writeAppFiles 只生成作业内临时数据库凭据，宿主父目录 0700；
+// 单文件挂载为只读，候选 UID 10001 只需读取，不依赖宿主 chown。
+func writeAppFiles(j *job, p Preset, pgHost, password string) (cfgPath, passwordPath, appEnv string, err error) {
 	dir := filepath.Join(j.dir, "appsec")
-	secretsDir = filepath.Join(dir, "secrets")
-	if err := os.MkdirAll(secretsDir, 0o700); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", "", "", err
 	}
 	cfg := strings.NewReplacer("{{PG_HOST}}", pgHost, "{{DB_NAME}}", "shipmate_build").Replace(p.ConfigYAML)
 	cfgPath = filepath.Join(dir, "app.yaml")
-	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
+	if err := os.WriteFile(cfgPath, []byte(cfg), 0o444); err != nil {
 		return "", "", "", err
 	}
-	for _, name := range []string{"db_app_password", "db_migrator_password"} {
-		if err := os.WriteFile(filepath.Join(secretsDir, name), []byte(ephemeralSecret()), 0o600); err != nil {
-			return "", "", "", err
-		}
+	passwordPath = filepath.Join(dir, "contract-db-password")
+	if err := os.WriteFile(passwordPath, []byte(password), 0o444); err != nil {
+		return "", "", "", err
 	}
 	appEnv = filepath.Join(dir, "app.env")
 	env := strings.Join([]string{
@@ -238,7 +269,7 @@ func writeAppFiles(j *job, p Preset, pgHost string) (cfgPath, secretsDir, appEnv
 	if err := os.WriteFile(appEnv, []byte(env), 0o600); err != nil {
 		return "", "", "", err
 	}
-	return cfgPath, secretsDir, appEnv, nil
+	return cfgPath, passwordPath, appEnv, nil
 }
 
 // renderArgs 用受信值替换迁移参数占位符。

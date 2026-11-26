@@ -22,10 +22,11 @@ type fakeRunner struct {
 	mu    sync.Mutex
 	calls [][]string
 	// buildctlExit 非 0 时模拟构建失败。
-	buildctlExit int
+	buildctlExit   int
+	dockerLoadExit int
 	// migrateExit 非 0 时模拟迁移失败。
 	migrateExit int
-	// extraPS 是 docker ps 兜底返回的孤儿容器 id。
+	// extraPS 是 docker ps 兜底返回的容器 ID 与作业标签。
 	extraPS    string
 	terminated atomic.Bool
 }
@@ -37,9 +38,9 @@ func (f *fakeRunner) Run(ctx context.Context, argv []string, _ sandbox.ExecBudge
 
 	base := filepath.Base(argv[0])
 	switch base {
-	case "buildkitd":
+	case "rootlesskit":
 		for i, a := range argv {
-			if a == "--address" && i+1 < len(argv) {
+			if a == "--addr" && i+1 < len(argv) {
 				sock := strings.TrimPrefix(argv[i+1], "unix://")
 				_ = os.MkdirAll(filepath.Dir(sock), 0o700)
 				_ = os.WriteFile(sock, []byte("s"), 0o600)
@@ -52,9 +53,11 @@ func (f *fakeRunner) Run(ctx context.Context, argv []string, _ sandbox.ExecBudge
 	case "docker":
 		sub := strings.Join(argv[1:], " ")
 		switch {
-		case strings.Contains(sub, "ps -aq"):
+		case strings.HasPrefix(sub, "load --input "):
+			return sandbox.ExecResult{ExitCode: f.dockerLoadExit}, nil
+		case strings.Contains(sub, "ps -a --filter"):
 			return sandbox.ExecResult{Stdout: []byte(f.extraPS)}, nil
-		case strings.Contains(sub, "network ls -q"):
+		case strings.Contains(sub, "network ls --filter"):
 			return sandbox.ExecResult{}, nil
 		case strings.Contains(sub, "inspect -f {{.State.ExitCode}}"):
 			return sandbox.ExecResult{Stdout: []byte("0")}, nil
@@ -240,28 +243,41 @@ func TestSubmitRunsContractChecksWithHardenedFlags(t *testing.T) {
 		}
 	}
 
-	var appRun, daemon, buildctl []string
-	for _, argv := range runner.argv() {
+	var appRun, daemon, buildctl, load []string
+	loadIndex, networkIndex := -1, -1
+	for i, argv := range runner.argv() {
 		joined := strings.Join(argv, " ")
 		if strings.Contains(joined, "--privileged") || strings.Contains(joined, "docker.sock") {
 			t.Fatalf("forbidden flag/socket in argv: %v", argv)
 		}
 		switch {
-		case filepath.Base(argv[0]) == "buildkitd":
+		case filepath.Base(argv[0]) == "rootlesskit":
 			daemon = argv
 		case filepath.Base(argv[0]) == "buildctl":
 			buildctl = argv
+		case strings.HasPrefix(joined, "docker load --input "):
+			load, loadIndex = argv, i
+		case strings.HasPrefix(joined, "docker network create --internal "):
+			networkIndex = i
 		case strings.Contains(joined, "--read-only") && strings.Contains(joined, "candidate/"):
 			if !strings.Contains(joined, "network create") {
 				appRun = argv
 			}
 		}
 	}
-	if daemon == nil || !contains(daemon, "--network=none") {
-		t.Fatalf("buildkitd must run with --network=none: %v", daemon)
+	if daemon == nil || !contains(daemon, "--net=none") || !contains(daemon, "--pidns") || !contains(daemon, "buildkitd") || contains(daemon, "--network=none") {
+		t.Fatalf("buildkitd must run under RootlessKit with no network in a PID namespace: %v", daemon)
 	}
-	if buildctl == nil || !containsPrefix(buildctl, "context=") {
-		t.Fatalf("buildctl must build from the frozen snapshot context: %v", buildctl)
+	for i, a := range daemon {
+		if a == "--addr" && len(strings.TrimPrefix(daemon[i+1], "unix://")) >= 108 {
+			t.Fatalf("BuildKit socket path exceeds Linux limit: %s", daemon[i+1])
+		}
+	}
+	if buildctl == nil || !containsPrefix(buildctl, "context=") || !contains(buildctl, "platform=linux/amd64") {
+		t.Fatalf("buildctl must build from the frozen snapshot for the trusted platform: %v", buildctl)
+	}
+	if loadIndex < 0 || networkIndex <= loadIndex || !strings.Contains(strings.Join(buildctl, " "), ",dest="+load[len(load)-1]) {
+		t.Fatalf("Docker export must be loaded before creating the internal contract network: %v", runner.argv())
 	}
 	if appRun == nil {
 		t.Fatalf("candidate container run argv not recorded: %v", runner.argv())
@@ -460,7 +476,8 @@ func TestReconcileRemovesOrphanJobsContainersAndNetworks(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(orphan, "job.json"), raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	runner.extraPS = "stray-container"
+	runner.extraPS = "stray-container missing-job\nworking-container active-job"
+	ex.jobs["active-job"] = &job{status: JobRunning}
 
 	out, err := ex.Reconcile(context.Background())
 	if err != nil {

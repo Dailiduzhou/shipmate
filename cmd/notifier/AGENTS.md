@@ -35,7 +35,8 @@
 2. **标准化告警载荷与排障手册绑定**：
    - 必填字段：`timestamp`、`severity`（`P0_CRITICAL` | `P1_HIGH` | `P2_WARN`）、`app_id`、`environment`、`release_id`、`err_code`、脱敏摘要 `summary`、以及一一映射的 **`runbook_path`**（对应 `student-ops/runbooks/<err_code>.md`）；
    - 发出前统一经过 `internal/redact` 打码，绝不在群机器人或邮件正文中输出数据库密码、Webhook 密钥或内部完整环境变量。
-3. **必达告警场景**：
+3. **Deployer outbox 投递**：`notifier --config PATH drain-deployer --outbox ABSOLUTE_FILE` 由 `student-alerts.timer` 触发，只需要人类告警通道配置。先补投本地 spool，再逐行读取只追加的 `alerts.jsonl`；发出或写入 spool 后才原子保存 `.offset`。退出码 `2` 为参数错误、`4` 为配置失效、`5` 为 outbox/持久化失败。更换 outbox 时由运维同时迁移游标，不截断在用文件。
+4. **必达告警场景**：
    - 部署切流前阻断、观察期自动回滚完成、`INITIAL_DEPLOY_FAILED`、`ManualRequired`（`P0_CRITICAL`）、`ERR_DEPENDENCY_DB_DOWN`；
    - 数据库迁移失败或校验阻断（退出码 `41–44`）；
    - 定时或发布前备份失败、宿主磁盘或 Inode 使用率 `> 80%`、TLS 证书剩余有效期 `< 14` 天。

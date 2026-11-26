@@ -36,6 +36,8 @@
 | `ERR_BUILD_CANCELED` | 502 | 构建作业终态为 `canceled` |
 | `ERR_AUDIT_UNAVAILABLE` | 503 | 哈希链 `fsync` 失败 / Outbox 积压超限 |
 
+作业终态为 `failed` 或 `canceled` 时，JSON-RPC 的 `error.data.build` 与成功返回的构建结论同形，包含脱敏限长 `log_tail`、检查项及剩余配额。作业未提交或结果不可用时只有 `error.data.code`。
+
 ## 管理面（`BROKER_ADMIN_*`，回环 + 独立 Bearer）
 
 | 错误码 | HTTP | 触发条件 |

@@ -50,6 +50,22 @@ def _tcp_reachable(url: str, timeout: float = 1.5) -> bool:
         return False
 
 
+def _unix_reachable(path: str, timeout: float = 1.5) -> bool:
+    """cmd/buildexecd 监听 unix 域套接字（环境就绪性，而不是判据）。"""
+    import os
+    if not path or not os.path.exists(path):
+        return False
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        sock.connect(path)
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
 def runtime_gaps(cfg: Config, needs: set[str]) -> dict[str, str]:
     """需要「已在运行的 SUT」的能力项：未监听即环境缺口（skip → 77），不是判据失败。"""
     gaps: dict[str, str] = {}
@@ -57,9 +73,10 @@ def runtime_gaps(cfg: Config, needs: set[str]) -> dict[str, str]:
         gaps["broker_running"] = (
             f"broker daemon not listening on {cfg.broker_url()} "
             "(harness does not start the SUT; see tests/acceptance/AGENTS.md)")
-    if "buildexecd" in needs and not _tcp_reachable(f"http://{cfg.buildexecd.addr}"):
+    if "buildexecd" in needs and not _unix_reachable(str(cfg.buildexecd.socket_path)):
         gaps["buildexecd_running"] = (
-            f"buildexecd daemon not listening on {cfg.buildexecd.addr}")
+            f"buildexecd daemon not listening on unix socket {cfg.buildexecd.socket_path}")
+    # Deployer is invoked per case, but a built binary does not provision its host.
     if "deployer" in needs and not (cfg.stage_dir / "host").exists():
         gaps["deployer_host"] = (
             f"deployer host layout missing at {cfg.stage_dir / 'host'} "
@@ -70,6 +87,7 @@ def runtime_gaps(cfg: Config, needs: set[str]) -> dict[str, str]:
 def discover(suite: str) -> list:
     """按 CASE['suite'] 收集 case 模块（模块名升序 = 执行顺序）。"""
     out = []
+    seen = {}
     for path in sorted((HERE / "cases").glob("*.py")):
         if path.name.startswith("_"):
             continue
@@ -77,8 +95,15 @@ def discover(suite: str) -> list:
         case = getattr(mod, "CASE", None)
         if not isinstance(case, dict) or case.get("suite") != suite:
             continue
-        if not hasattr(mod, "run_case"):
+        if not callable(getattr(mod, "run_case", None)):
             raise SystemExit(f"{path}: CASE['suite']={suite} but no run_case()")
+        case_id = case.get("id")
+        if not isinstance(case_id, str) or not case_id:
+            raise SystemExit(f"{path}: CASE['id'] must be a nonempty string")
+        key = case_id.upper()
+        if key in seen:
+            raise SystemExit(f"duplicate case ID {key}: {seen[key]} and {path.name}")
+        seen[key] = path.name
         out.append(mod)
     return out
 
