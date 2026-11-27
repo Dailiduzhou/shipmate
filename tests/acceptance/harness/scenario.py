@@ -241,7 +241,8 @@ class DeployScenario:
         d = Path(self.cfg.deployer.state_dir)
         archive = self.cfg.stage_dir / "logs" / f"state-archive-{time.strftime('%H%M%S')}"
         archive.mkdir(parents=True, exist_ok=True)
-        for name in ("journal.json", "state.json"):
+        for name in ("journal.json", "state.json",
+                     "alerts.jsonl.offset", "alerts.jsonl.lock"):
             src = d / name
             if src.exists():
                 shutil.move(str(src), str(archive / name))
@@ -252,6 +253,14 @@ class DeployScenario:
             src = conf / name
             if src.exists():
                 shutil.move(str(src), str(archive / name))
+        blank_caddy = conf / "Caddyfile"
+        blank_caddy.write_text(":80 {\n\trespond 503\n}\n", encoding="utf-8")
+        reloaded = run([self.cfg.deployer.caddy_bin, "reload", "--config",
+                        str(blank_caddy), "--adapter", "caddyfile"], timeout=30)
+        if not reloaded.ok:
+            raise EnvNotProvisioned(
+                "cannot reload blank Caddy route: " + reloaded.combined()[:300],
+                "SHIPMATE_CADDY_BIN")
         if keep_db:
             return
         # fresh database for a true first deploy
