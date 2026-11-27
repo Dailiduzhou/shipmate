@@ -8,6 +8,9 @@
 
 from __future__ import annotations
 
+import os
+import signal
+
 from harness import deploy as dh
 from harness import docker_cli as dc
 
@@ -37,7 +40,7 @@ def _leg_dependency_down(ctx) -> None:
     bg = sc.apply_bg(ctx.factory.mint("good-none", case_id=ctx.res.case_id),
                      ctx.res.case_id)
     switched = dh.wait_for(
-        lambda: (sc.journal().get("phase") in ("Switched", "Switching")
+        lambda: (sc.journal().get("phase") == "Switched"
                  if sc.journal() else None),
         timeout=ctx.cfg.deployer.apply_timeout_s or 600, interval=0.5,
         label="journal switched")
@@ -62,9 +65,9 @@ def _leg_dependency_down(ctx) -> None:
                     (state.get("active_release_id") or "") == baseline_release,
                     "观察窗口故障不提交新 active", state.get("active_release_id"))
 
-    # Rebuild a clean baseline before the next leg (the Switched WAL is left
-    # in place by design; the fresh deploy plane is the deterministic reset).
-    sc.reset_cluster(ctx.res.case_id, keep_db=True)
+    # DEP05 会推进真实 schema；干净 baseline 必须同时重建数据库，
+    # 再由 baseline-init 的 expand 迁移到基础版本。
+    sc.reset_cluster(ctx.res.case_id, keep_db=False)
     sc.ensure_baseline(ctx.res.case_id)
 
 
@@ -72,26 +75,46 @@ def _leg_dual_failure_manual_required(ctx) -> None:
     sc = ctx.scenario
     baseline = sc.ensure_baseline(ctx.res.case_id)
     dead_slot = baseline.get("slot") or sc.active_slot() or "blue"
-    killed = sc.stop_container_for_slot(dead_slot)
-    ctx.res.require("data03.previous_slot_killed", bool(killed),
-                    f"旧槽位 {dead_slot} 容器已停止", repr(killed),
-                    "回滚目标也必须不健康才能触发 ManualRequired")
     sc.clone_main_db_to("acceptance_write_fail")
 
-    bg = sc.apply_bg(ctx.factory.mint("fault-write", case_id=ctx.res.case_id),
-                     ctx.res.case_id)
+    fault = ctx.factory.mint("fault-write", case_id=ctx.res.case_id)
+    bg = sc.apply_bg(fault, ctx.res.case_id)
     switched = dh.wait_for(
-        lambda: (sc.journal().get("phase") in ("Switched", "Switching")
+        lambda: (sc.journal().get("phase") == "Switched"
                  if sc.journal() else None),
         timeout=ctx.cfg.deployer.apply_timeout_s or 600, interval=0.5,
         label="journal switched")
     ctx.res.require("data03.candidate_switched", bool(switched),
                     "候选切流进入观察窗口", repr(sc.journal()))
-    sc.revoke_slot_dml("acceptance_write_fail")
+    poisoned = sc.revoke_slot_dml("acceptance_write_fail")
+    ctx.res.require("data03.candidate_dml_revoked", poisoned.ok,
+                    "候选业务库 DML 撤销成功", poisoned.combined()[:240])
+    rolling = dh.wait_for(
+        lambda: (sc.journal().get("phase") == "RollingBack"
+                 if sc.journal() else None),
+        timeout=30, interval=0.005, label="candidate rolling back")
+    ctx.res.require("data03.rollback_started", bool(rolling),
+                    "候选故障先进入 RollingBack", repr(sc.journal()))
+    # 暂停回滚复验，避免 docker rm 完成前旧槽已被判定恢复成功。
+    os.killpg(os.getpgid(bg.pid), signal.SIGSTOP)
+    try:
+        killed = sc.stop_container_for_slot(dead_slot)
+        ctx.res.require("data03.previous_slot_killed", bool(killed),
+                        f"回滚中的旧槽位 {dead_slot} 容器已停止", repr(killed),
+                        "候选故障已进入回滚后，旧槽再故障才能触发 ManualRequired")
+    finally:
+        os.killpg(os.getpgid(bg.pid), signal.SIGCONT)
     rc = bg.wait(ctx.cfg.max_rollback_seconds + 120)
     ctx.res.require("data03.dual_down_manual_required",
                     rc == dh.ERR_EXIT_CODES["ManualRequired"],
                     "exit 6 ManualRequired", f"exit={rc}")
+    ctx.res.require("data03.rollback_verify_failed",
+                    any(e.get("release_id") == fault.release_id
+                        and e.get("step") == "verify_previous_restored"
+                        and e.get("status") == "failure"
+                        and e.get("err_code") == "ManualRequired"
+                        for e in sc.events()),
+                    "回滚复验失败并记录 ManualRequired 事件", fault.release_id)
     ctx.res.require("data03.state_frozen",
                     bool(sc.state().get("manual_required")),
                     "state.manual_required=true", str(sc.state())[:240],
@@ -109,13 +132,12 @@ def _leg_dual_failure_manual_required(ctx) -> None:
 
 def _leg_blank_first_deploy(ctx) -> None:
     sc = ctx.scenario
-    # Blank deployment plane, schema retained: the host has boot-migrated but
-    # has never deployed (first-deploy semantics = no previous slot).
-    sc.reset_cluster(ctx.res.case_id, keep_db=True)
+    # 空白部署面与数据库：baseline-init 先完成基础迁移，再进入首版发布。
+    sc.reset_cluster(ctx.res.case_id, keep_db=False)
     bg = sc.apply_bg(ctx.factory.mint("baseline-init", case_id=ctx.res.case_id),
                      ctx.res.case_id)
     switched = dh.wait_for(
-        lambda: (sc.journal().get("phase") in ("Switched", "Switching")
+        lambda: (sc.journal().get("phase") == "Switched"
                  if sc.journal() else None),
         timeout=ctx.cfg.deployer.apply_timeout_s or 600, interval=0.5,
         label="first deploy switched")
