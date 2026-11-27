@@ -14,6 +14,7 @@ import re
 import time
 from pathlib import Path
 
+from harness import docker_cli as dc
 from harness import mclient
 from harness.process import run
 
@@ -42,6 +43,18 @@ def run_case(ctx) -> None:
                     "stage backup.env + age key", repr(sorted(backup_info)),
                     "backup-db.sh 需要 age 公钥与异地目标")
 
+    expected_version = dc.psql_superuser(
+        ctx.cfg, "SELECT COALESCE(max(version), 0) FROM schema_migrations;",
+        db=ctx.cfg.docker.app_db)
+    ctx.res.require("ops01.schema_version_captured",
+                    expected_version.ok and expected_version.stdout.strip().isdigit(),
+                    "记录备份时的真实 schema 版本", expected_version.stdout.strip())
+    expected_rows = dc.psql_superuser(
+        ctx.cfg, "SELECT count(*) FROM tasks;", db=ctx.cfg.docker.app_db)
+    ctx.res.require("ops01.task_rows_captured",
+                    expected_rows.ok and expected_rows.stdout.strip().isdigit(),
+                    "记录备份前的 tasks 行数", expected_rows.stdout.strip())
+
     before = set(remote.glob("*.dump.age"))
     backup = run([str(ctx.cfg.backup_db_sh)], timeout=1800,
                  env={"BACKUP_ENV_FILE": env_file})
@@ -56,7 +69,6 @@ def run_case(ctx) -> None:
         return
     archive = archives[-1]
 
-    app = ctx.stage.state.get("app_image") or {}
     config = ctx.cfg.deployer.config_dir / f"{ctx.cfg.deployer.base_config_revision}.yaml"
     restore_out = ctx.cfg.stage_dir / f"restore-{ctx.res.case_id}.json"
     restore_env = {
@@ -66,7 +78,8 @@ def run_case(ctx) -> None:
         "RESTORE_APP_CONFIG": str(config),
         "STUDENT_DB_NAME": ctx.cfg.docker.app_db,
         "STUDENT_PG_IMAGE": ctx.cfg.docker.pg_image,
-        "RESTORE_EXPECTED_MAX_VERSION": str(app.get("target_version", 0)),
+        "RESTORE_EXPECTED_MAX_VERSION": expected_version.stdout.strip(),
+        "RESTORE_EXPECTED_ROWS": f"tasks={expected_rows.stdout.strip()}",
         "BACKUP_TAKEN_AT": _backup_taken_at(archive, backup.combined()),
     }
     start = time.monotonic()

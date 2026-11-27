@@ -41,7 +41,7 @@ def _leg_oom(ctx) -> None:
     launch = dc.run_detached(
         ctx.cfg, name, ctx.cfg.docker.tools_image,
         entrypoint="sh",
-        cmd_extra=["-c", "head -c 1024m /dev/zero | tail -c 1"],
+        cmd_extra=["-c", "x=; while :; do x=\"$x$(yes | head -c 1048576)\"; done"],
         mem_limit="64m")
     try:
         ctx.res.require("ops02.oom_probe_launched", launch.ok,
@@ -66,6 +66,7 @@ def _leg_backup_failure_alert(ctx) -> None:
                     "stage backup.env", repr(sorted(info)))
     wrong = Path(ctx.cfg.stage_dir) / "fixtures" / "ops02-wrong-password"
     wrong.parent.mkdir(parents=True, exist_ok=True)
+    wrong.unlink(missing_ok=True)
     wrong.write_text("definitely-not-the-password\n", encoding="utf-8")
     os.chmod(wrong, 0o400)
 
