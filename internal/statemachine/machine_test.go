@@ -4,8 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
+	"io"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -80,8 +81,8 @@ func TestApplyHappyPathExpandCommits(t *testing.T) {
 	if len(h.docker.upCalls) != 1 || h.docker.upCalls[0] != SlotGreen.ComposeProject() {
 		t.Fatalf("only the non-active candidate slot may be launched: %v", h.docker.upCalls)
 	}
-	if len(h.docker.downCalls) != 0 {
-		t.Fatalf("healthy deploy must not tear anything down: %v", h.docker.downCalls)
+	if len(h.docker.downCalls) != 1 || h.docker.downCalls[0] != SlotGreen.ComposeProject() {
+		t.Fatalf("only the owned target slot may be recycled: %v", h.docker.downCalls)
 	}
 	if len(h.docker.removedImages) != 1 ||
 		h.docker.removedImages[0] != "ghcr.io/shipmate-demo/student-app@sha256:"+strings.Repeat("66", 32) {
@@ -363,8 +364,9 @@ func TestDEP01CandidateNotReadyAbortsBeforeSwitch(t *testing.T) {
 	if len(h.caddy.switchCalls) != 0 {
 		t.Fatal("切流绝不能发生在候选未就绪时")
 	}
-	if len(h.docker.downCalls) != 1 || h.docker.downCalls[0] != SlotGreen.ComposeProject() {
-		t.Fatalf("candidate container must be torn down: %v", h.docker.downCalls)
+	if len(h.docker.downCalls) != 2 || h.docker.downCalls[0] != SlotGreen.ComposeProject() ||
+		h.docker.downCalls[1] != SlotGreen.ComposeProject() {
+		t.Fatalf("target must be recycled and failed candidate torn down: %v", h.docker.downCalls)
 	}
 	final := h.reloadState(t)
 	if !final.IsFailedRelease("prod-r18-1") {
@@ -372,6 +374,9 @@ func TestDEP01CandidateNotReadyAbortsBeforeSwitch(t *testing.T) {
 	}
 	if final.ActiveSlot != SlotBlue || final.ActiveGeneration != 17 {
 		t.Fatalf("live slot must be untouched: %+v", final)
+	}
+	if final.PreviousSlot != "" || final.PreviousReleaseID != "" {
+		t.Fatalf("consumed previous container must not remain in state: %+v", final)
 	}
 	foundAlarm := false
 	for _, a := range h.alerts.alerts {
@@ -408,8 +413,9 @@ func TestDEP02WindowFaultRollsBackWithinBudget(t *testing.T) {
 	if h.caddy.restoreCalls == 0 {
 		t.Fatal("route must be restored from Caddyfile.prev")
 	}
-	if len(h.docker.downCalls) != 1 || h.docker.downCalls[0] != SlotGreen.ComposeProject() {
-		t.Fatalf("failed candidate must be torn down after rollback: %v", h.docker.downCalls)
+	if len(h.docker.downCalls) != 2 || h.docker.downCalls[0] != SlotGreen.ComposeProject() ||
+		h.docker.downCalls[1] != SlotGreen.ComposeProject() {
+		t.Fatalf("target must be recycled and rolled-back candidate torn down: %v", h.docker.downCalls)
 	}
 	final := h.reloadState(t)
 	if final.ActiveSlot != SlotBlue || final.ActiveGeneration != 17 {
@@ -417,6 +423,9 @@ func TestDEP02WindowFaultRollsBackWithinBudget(t *testing.T) {
 	}
 	if !final.IsFailedRelease("prod-r18-1") {
 		t.Fatal("rolled-back release must be isolated")
+	}
+	if final.PreviousSlot != "" || final.PreviousReleaseID != "" {
+		t.Fatalf("consumed previous container must not remain in state: %+v", final)
 	}
 	j := h.reloadJournal(t)
 	if j.InProgress || j.Phase != PhaseRollingBack {
@@ -460,8 +469,8 @@ func TestDBDownDuringWindowAlertsInsteadOfFlipBack(t *testing.T) {
 	if h.caddy.restoreCalls != 0 {
 		t.Fatal("DB down must NOT trigger route restore (candidate remains routed)")
 	}
-	if len(h.docker.downCalls) != 0 {
-		t.Fatal("DB down must NOT tear down candidate slots")
+	if len(h.docker.downCalls) != 1 || h.docker.downCalls[0] != SlotGreen.ComposeProject() {
+		t.Fatalf("DB down must only recycle the old target, not tear down the candidate: %v", h.docker.downCalls)
 	}
 	found := false
 	for _, a := range h.alerts.alerts {
@@ -478,6 +487,31 @@ func TestDBDownDuringWindowAlertsInsteadOfFlipBack(t *testing.T) {
 	}
 }
 
+func TestApplyComposeRecyclesOwnedPreviousSlot(t *testing.T) {
+	h := newHarness(t)
+	h.seedActiveState(t)
+	m := testManifest()
+	h.auth.result = authorized(m, "")
+	h.prepareHealthyDeployPipeline(t, m.SourceSha)
+
+	// N-1 容器仍绑定目标端口；仅同一 compose project 可以回收。
+	h.m.ListenPort = func(port int) (io.Closer, error) { return nil, syscall.EADDRINUSE }
+	h.docker.portProject = SlotGreen.ComposeProject()
+
+	res, err := h.m.Execute(applyCtx(), CmdApply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Code != "" {
+		t.Fatalf("owned previous slot must be recycled by compose: %+v", res)
+	}
+	if len(h.docker.downCalls) == 0 || h.docker.downCalls[0] != SlotGreen.ComposeProject() ||
+		len(h.docker.upCalls) != 1 || h.docker.upCalls[0] != SlotGreen.ComposeProject() {
+		t.Fatalf("compose must recycle the owned target slot: down=%v up=%v",
+			h.docker.downCalls, h.docker.upCalls)
+	}
+}
+
 // DEP03：预检分类退避（端口占用 / 磁盘不足 / 镜像拉取失败）。
 func TestDEP03PreflightPortOccupied(t *testing.T) {
 	h := newHarness(t)
@@ -485,12 +519,9 @@ func TestDEP03PreflightPortOccupied(t *testing.T) {
 	m := testManifest()
 	h.auth.result = authorized(m, "")
 
-	// 占住 18081 非活跃槽位端口。
-	ln, err := net.Listen("tcp", "127.0.0.1:18081")
-	if err != nil {
-		t.Skipf("cannot bind 18081 in this environment: %v", err)
-	}
-	defer ln.Close()
+	// 即使 state 登记过 N-1，其他 project 占用仍按外部冲突处理。
+	h.m.ListenPort = func(port int) (io.Closer, error) { return nil, syscall.EADDRINUSE }
+	h.docker.portProject = "unrelated-project"
 
 	res, err := h.m.Execute(applyCtx(), CmdApply)
 	if err != nil {
@@ -728,8 +759,12 @@ func TestRollbackBudgetExceededFreezes(t *testing.T) {
 	if res.Code != releaseauth.ErrCodeManualRequired || res.ExitCode() != 6 {
 		t.Fatalf("unrecoverable rollback must freeze, got %+v", res)
 	}
-	if !h.reloadState(t).ManualRequired {
+	final := h.reloadState(t)
+	if !final.ManualRequired {
 		t.Fatal("rollback budget exhaustion must persist manual_required")
+	}
+	if final.PreviousSlot != "" || final.PreviousReleaseID != "" {
+		t.Fatalf("consumed previous container must not remain in state: %+v", final)
 	}
 	p0 := false
 	for _, a := range h.alerts.alerts {

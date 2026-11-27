@@ -3,6 +3,7 @@ package statemachine
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -13,19 +14,21 @@ import (
 // ---------- 可注入伪实现 ----------
 
 type fakeDocker struct {
-	pullErr       error
-	pulledImages  []string
-	upFail        map[string]error // project → error
-	upCalls       []string
-	downCalls     []string
-	downEnv       []map[string]string
-	migrateExit   int
-	migrateErr    error
-	migrateCalls  int
-	migrateEnv    []map[string]string
-	removedImages []string
-	leftoverCalls int
-	removeImgErr  error
+	pullErr        error
+	pulledImages   []string
+	upFail         map[string]error // project → error
+	upCalls        []string
+	downCalls      []string
+	downEnv        []map[string]string
+	portProject    string
+	portProjectErr error
+	migrateExit    int
+	migrateErr     error
+	migrateCalls   int
+	migrateEnv     []map[string]string
+	removedImages  []string
+	leftoverCalls  int
+	removeImgErr   error
 }
 
 func newFakeDocker() *fakeDocker { return &fakeDocker{upFail: map[string]error{}} }
@@ -47,6 +50,10 @@ func (f *fakeDocker) ComposeDownSlot(ctx context.Context, templatePath, project 
 	f.downEnv = append(f.downEnv, env)
 	f.downCalls = append(f.downCalls, project)
 	return nil
+}
+
+func (f *fakeDocker) PortProject(ctx context.Context, port int) (string, error) {
+	return f.portProject, f.portProjectErr
 }
 
 func (f *fakeDocker) ComposeRunMigrator(ctx context.Context, templatePath string, env map[string]string) (int, error) {
@@ -312,6 +319,9 @@ func newHarness(t *testing.T) *harness {
 		Now:        h.clk.Now,
 		Sleep: func(ctx context.Context, d time.Duration) {
 			h.clk.Advance(d)
+		},
+		ListenPort: func(port int) (io.Closer, error) {
+			return io.NopCloser(strings.NewReader("")), nil
 		},
 	}
 	return h

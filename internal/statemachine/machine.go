@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"sync"
@@ -99,6 +100,7 @@ type Machine struct {
 	Events     *EventLog
 	Now        func() time.Time
 	Sleep      func(ctx context.Context, d time.Duration)
+	ListenPort func(port int) (io.Closer, error)
 	Log        *slog.Logger
 
 	LockWait              time.Duration
@@ -383,7 +385,7 @@ func (m *Machine) deployTransaction(ctx context.Context, st *State, res *release
 		return nil, err
 	}
 	pStart := m.now()
-	preflightDetail, pfErr := m.preflight(targetSlot)
+	preflightDetail, ownedTarget, pfErr := m.preflight(ctx, targetSlot)
 	if pfErr != nil {
 		_ = m.Events.Emit(m.now(), manifest.ReleaseID, StepPreflightCheck, EventStatusFailed, m.now().Sub(pStart),
 			releaseauth.ErrCodePreflightFailed, pfErr.Error())
@@ -396,8 +398,12 @@ func (m *Machine) deployTransaction(ctx context.Context, st *State, res *release
 		_ = j.finish(m.Paths.JournalFile, m.now())
 		return &Result{Code: releaseauth.ErrCodePreflightFailed, Message: "image pull failed: " + err.Error()}, nil
 	}
+	portDetail := fmt.Sprintf("target slot %s local port %d free", targetSlot, targetSlot.Port())
+	if ownedTarget {
+		portDetail = fmt.Sprintf("target slot %s owned by previous release; compose recreates it", targetSlot)
+	}
 	_ = m.Events.Emit(m.now(), manifest.ReleaseID, StepPreflightCheck, EventStatusSuccess, m.now().Sub(pStart), "",
-		fmt.Sprintf("disk ok%s, target slot %s local port %d free", preflightDetail, targetSlot, targetSlot.Port()))
+		fmt.Sprintf("disk ok%s, %s", preflightDetail, portDetail))
 	_ = m.Events.Emit(m.now(), manifest.ReleaseID, StepPullImage, EventStatusSuccess, 0, "",
 		"pulled exact digest "+manifest.Image)
 
@@ -539,11 +545,15 @@ func (m *Machine) verifySlotServing(ctx context.Context, slot Slot, expectSource
 // candidatePhase 拉起非活跃候选槽位并等待 ready。
 func (m *Machine) candidatePhase(ctx context.Context, st *State, j *Journal, manifest *releaseauth.Manifest) *Result {
 	cStart := m.now()
-	err := m.Docker.ComposeUpSlot(ctx, m.Paths.SlotTemplate, j.TargetSlot.ComposeProject(), map[string]string{
-		EnvAppImage:       manifest.Image,
-		EnvConfigRevision: manifest.ConfigRevision,
-		EnvSlotPort:       fmt.Sprintf("%d", j.TargetSlot.Port()),
-	}, m.CandidateReadyTimeout)
+	err := m.Docker.ComposeDownSlot(ctx, m.Paths.SlotTemplate,
+		j.TargetSlot.ComposeProject(), teardownEnv(j))
+	if err == nil {
+		err = m.Docker.ComposeUpSlot(ctx, m.Paths.SlotTemplate, j.TargetSlot.ComposeProject(), map[string]string{
+			EnvAppImage:       manifest.Image,
+			EnvConfigRevision: manifest.ConfigRevision,
+			EnvSlotPort:       fmt.Sprintf("%d", j.TargetSlot.Port()),
+		}, m.CandidateReadyTimeout)
+	}
 	if err != nil {
 		m.rejectBeforeSwitch(ctx, st, j, manifest, StepStartCandidateSlot, err, releaseauth.ErrCodeCandidateRejected)
 		return &Result{Code: releaseauth.ErrCodeCandidateRejected, Message: "candidate slot failed to start: " + err.Error()}
@@ -583,12 +593,30 @@ func (m *Machine) waitCandidateReady(ctx context.Context, slot Slot, expectSourc
 func (m *Machine) rejectBeforeSwitch(ctx context.Context, st *State, j *Journal, manifest *releaseauth.Manifest, step string, err error, errCode string) {
 	_ = m.Events.Emit(m.now(), manifest.ReleaseID, step, EventStatusFailed, 0, errCode, err.Error())
 	m.teardownCandidate(ctx, j)
+	m.clearConsumedPrevious(st, j)
 	m.quarantine(ctx, st, manifest.ReleaseID, errCode, err.Error())
 	m.sendAlarm(ctx, manifest.ReleaseID, errCode,
 		fmt.Sprintf("candidate %s rejected before switch; live slot untouched: %v", j.TargetSlot, err))
 	if err := j.finish(m.Paths.JournalFile, m.now()); err != nil {
 		_ = m.Events.Emit(m.now(), manifest.ReleaseID, StepIsolateFailedRelease, EventStatusFailed, 0,
 			releaseauth.ErrCodeStateDamaged, "journal finish failed: "+err.Error())
+	}
+}
+
+// clearConsumedPrevious 清除已被候选替换且随后销毁的 N-1 记账。
+func (m *Machine) clearConsumedPrevious(st *State, j *Journal) {
+	if st.PreviousSlot != j.TargetSlot {
+		return
+	}
+	st.PreviousSlot = ""
+	st.PreviousReleaseID = ""
+	st.PreviousManifestHash = ""
+	st.PreviousImage = ""
+	st.PreviousSourceSHA = ""
+	st.PreviousGeneration = 0
+	if err := st.Save(m.Paths.StateFile, m.now()); err != nil {
+		_ = m.Events.Emit(m.now(), j.ReleaseID, StepIsolateFailedRelease, EventStatusFailed, 0,
+			releaseauth.ErrCodeStateDamaged, "persist consumed previous state: "+err.Error())
 	}
 }
 
@@ -854,14 +882,28 @@ func (m *Machine) preflightResources() (string, error) {
 }
 
 // preflight：磁盘/Inode 余量 + 非活跃槽位端口空闲（DEP03）。
-func (m *Machine) preflight(target Slot) (string, error) {
+// 端口已占用时只接受目标槽位自己的 compose project，其他占用必须失败。
+func (m *Machine) preflight(ctx context.Context, target Slot) (string, bool, error) {
 	detail, err := m.preflightResources()
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
-	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", target.Port()))
+	listen := m.ListenPort
+	if listen == nil {
+		listen = func(port int) (io.Closer, error) {
+			return net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		}
+	}
+	ln, listenErr := listen(target.Port())
+	if listenErr == nil {
+		return detail, false, ln.Close()
+	}
+	project, err := m.Docker.PortProject(ctx, target.Port())
 	if err != nil {
-		return "", fmt.Errorf("target slot %s port %d not free: %w", target, target.Port(), err)
+		return "", false, fmt.Errorf("inspect target slot %s port %d owner: %w", target, target.Port(), err)
 	}
-	return detail, ln.Close()
+	if project == target.ComposeProject() {
+		return detail, true, nil
+	}
+	return "", false, fmt.Errorf("target slot %s port %d not free: %w", target, target.Port(), listenErr)
 }
