@@ -50,14 +50,16 @@ def run_case(ctx) -> None:
                     "破坏性 DROP COLUMN 必须被静态检查拦截")
 
     # ---- 2. tampered schema_migrations.checksum -> migrate 43 --------
-    app = ctx.stage.state.get("app_image") or {}
+    # expand bundle 包含当前版本，避免把“高版本不在 bundle”误判为 checksum 漂移。
+    app = ctx.stage.state.get("expand_image") or {}
     image_ref = app.get("ref")
     ctx.res.require("data02.prepare_app_image", bool(image_ref),
-                    "候选镜像已构建", repr(image_ref))
+                    "expand 镜像已构建", repr(image_ref))
+    tamper_version = int(app.get("target_version", 0)) - 1
     original = dc.psql_superuser(
         ctx.cfg,
         "SELECT checksum FROM schema_migrations "
-        "WHERE version = (SELECT max(version) FROM schema_migrations);",
+        f"WHERE version = {tamper_version};",
         db=ctx.cfg.docker.app_db)
     original_checksum = ""
     for token in (original.stdout or "").split():
@@ -68,7 +70,7 @@ def run_case(ctx) -> None:
     tamper = dc.psql_superuser(
         ctx.cfg,
         "UPDATE schema_migrations SET checksum = repeat('f', 64) "
-        "WHERE version = (SELECT max(version) FROM schema_migrations);",
+        f"WHERE version = {tamper_version};",
         db=ctx.cfg.docker.app_db)
     ctx.capture_proc("checksum-tamper", tamper)
     ctx.res.require("data02.checksum_tampered", tamper.ok,
@@ -77,7 +79,7 @@ def run_case(ctx) -> None:
     # 应用配置与迁移账号密码必须按生产契约注入：只给镜像和 network 的话
     # student-app 在参数解析阶段就以 2 退出（既不是 43 也不是 0），无法验证漂移分支。
     d = ctx.cfg.deployer
-    migrate = run(["docker", "run", "--rm",
+    migrate_cmd = ["docker", "run", "--rm",
                    "--network", ctx.cfg.docker.network,
                    "--user", "10001:10001",
                    "-e", "APP_CONFIG_FILE=/run/config/app.yaml",
@@ -90,14 +92,15 @@ def run_case(ctx) -> None:
                    "--migrations-dir=/app/migrations",
                    f"--target-version={app.get('target_version', 0)}",
                    f"--expected-tree-sha256={app.get('migrations_sha256', '')}",
-                   "--release-id=data02-probe"], timeout=300)
+                   "--release-id=data02-probe"]
+    migrate = run(migrate_cmd, timeout=300)
     ctx.capture_proc("migrate-tamper", migrate)
     # 篡改必须复原：DATA02 排在 DATA03/DATA01 之前，残留漂移会让后续每个
     # 用例的 migrator 都以 43 失败（看起来像 SUT 坏了，其实是夹具没还原）。
     restore = dc.psql_superuser(
         ctx.cfg,
         "UPDATE schema_migrations SET checksum = '%s' "
-        "WHERE version = (SELECT max(version) FROM schema_migrations);"
+        f"WHERE version = {tamper_version};"
         % original_checksum.replace("'", "''"),
         db=ctx.cfg.docker.app_db)
     if original_checksum:
@@ -106,7 +109,13 @@ def run_case(ctx) -> None:
                         "checksum 已复原", restore.combined()[:200])
     ctx.res.require("data02.checksum_drift_exit43", migrate.exit_code == 43,
                     "migrate 退出码 43", f"exit={migrate.exit_code}",
-                    "schema_migrations checksum 漂移必须以 43 阻断")
+                    "expand bundle 完整时，被篡改的历史 checksum 必须以 43 阻断")
+    restored_migrate = run(migrate_cmd, timeout=300)
+    ctx.capture_proc("migrate-restored", restored_migrate)
+    ctx.res.require("data02.restored_migrate_ok", restored_migrate.exit_code == 0,
+                    "复原后同一 migrate 命令退出 0",
+                    f"exit={restored_migrate.exit_code} "
+                    f"out={restored_migrate.combined()[:240]}")
 
     # ---- 3. online app_rw DDL -> insufficient privilege (42501) ------
     password = (ctx.stage.state.get("account_passwords") or {}).get("app_rw", "")
