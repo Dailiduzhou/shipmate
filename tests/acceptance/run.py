@@ -295,14 +295,14 @@ def pack_evidence(out_dir: Path) -> tuple[int, dict]:
             elif data.get("exit_code") not in (0, 1):
                 unverified.append(run.name)
         index["runs"].append(entry)
-        for chain in run.rglob("*.jsonl"):
+        for chain in run.rglob("audit.jsonl"):
             try:
                 lines = [ln for ln in chain.read_text(encoding="utf-8").splitlines() if ln.strip()]
             except OSError:
                 continue
             report = jcs.verify_chain(iter(lines))
             verdict = {"chain": str(chain.relative_to(out_dir)),
-                       "records": len(lines), "ok": bool(report.get("ok"))}
+                       "records": len(lines), "ok": bool(report.get("valid"))}
             index["audit_chains"].append(verdict)
             if not verdict["ok"]:
                 failures.append(verdict["chain"])

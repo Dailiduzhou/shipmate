@@ -29,19 +29,26 @@ def run_case(ctx) -> None:
                     first.exit_code == 0,
                     "第一次 apply exit 0", f"exit {first.exit_code} {first.combined()[:200]}")
 
-    active = sc.active_slot() or "blue"
-    started_before = container_started_at(active)
+    active = sc.active_slot()
+    container = f"student-app-{active}-app-1" if active else ""
+    started_before = container_started_at(container) if container else ""
+    source_before = sc.external_source_sha()
     second = sc.apply(release, ctx.res.case_id)
     out = second.combined()
     ctx.res.require("dep06.second_already_applied",
                     second.exit_code == 0 and "ALREADY_APPLIED" in out,
                     "exit 0 + ALREADY_APPLIED", f"exit {second.exit_code} {out[:200]}")
-    started_after = container_started_at(sc.active_slot() or active)
+    active_after = sc.active_slot()
+    started_after = container_started_at(container) if container else ""
     ctx.res.require("dep06.container_untouched",
-                    started_before == started_after,
-                    "容器 StartedAt 不变",
+                    bool(started_before) and active == active_after
+                    and started_before == started_after,
+                    "活跃槽位及非空容器 StartedAt 不变",
+                    f"slot_before={active} slot_after={active_after} "
                     f"before={started_before} after={started_after}")
+    source_after = sc.external_source_sha()
     ctx.res.require("dep06.source_sha_unchanged",
-                    sc.external_source_sha() != "",
-                    "外部入口仍返回 source_sha", sc.external_source_sha())
+                    bool(source_before) and source_before == source_after,
+                    "外部入口 source_sha 非空且不变",
+                    f"before={source_before} after={source_after}")
     sc.snapshot_deployer_files(ctx.res.case_id)

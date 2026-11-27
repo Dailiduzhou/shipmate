@@ -19,6 +19,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import run  # noqa: E402
+from harness import jcs  # noqa: E402
 from harness.report import CaseFailure, EnvNotProvisioned  # noqa: E402
 
 
@@ -184,6 +185,24 @@ class EvidencePackTest(unittest.TestCase):
             code, summary = run.pack_evidence(Path(tmp))
             self.assertEqual(code, 1)
             self.assertFalse(summary["audit_chains"][0]["ok"])
+
+    def test_valid_audit_chain_passes_pack(self):
+        record = {"seq": 1, "phase": "intent", "prev_hash": jcs.GENESIS_HASH}
+        record["hash"] = jcs.record_hash(record, jcs.GENESIS_HASH)
+        with tempfile.TemporaryDirectory() as tmp:
+            self._fake_run(Path(tmp), 0, chain_lines=[json.dumps(record)])
+            code, summary = run.pack_evidence(Path(tmp))
+        self.assertEqual(code, 0)
+        self.assertTrue(summary["audit_chains"][0]["ok"])
+
+    def test_deploy_events_are_not_audit_chains(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = self._fake_run(Path(tmp), 0)
+            (run_dir / "deploy-events.jsonl").write_text(
+                '{"type":"success","release_id":"r1"}\n', encoding="utf-8")
+            code, summary = run.pack_evidence(Path(tmp))
+        self.assertEqual(code, 0)
+        self.assertEqual(summary["audit_chains"], [])
 
 
 if __name__ == "__main__":

@@ -617,6 +617,7 @@ class Stage:
         st = self.state.get("app_image") or {}
         ref = f"{cfg.docker.app_image_name}:{cfg.docker.app_image_tag}"
         if not (st.get("digest") and dc.image_exists(ref)
+                and dc.registry_manifest_exists(cfg, st["digest"])
                 and self.state.get("build_identity")):
             # 候选镜像必须与 prod.json 的 source_sha/build_run_id 同源：应用会在
             # /version 回读 SOURCE_SHA，deployer 逐字段比对，缺一即 ERR_CANDIDATE_REJECTED。
@@ -718,7 +719,8 @@ class Stage:
         key = "expand_image"
         st = self.state.get(key) or {}
         ref = f"{cfg.docker.app_image_name}:{cfg.docker.app_image_tag}-expand"
-        if st.get("digest") and dc.image_exists(ref):
+        if (st.get("digest") and dc.image_exists(ref)
+                and dc.registry_manifest_exists(cfg, st["digest"])):
             return
         base = (self.state.get("app_image") or {}).get("ref")
         if not base:
