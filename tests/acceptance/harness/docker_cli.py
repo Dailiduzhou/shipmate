@@ -259,6 +259,24 @@ def registry_reachable(cfg: Config, timeout: float = 5.0) -> bool:
         return False
 
 
+def registry_manifest_exists(cfg: Config, digest: str,
+                             image_name: Optional[str] = None) -> bool:
+    repository = (image_name or cfg.docker.app_image_name).split("/", 1)[1]
+    request = urllib.request.Request(
+        f"http://{cfg.docker.registry}/v2/{repository}/manifests/{digest}",
+        headers={"Accept": ", ".join((
+            "application/vnd.oci.image.index.v1+json",
+            "application/vnd.oci.image.manifest.v1+json",
+            "application/vnd.docker.distribution.manifest.list.v2+json",
+            "application/vnd.docker.distribution.manifest.v2+json",
+        ))})
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return response.status == 200
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def start_local_registry(cfg: Config) -> ProcResult:
     name = "shipmate-acceptance-registry"
     if container_running(name):

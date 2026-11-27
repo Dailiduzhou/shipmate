@@ -28,7 +28,7 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from harness import hostpolicy  # noqa: E402
+from harness import docker_cli, hostpolicy  # noqa: E402
 from harness.evidence import EvidenceStore  # noqa: E402
 from harness.release import ReleaseFactory  # noqa: E402
 from harness.report import EnvNotProvisioned  # noqa: E402
@@ -71,6 +71,70 @@ def fake_cfg(tmp: Path, *, release_mode: str = "auto", **overrides):
     for key, value in overrides.items():
         setattr(cfg, key, value)
     return cfg
+
+
+class StageImageRecoveryTest(unittest.TestCase):
+    def test_registry_manifest_probe_accepts_oci_index(self):
+        cfg = fake_cfg(Path("/tmp/stage-image-probe"))
+        response = mock.Mock()
+        response.__enter__ = mock.Mock(return_value=SimpleNamespace(status=200))
+        response.__exit__ = mock.Mock(return_value=False)
+        with mock.patch("harness.docker_cli.run",
+                        return_value=SimpleNamespace(ok=False)), \
+                mock.patch("harness.docker_cli.urllib.request.urlopen",
+                           return_value=response) as open_url:
+            exists = docker_cli.registry_manifest_exists(cfg, "sha256:" + "a" * 64)
+        self.assertTrue(exists)
+        request = open_url.call_args.args[0]
+        self.assertIn("application/vnd.oci.image.index.v1+json",
+                      request.headers["Accept"])
+
+    def test_missing_registry_manifest_rebuilds_cached_image(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = fake_cfg(Path(d))
+            cfg.docker.app_image_tag = "acceptance"
+            stage = Stage(cfg, EvidenceStore(Path(d) / "evidence", "stage"))
+            stage.state = {
+                "app_image": {"digest": "sha256:" + "a" * 64},
+                "build_identity": {"source_sha": "b" * 40, "build_run_id": "1"},
+            }
+            with mock.patch("harness.stage.dc.image_exists", return_value=True), \
+                    mock.patch("harness.stage.dc.registry_manifest_exists",
+                               return_value=False, create=True), \
+                    mock.patch.object(stage, "_build_app_image") as build, \
+                    mock.patch.object(stage, "_build_expand_overlay"), \
+                    mock.patch.object(stage, "_write_release_requests"):
+                stage.ensure_app_images()
+            build.assert_called_once_with("127.0.0.1:5000/student-app:acceptance")
+
+    def test_missing_expand_manifest_rebuilds_cached_image(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = fake_cfg(Path(d))
+            cfg.docker.app_image_tag = "acceptance"
+            stage = Stage(cfg, EvidenceStore(Path(d) / "evidence", "stage"))
+            stage.state = {
+                "app_image": {"ref": "127.0.0.1:5000/student-app:acceptance"},
+                "expand_image": {"digest": "sha256:" + "b" * 64},
+            }
+            cfg.stage_dir.mkdir(parents=True)
+
+            def extract(_base, _container_dir, dest):
+                dest.mkdir(parents=True, exist_ok=True)
+                (dest / "0001_init.up.sql").write_text(
+                    "CREATE TABLE business_tasks (id INTEGER);", encoding="utf-8")
+                return ["0001_init.up.sql"]
+
+            with mock.patch("harness.stage.dc.image_exists", return_value=True), \
+                    mock.patch("harness.stage.dc.registry_manifest_exists",
+                               return_value=False, create=True), \
+                    mock.patch.object(stage, "extract_image_dir", side_effect=extract), \
+                    mock.patch("harness.stage.dc.build_image",
+                               return_value=SimpleNamespace(ok=True, stderr="")), \
+                    mock.patch("harness.stage.dc.push_image",
+                               return_value=(SimpleNamespace(ok=True, stderr=""),
+                                             "sha256:" + "c" * 64)) as push:
+                stage._build_expand_overlay()
+            push.assert_called_once()
 
 
 class HostPolicyShapeTest(unittest.TestCase):
