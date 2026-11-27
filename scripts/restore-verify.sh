@@ -11,7 +11,7 @@
 #
 # 流程
 #   1. 拉取/定位最新 .dump.age，用受控 age 私钥解密；
-#   2. 在全新一次性 PostgreSQL 16 容器（独立内部网络、tmpfs 数据、无公网端口）
+#   2. 在全新一次性 PostgreSQL 16 容器（独立 Docker 网络、tmpfs 数据、无公网端口）
 #      上 pg_restore 全量导入；
 #   3. 校验 schema_migrations 最高版本与业务表行数完整性（支持期望值比对）；
 #   4. 以非 root 只读应用容器拉起并通过 /livez、/readyz、/version 与
@@ -184,7 +184,7 @@ main() {
   start_ts="$(date +%s)"
 
   # --- 隔离空白 PostgreSQL 16 ----------------------------------------------------
-  docker network create --internal "$NET_NAME" >/dev/null
+  docker network create "$NET_NAME" >/dev/null
   epw="$(gen_hex 32)"
   docker run -d --name "$PG_NAME" \
     --network "$NET_NAME" \
@@ -192,7 +192,7 @@ main() {
     --tmpfs /var/lib/postgresql/data:rw,size=1024m \
     -e POSTGRES_PASSWORD="$epw" \
     "$PG_IMAGE" >/dev/null
-  log "一次性备份容器已启动：${PG_NAME}（tmpfs 数据、internal 网络、无任何端口发布）"
+  log "一次性备份容器已启动：${PG_NAME}（tmpfs 数据、独立网络、无任何端口发布）"
 
   if ! wait_until 60 docker exec "$PG_NAME" pg_isready -U postgres; then
     err "空白 PostgreSQL 60 次轮询内未就绪"; exit 1
@@ -284,7 +284,7 @@ main() {
     app_smoke_state="skipped"
   else
     local app_pw smoke_url probe_code version_line hostport app_cfg
-    # The restored PostgreSQL lives on a one-off internal network and is only
+    # The restored PostgreSQL lives on a one-off Docker network and is only
     # resolvable by its container name. Render a private copy of the operator
     # config pointing `db.host` at that container; never mutate the original.
     app_cfg="${WORK_DIR}/app.yaml"
@@ -296,12 +296,13 @@ main() {
       "ALTER ROLE app_rw LOGIN PASSWORD '${app_pw}'" >/dev/null \
       || docker exec "$PG_NAME" psql -U postgres -d "$DB_NAME" -c \
         "CREATE ROLE app_rw LOGIN PASSWORD '${app_pw}'" >/dev/null
-    docker exec "$PG_NAME" psql -U postgres -d "$DB_NAME" >/dev/null <<SQL
+    docker exec -i "$PG_NAME" psql -v ON_ERROR_STOP=1 -U postgres -d "$DB_NAME" >/dev/null <<SQL
 GRANT USAGE ON SCHEMA public TO app_rw;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO app_rw;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO app_rw;
 SQL
     printf '%s' "$app_pw" > "$WORK_DIR/db_app_password"
+    chown 10001:10001 "$WORK_DIR/db_app_password"
     chmod 0400 "$WORK_DIR/db_app_password"
 
     t0="$(date +%s)"
@@ -317,11 +318,11 @@ SQL
       -e DB_PASSWORD_FILE=/run/secrets/db_app_password \
       -v "${app_cfg}:/run/config/app.yaml:ro" \
       -v "${WORK_DIR}/db_app_password:/run/secrets/db_app_password:ro" \
-      -p 127.0.0.1::8080 \
+      -p 127.0.0.1:0:8080 \
       "$APP_IMAGE" >/dev/null
     log "只读应用容器已启动：${APP_NAME}"
 
-    hostport="$(docker port "$APP_NAME" 8080 2>/dev/null | awk -F: '/127.0.0.1/{print $NF}' | head -1)"
+    hostport="$(docker port "$APP_NAME" 8080 2>/dev/null | awk -F: '/127.0.0.1/{print $NF}' | head -1)" || true
     [ -n "$hostport" ] || { err "应用容器未映射宿主回环端口"; exit 1; }
     smoke_url="http://127.0.0.1:${hostport}"
 
