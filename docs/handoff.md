@@ -1,11 +1,13 @@
 # 同舟（Shipmate）实现进度 Handoff
 
-> 基线快照：2026-11-26 · `main` / `9846d5c` + 本轮未提交改动（25 个文件，见 §三）
+> 历史基线快照：2026-11-26 · `main` / `9846d5c` + 当时未提交改动
 > 关联文档：[`implementation.md`](../implementation.md) · [`PRD.md`](../PRD.md) · [`AGENTS.md`](../AGENTS.md) · [`tests/acceptance/AGENTS.md`](../tests/acceptance/AGENTS.md)
+>
+> **当前交付状态以 §十二为准。§一至§十一保留历史排查过程，不代表当前 HEAD、当前进度或下一步。**
 
 ---
 
-## 一、一句话状态
+## 一、历史一句话状态（2026-11-26）
 
 **单机 acceptance stage 已经能真跑通蓝绿发布链**：`DEP06`（幂等 apply）、`DEP01`（候选未就绪切流前中止）、`DATA02`（DROP 静态拦截 + 篡改 checksum→43 + `app_rw` DDL 42501）在真 Docker + 真 PG + 真 Caddy + 真 `cmd/deployer` 上 **PASS**。
 过程中发现并修掉 **10 个 SUT 缺陷（含 1 个必崩 panic、2 个"失败当成功"、2 个自锁死）** 与 **12 个 acceptance 夹具缺陷**；
@@ -14,7 +16,7 @@
 
 ---
 
-## 二、仓库基线
+## 二、历史仓库基线（2026-11-26）
 
 | 项 | 值 |
 | --- | --- |
@@ -83,7 +85,7 @@
 
 ---
 
-## 五、真实验证进度矩阵
+## 五、历史真实验证进度矩阵（2026-11-26）
 
 | 用例 | 状态 | 证据 / 根因 |
 | --- | --- | --- |
@@ -102,7 +104,7 @@
 
 ---
 
-## 六、下一步（按顺序，含已知卫生问题）
+## 六、历史下一步（2026-11-26，已归档）
 
 1. **复验 DEP02 → DEP03 → DEP04**，再按序 DEP05 → DATA03 → DATA01。
 2. **夹具卫生（真跑前必须做）**：中断/中止的 run 会留下在役槽位容器与 fixture 端口占用，症状是后续全套 `OSError: [Errno 98]` 与 `port 18081 not free`：
@@ -211,7 +213,7 @@ python3 -B tests/acceptance/run.py --suite deploy --case DEP06 --out evidence
 
 ---
 
-## 十一、2026-11-27 接续验证与当前状态
+## 十一、2026-11-27 接续验证中间记录
 
 ### 11.1 当前基线与门禁
 
@@ -248,3 +250,37 @@ python3 -B tests/acceptance/run.py --suite deploy --case DEP06 --out evidence
 - `SEC01–SEC08` 仍需 broker/buildexecd、真实 GitHub 双仓、gitleaks 与受控构建网络；`SEC09/SEC10` 的离线 PASS 不覆盖这些环境。
 - fixture 模式的 DEP07 证明断 AgentKit 时的本地发布、回退与独立告警，不证明真实 GitHub `production` 审批。
 - F01/F03/F04、真实 GHCR、空白 Ubuntu 自举和阶段六连续 20 次发布仍按原计划执行。
+
+---
+
+## 十二、当前交付状态与唯一下一步清单
+
+### 12.1 当前基线
+
+- DEP/DATA/OPS 与 SEC09/SEC10 的验收代码基线为 `2dc4cba`，包含证据封包、DEP06、V-06 与 DEP07 的全部整改。
+- 当前分支、HEAD 与是否干净以 `git status --short --branch`、`git rev-parse HEAD` 为准；不再使用 §二的历史 hash 和未提交文件数描述当前状态。
+- `make self-check` 为 0，acceptance 离线单测 54 个；V-02 的 `TestF02Local`、`TestGitHubReader` 均真实运行并通过。
+
+### 12.2 当前验证矩阵
+
+| 范围 | 状态 | 证据 |
+| --- | --- | --- |
+| DEP01–DEP07、DATA01–DATA03 | PASS，单 run 10/10、exit 0 | `evidence/final/runs/20261127T114658Z-deploy/summary.json` |
+| OPS01 / OPS02 | PASS，单 run 2/2、exit 0 | `evidence/final/runs/20261127T113219Z-dr/summary.json` |
+| SEC09 / SEC10 | PASS，单 run 2/2、exit 0 | `evidence/final/runs/20261127T113108Z-sec/summary.json` |
+| evidence-pack | PASS，3 个全绿 run，零 failure/unverified | `evidence/final/packs/20261127T115408Z/summary.json` |
+| V-06 student-app 本地闭环 | PASS | lint、dev-up、smoke、优雅退出、dev-down 日志均归档 |
+| 独立交付物 | PASS | `~/md/shipmate/delivery/shipmate-acceptance-20261127.tar.gz` 及 `.sha256` |
+
+证据封包修复了 `valid` 字段读取与 `audit.jsonl` 扫描范围；DEP06 已修复空 StartedAt 和 source_sha 弱断言；stage 会在 base/expand registry manifest 缺失时重新构建推送。DEP02 的完整事件流含 `ERR_CANDIDATE_ROLLED_BACK`，DEP05 三个崩溃窗口均有 atkill journal。DEP07 使用 stage-owned AgentKit HTTP 进程的 SIGSTOP/CONT 黑洞，探针为 200 -> null -> 200，且告警在阻断期间按本次 release 精确匹配；该证据不等同于真实防火墙或真实星源全部端点断网。
+
+### 12.3 当前边界与下一步
+
+本地可执行项及证据封包已经完成，**不能据此宣称整份 `verification-plan.md` 全部验收完成**。剩余工作只需要真实外部设施或尚未接线的实现：
+
+1. 真实 GitHub 双仓审批/Ruleset/GHCR 与 SEC01–04、SEC08；
+2. 受控 BuildKit 网络、F04 与 SEC05–07；
+3. KCI/AgentEngine 真实运行时及 F03、真实 F09；
+4. 空白 Ubuntu、异地恢复、连续 20 次真实获批发布和阶段七独立复现。
+
+fixture PASS 不替代上述外部验收；最终证据包包含 run、pack summary、门禁日志和文档快照，可脱离本机 `evidence/` 目录独立交付。
