@@ -208,3 +208,43 @@ python3 -B tests/acceptance/run.py --suite deploy --case DEP06 --out evidence
 - **`ERROR` 即 `77` 的载体**：环境缺口写成 `SKIP: ...`（带 skip key），真异常才落 `traceback.txt`；
 - **fixture 模式的 PASS 只证明发布事务与安全边界，不证明 F01 的真实审批闸门**；
 - `make evidence-pack` 会复核审计链 JCS 哈希；未验证 run 仍计 77。
+
+---
+
+## 十一、2026-11-27 接续验证与当前状态
+
+### 11.1 当前基线与门禁
+
+- 接续基线为 `origin/main` 的 `e07d180`；本轮修复以本地提交叠加在该基线上，未改写远端提交。
+- `make self-check` 最终复跑为 `0`；Go 1.23.12 下控制面 `go test -mod=readonly -race ./...`、`go vet ./...` 与 student-app 测试/vet 同样通过。
+- CodeGraph 已建库并同步：288 个文件、5,466 个节点、14,851 条边。
+- 本机使用 Arch Linux、Docker 29.10.1、Buildx 0.39.1、PostgreSQL 16 Alpine、Caddy 2.11.7；应用 Dockerfile 的 cache mount 要求安装 `docker-buildx`。
+
+### 11.2 真实验收结果
+
+| 范围 | 结果 | 证据 |
+| --- | --- | --- |
+| DEP01–DEP06、DATA02、DATA03、DATA01 | PASS | `evidence/runs/20261127T101653Z-deploy`；该 run 仅 DEP07 因历史 outbox 游标失败，其余 9 项通过 |
+| DEP07（复位游标后） | PASS | `evidence/runs/20261127T103012Z-deploy` |
+| OPS01 / OPS02 | PASS | `evidence/runs/20261127T102941Z-dr`，11/11 与 10/10 checks |
+| 离线全量 | PASS | `make self-check` 与 Go 1.23.12 全仓测试/vet |
+
+关键量化结果：DEP02 回退 8.2 秒；DEP05 三个 SIGKILL 窗口全部命中并收敛；DATA01 回退 5.006 秒且新列保留、N-1 读写正常；OPS01 恢复 RTO 3 秒、RPO 4 秒，备份前后 schema 版本与 tasks 行数一致；OPS02 为真实 `OOMKilled=true`，备份和证书告警均送达。
+
+### 11.3 本轮新增修复
+
+1. **连续发布**：第三次及后续 apply 不再被自有 N-1 容器占用阻断。预检通过 Docker compose project 标签确认端口归属，外部占用仍 exit 9；候选启动前回收目标 project，切流前失败同步清理已消费的 previous 记账。
+2. **DEP03**：不可达 digest 的 manifest 与 prod 记录一致地通过授权层，真实进入 `docker pull` 并断言 `image pull failed`，不再被 exit 3 提前截获。
+3. **DEP04**：等待本次 release 的在途 journal 后再竞争锁，消除旧 journal 竞态与后台提前退出的错误 77。
+4. **DEP05**：强制覆盖迁移完成、切流未提交、RollingBack 三个窗口；逐窗保存 kill 时 journal、reconcile 退出码、WAL 与健康证据。
+5. **DATA02**：用 expand bundle 内的历史版本构造 checksum 漂移，篡改返回 43、复原后同命令返回 0，排除 missing-bundle 假阳性。
+6. **DATA03**：数据库随部署面一并重建；双槽故障通过 RollingBack 中的 SIGSTOP/SIGCONT 确定性注入；`reset_cluster` 统一恢复空白 Caddy 并归档 outbox 游标/锁，保证 DATA03 后 DATA01 可运行。
+7. **OPS01**：恢复 secret 改为 `0400 10001:10001`；应用仅发布 loopback 随机端口；GRANT heredoc 使用 `docker exec -i` 与 `ON_ERROR_STOP=1`；恢复校验绑定备份前真实 schema 版本和 tasks 行数。
+8. **OPS02**：OOM 探针改为 shell 变量持续扩张，避免 coreutils 版本差异；错误密码夹具可重复重建。
+9. **Go 1.23 测试兼容性**：Broker 错误 token 负例使用独立 request，避免复用已消费的 body。
+
+### 11.4 仍未替代的外部验证
+
+- `SEC01–SEC08` 仍需 broker/buildexecd、真实 GitHub 双仓、gitleaks 与受控构建网络；`SEC09/SEC10` 的离线 PASS 不覆盖这些环境。
+- fixture 模式的 DEP07 证明断 AgentKit 时的本地发布、回退与独立告警，不证明真实 GitHub `production` 审批。
+- F01/F03/F04、真实 GHCR、空白 Ubuntu 自举和阶段六连续 20 次发布仍按原计划执行。

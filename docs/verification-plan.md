@@ -105,7 +105,7 @@
 
 | 用例 ID | 属性 | 前置依赖 | 破坏性 / 动作说明 | 验证命令 | 通过判据与量化红线 |
 | --- | --- | --- | --- | --- | --- |
-| **OPS01** | `外部依赖`（对主库仅只读备份，无破坏） | 已完成 stage（含 `backup.env`、`age.key`）、Caddy、release 链、`age` | 建立基线并写入一条业务任务行 → 运行 `scripts/backup-db.sh` 产出 `.dump.age` → 在一次性全新空白 PG 容器 + 独立内部网络上运行 `scripts/restore-verify.sh` 恢复并拉起只读应用容器跑 Smoke | `python3 -B tests/acceptance/run.py --suite dr --case OPS01` | `backup-db.sh` 与 `restore-verify.sh` 均退出 `0`；写入行零丢失；`schema_migrations` 版本与 `/livez`/`/readyz`/`/version`/`/internal/smoke` 全通；输出 JSON 实测 **`RTO ≤ 3600s`**、**`RPO ≤ 24h`** |
+| **OPS01** | `外部依赖`（对主库仅只读备份，无破坏） | 已完成 stage（含 `backup.env`、`age.key`）、Caddy、release 链、`age` | 建立基线并写入一条业务任务行 → 运行 `scripts/backup-db.sh` 产出 `.dump.age` → 在一次性全新空白 PG 容器 + 独立 Docker 网络上运行 `scripts/restore-verify.sh` 恢复并拉起只读应用容器跑 Smoke | `python3 -B tests/acceptance/run.py --suite dr --case OPS01` | `backup-db.sh` 与 `restore-verify.sh` 均退出 `0`；写入行零丢失；`schema_migrations` 版本与 `/livez`/`/readyz`/`/version`/`/internal/smoke` 全通；输出 JSON 实测 **`RTO ≤ 3600s`**、**`RPO ≤ 24h`** |
 | **OPS02** | `破坏性注入` + `外部依赖` | `cmd/notifier`、Docker、PG、`openssl`、`SHIPMATE_NOTIFIER_CONFIG`（`0600` 指向 harness 接收端） | ① 拉起受内存限额约束的容器主动分配超限触发 cgroup **OOM kill**；② 注入备份失败触发 `backup-db.sh` 非零退出；③ 生成剩余有效期 `< 14` 天测试证书运行 `notifier probe` | `python3 -B tests/acceptance/run.py --suite dr --case OPS02` | 容器 `OOMKilled=true` 且宿主存活；备份失败告警（`ERR_BACKUP_FAILED`）与证书临期告警（`ERR_TLS_CERT_EXPIRING`）准确送达独立接收端，载荷含 `err_code` 与存在的 `runbook_path` |
 
 **当前实测进度**：`OPS01`/`OPS02` 均未执行；`OPS01` 的 stage 依赖（`backup.env`、`age.key`）已就绪，`OPS02` 需先常驻 `cmd/notifier` 并配置接收端。
@@ -147,3 +147,19 @@
 4. **空白 Ubuntu LTS + 星源 KCI 封版验收**：
    - 装配 `kci` 后端并实测 `F03`；
    - 全新 Ubuntu LTS 执行 `F08`、`F10`、阶段六连续 20 次发布实测、`make evidence-pack` 与阶段七空白复现。
+
+---
+
+## 八、2026-11-27 接续实测更新
+
+以下结果更新前文早期基线中的“待复验/未执行”状态，均来自真实 Docker + PostgreSQL + Caddy + 本仓二进制；发布授权源为显式选择的 fixture。
+
+| 验证项 | 当前结果与证据 |
+| --- | --- |
+| `DEP01`–`DEP07`、`DATA01`–`DATA03` | 全部已在真实 stage 通过。完整 run `evidence/runs/20261127T101653Z-deploy` 验证其中 9 项；DEP07 的历史 outbox 游标问题修复后，于 `evidence/runs/20261127T103012Z-deploy` 复验通过 |
+| `OPS01` / `OPS02` | `evidence/runs/20261127T102941Z-dr`：分别 11/11、10/10 checks；OPS01 RTO 3 秒、RPO 4 秒并核对恢复前后 tasks 行数 |
+| 离线门禁 | `make self-check` 通过；Go 1.23.12 控制面与 student-app 测试/vet 通过 |
+| `F06` / `F07` / `F09` 本地段 | DEP02/DATA01 自动回退、DEP05 三窗口 SIGKILL、DEP07 断 AgentKit 本地发布与独立告警均通过 |
+| `F10` 本地隔离实例段 | 加密备份、空白 PG 恢复、真实 schema/tasks 行数比对与业务 Smoke 通过 |
+
+上述结果不替代真实 GitHub `production` 审批、KCI、受控 BuildKit 网络、真实 GHCR、空白 Ubuntu 自举和连续 20 次发布验收。
