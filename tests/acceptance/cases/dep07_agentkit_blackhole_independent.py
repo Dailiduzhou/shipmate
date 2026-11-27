@@ -10,7 +10,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from harness import deploy as dh
+from harness import deploy as dh, mclient
 from harness.process import run
 
 CASE = {
@@ -35,11 +35,19 @@ def run_case(ctx) -> None:
                     "SHIPMATE_AGENTKIT_UNBLOCK_CMD 配置", repr(unblock_cmd))
 
     ctx.stage.start_alert_receiver()
+    agentkit_url = ctx.cfg.notifier.agentkit_url
+    before = mclient.http_get(agentkit_url, timeout=2)
+    ctx.res.require("dep07.agentkit_reachable_before", before.status is not None,
+                    "阻断前 AgentKit 探针可达", repr(before))
     bg = None
-    blocked = run(["sh", "-c", block_cmd], timeout=60)
-    ctx.res.require("dep07.blackhole_blocked", blocked.exit_code == 0,
-                    "AgentKit 阻断命令成功", blocked.combined()[:300])
     try:
+        blocked = run(["sh", "-c", block_cmd], timeout=60)
+        ctx.res.require("dep07.blackhole_blocked", blocked.exit_code == 0,
+                        "AgentKit 阻断命令成功", blocked.combined()[:300])
+        during = mclient.http_get(agentkit_url, timeout=2)
+        ctx.res.require("dep07.agentkit_unreachable_while_blocked",
+                        during.status is None,
+                        "阻断后 AgentKit HTTP 不可达", repr(during))
         sc.ensure_baseline(ctx.res.case_id)
         sc.clone_main_db_to("acceptance_write_fail")
         bad = ctx.factory.mint("fault-write", case_id=ctx.res.case_id)
@@ -63,26 +71,50 @@ def run_case(ctx) -> None:
         ctx.res.require("dep07.rollback_within_budget",
                         elapsed <= ctx.cfg.max_rollback_seconds,
                         f"<= {ctx.cfg.max_rollback_seconds}s", f"{elapsed:.1f}s")
-    finally:
-        if bg is not None and bg.is_running():
-            bg.stop()
-        run(["sh", "-c", unblock_cmd], timeout=60)
 
-    outbox = Path(ctx.cfg.deployer.state_dir) / "alerts.jsonl"
-    drain = run([str(ctx.cfg.bin_dir / "notifier"),
-                 "--config", str(ctx.cfg.notifier.config_file),
-                 "drain-deployer", "--outbox", str(outbox)], timeout=120)
-    ctx.capture_proc("drain-deployer", drain)
-    ctx.res.require("dep07.alert_drain_ok", drain.exit_code == 0,
-                    "drain-deployer 退出 0", f"exit={drain.exit_code} {drain.combined()[:240]}")
-    alerts = ctx.stage.drain_alerts()
-    ctx.res.require("dep07.independent_alert_delivered", bool(alerts),
-                    "独立告警送达", f"{len(alerts)} 条",
-                    "断连 AgentKit 后独立人类告警必须仍可送达")
-    joined = " ".join(str(a.get("body") or "") for a in alerts)
-    ctx.res.require("dep07.alert_has_err_code",
-                    "ERR_CANDIDATE_ROLLED_BACK" in joined or "err_code" in joined,
-                    "告警含 err_code", joined[:300],
-                    "独立人类告警必须指向 runbooks/<code>.md")
-    ctx.capture("alerts.json", alerts)
+        outbox = Path(ctx.cfg.deployer.state_dir) / "alerts.jsonl"
+        drain = run([str(ctx.cfg.bin_dir / "notifier"),
+                     "--config", str(ctx.cfg.notifier.config_file),
+                     "drain-deployer", "--outbox", str(outbox)], timeout=120)
+        ctx.capture_proc("drain-deployer", drain)
+        ctx.res.require("dep07.alert_drain_ok", drain.exit_code == 0,
+                        "断连期间 drain-deployer 退出 0",
+                        f"exit={drain.exit_code} {drain.combined()[:240]}")
+        alerts = ctx.stage.drain_alerts()
+        release_marker = f"release_id: {bad.release_id}"
+        matching = [a for a in alerts if release_marker in str(a.get("body") or "")]
+        ctx.res.require("dep07.independent_alert_delivered", bool(matching),
+                        "断连期间本次 release 的独立告警送达",
+                        f"release={bad.release_id} matching={len(matching)}")
+        joined = " ".join(str(a.get("body") or "") for a in matching)
+        expected_code = "ERR_CANDIDATE_ROLLED_BACK"
+        expected_runbook = f"student-ops/runbooks/{expected_code}.md"
+        ctx.res.require("dep07.alert_has_err_code",
+                        f"err_code: {expected_code}" in joined,
+                        "本次告警含 ERR_CANDIDATE_ROLLED_BACK", joined[:300])
+        ctx.res.require("dep07.alert_has_runbook",
+                        f"runbook_path: {expected_runbook}" in joined
+                        and (ctx.cfg.workspace / expected_runbook).is_file(),
+                        "本次告警含存在的 runbook_path", joined[:300])
+        ctx.capture("alerts.json", alerts)
+        ctx.capture("matching-alerts.json", matching)
+    finally:
+        try:
+            if bg is not None and bg.is_running():
+                bg.stop()
+        finally:
+            unblocked = run(["sh", "-c", unblock_cmd], timeout=60)
+    ctx.res.require("dep07.blackhole_unblocked", unblocked.exit_code == 0,
+                    "AgentKit 解除阻断命令成功", unblocked.combined()[:300])
+    restored = mclient.http_get(agentkit_url, timeout=2)
+    ctx.res.require("dep07.agentkit_reachable_after_unblock",
+                    restored.status is not None,
+                    "解除后 AgentKit 探针恢复可达", repr(restored))
+    ctx.capture("agentkit-probes.json", {
+        "url": agentkit_url,
+        "before": {"status": before.status, "ok": before.ok},
+        "during": {"status": during.status, "ok": during.ok},
+        "after": {"status": restored.status, "ok": restored.ok},
+    })
+
     sc.snapshot_deployer_files(ctx.res.case_id)
