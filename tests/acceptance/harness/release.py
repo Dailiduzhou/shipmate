@@ -28,6 +28,7 @@ from typing import Any, Optional
 
 from . import hostpolicy
 from .config import Config
+from .deploy_fixture import prod_record_for
 from .evidence import EvidenceStore
 from .gh import GithubClient
 from .process import run
@@ -122,6 +123,15 @@ class ReleaseFactory:
                 port=int(os.environ.get("SHIPMATE_RELEASE_FIXTURE_PORT", "17871")))
             self._fixture.start()
         return self._fixture.base_url()
+
+    def bind_fixture_prod(self, manifest: dict[str, Any]) -> None:
+        """Bind a fixture manifest to its matching requests/prod.json record."""
+        if self.mode != "fixture" or self._fixture is None:
+            raise EnvNotProvisioned(
+                "fixture prod binding requires fixture mode and a minted release",
+                "SHIPMATE_RELEASE_MODE")
+        self._fixture.register_prod_record(
+            manifest["ops_commit"], prod_record_for(manifest))
 
     def close(self) -> None:
         if self._fixture is not None:
