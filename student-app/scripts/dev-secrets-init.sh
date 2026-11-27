@@ -9,7 +9,7 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 dest="$root/secrets"
 mkdir -p "$dest"
-chmod 700 "$dest"
+chmod 755 "$dest"
 
 gen() { # 生成 44 字符 base64 随机串（>= 本工具 8 字节门槛）
   head -c 32 /dev/urandom | base64 | tr -d '\n'
@@ -19,11 +19,12 @@ ensure() {
   local file="$dest/$1"
   if [[ ! -s "$file" ]]; then
     printf 'local-dev-%s\n' "$(gen)" >"$file"
-    chmod 600 "$file"
     echo "dev-secrets-init: generated $file"
   else
     echo "dev-secrets-init: keep existing $file"
   fi
+  # 本地 compose 的 migrate/serve 均以 uid 10001 读取占位秘密。
+  chmod 444 "$file"
 }
 
 ensure db_app_password
