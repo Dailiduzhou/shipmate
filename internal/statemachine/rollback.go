@@ -80,6 +80,7 @@ func (m *Machine) rollbackFlow(ctx context.Context, st *State, j *Journal, cause
 	elapsed := m.now().Sub(detectedAt)
 	if !restored {
 		m.teardownCandidate(ctx, j)
+		m.clearConsumedPrevious(st, j)
 		msg := fmt.Sprintf("previous slot %s NOT healthy within %s rollback budget (last verify: %v) — freezing automation",
 			j.PreviousSlot, m.RollbackBudget, lastVerify)
 		_ = m.finishJournalEmit(j, StepVerifyPreviousRestored, EventStatusFailed,
@@ -91,6 +92,7 @@ func (m *Machine) rollbackFlow(ctx context.Context, st *State, j *Journal, cause
 		fmt.Sprintf("previous slot %s restored via external entry in %s (budget %s)", j.PreviousSlot, elapsed, m.RollbackBudget))
 
 	m.teardownCandidate(ctx, j)
+	m.clearConsumedPrevious(st, j)
 	m.quarantine(ctx, st, j.ReleaseID, releaseauth.ErrCodeCandidateRolledBack, cause)
 	if err := j.finish(m.Paths.JournalFile, m.now()); err != nil {
 		return nil, fmt.Errorf("journal finish: %w", err)

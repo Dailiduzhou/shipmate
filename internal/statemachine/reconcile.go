@@ -140,6 +140,7 @@ func (m *Machine) reconcileCandidateReady(ctx context.Context, st *State, j *Jou
 
 func (m *Machine) finishFailedCandidate(ctx context.Context, st *State, j *Journal, evidence, detail string, quiet bool) {
 	m.teardownCandidate(ctx, j)
+	m.clearConsumedPrevious(st, j)
 	m.quarantine(ctx, st, j.ReleaseID, releaseauth.ErrCodeCandidateRejected, evidence)
 	if !quiet {
 		m.sendAlarm(ctx, j.ReleaseID, releaseauth.ErrCodeCandidateRejected, evidence+": "+detail)

@@ -28,6 +28,8 @@ const MigratorComposeProject = "student-app-migrate"
 // 生产实现仅为 exec.CommandContext(ctx, bin, fixedArgs...)，严禁 shell 拼接。
 type Docker interface {
 	PullImage(ctx context.Context, imageRef string) error
+	// PortProject 返回发布该端口的容器所属 compose project。
+	PortProject(ctx context.Context, port int) (string, error)
 	// ComposeUpSlot 以 --wait 拉起蓝绿槽位并等待容器 healthcheck 通过。
 	ComposeUpSlot(ctx context.Context, templatePath string, project string, env map[string]string, waitTimeout time.Duration) error
 	// ComposeDownSlot 拆除槽位。env 必须带上模板里 ${VAR:?} 的必填变量：
@@ -113,6 +115,25 @@ func tailApprox(b []byte, n int) string {
 func (d *dockerCLI) PullImage(ctx context.Context, imageRef string) error {
 	_, err := d.runStrict(ctx, nil, "pull", imageRef)
 	return err
+}
+
+func (d *dockerCLI) PortProject(ctx context.Context, port int) (string, error) {
+	out, err := d.runStrict(ctx, nil,
+		"ps", "--filter", fmt.Sprintf("publish=%d", port),
+		"--format", `{{.Label "com.docker.compose.project"}}`)
+	if err != nil {
+		return "", err
+	}
+	projects := splitLines(out)
+	if len(projects) == 0 {
+		return "", nil
+	}
+	for _, project := range projects[1:] {
+		if project != projects[0] {
+			return "", fmt.Errorf("port %d published by multiple compose projects", port)
+		}
+	}
+	return projects[0], nil
 }
 
 func (d *dockerCLI) ComposeUpSlot(ctx context.Context, templatePath, project string, env map[string]string, waitTimeout time.Duration) error {
