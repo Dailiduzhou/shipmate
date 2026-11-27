@@ -728,8 +728,9 @@ func TestAdminPlaneRegistersSessionsAndSnapshots(t *testing.T) {
 	} else {
 		resp.Body.Close()
 	}
-	req.Header.Set("Authorization", "Bearer wrong-token-wrong-token")
-	if resp, err := http.DefaultClient.Do(req); err != nil || resp.StatusCode != http.StatusUnauthorized {
+	wrongReq, _ := http.NewRequest(http.MethodPost, proc.adminBase+"/admin/sessions", strings.NewReader(`{}`))
+	wrongReq.Header.Set("Authorization", "Bearer wrong-token-wrong-token")
+	if resp, err := http.DefaultClient.Do(wrongReq); err != nil || resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("admin with wrong token must be 401, got %v %v", resp, err)
 	} else {
 		resp.Body.Close()
