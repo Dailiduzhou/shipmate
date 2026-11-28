@@ -56,7 +56,9 @@ class GithubClient:
         wire = mclient.http_post(
             f"{self.api}/app/installations/{g.installation_id}/access_tokens",
             {}, headers={"Authorization": f"Bearer {jwt}",
-                         "Accept": "application/vnd.github+json"}, timeout=30)
+                         "Accept": "application/vnd.github+json",
+                         "X-GitHub-Api-Version": "2022-11-28",
+                         "User-Agent": "shipmate-acceptance"}, timeout=30)
         if not wire.ok or not isinstance(wire.json, dict):
             raise EnvNotProvisioned(
                 f"installation token mint failed: {wire.status} {wire.body[:200]}")
@@ -82,13 +84,21 @@ class GithubClient:
         data = None
         if body is not None:
             data = json.dumps(body).encode()
-        url = f"{self.api}{path}" if path.startswith("/") else f"{self.api}/{path}"
+        if path.startswith(("http://", "https://")):
+            from urllib.parse import urlparse
+            base_parts = urlparse(self.api)
+            target_parts = urlparse(path)
+            if (target_parts.scheme, target_parts.netloc) != (base_parts.scheme, base_parts.netloc):
+                raise ValueError("absolute GitHub URL must use the configured API origin")
+            url = path
+        else:
+            url = f"{self.api}{path}" if path.startswith("/") else f"{self.api}/{path}"
         wire = _http_json(method, url, data, headers, timeout=self.cfg.github.api_timeout_s)
         if self.ev and case_id:
             label = evidence_name or f"gh-{method.lower()}-{abs(hash(path)) % 10**6}"
             self.ev.capture_raw_wire(
                 case_id, f"{label}.wire.json", "request", url,
-                request={"method": method, "path": path,
+                payload={"method": method, "path": path,
                          "body": body if not _looks_secret(body) else "[redacted-fixture]"},
                 status=wire.status or wire.error,
                 meta={"response_body": wire.body[:60_000], "transport_error": wire.error})
@@ -104,10 +114,10 @@ class GithubClient:
 
 
 def _http_json(method: str, url: str, data: Optional[bytes], headers: dict,
-               timeout: float = 30.0) -> mclient.Wire:
+               timeout: float = 30.0, _redirects: int = 0) -> mclient.Wire:
     import http.client
     import ssl
-    from urllib.parse import urlparse
+    from urllib.parse import urljoin, urlparse
     parsed = urlparse(url)
     conn = (http.client.HTTPSConnection(parsed.hostname, parsed.port or 443,
                                          timeout=timeout,
@@ -117,12 +127,24 @@ def _http_json(method: str, url: str, data: Optional[bytes], headers: dict,
     t0 = time.monotonic()
     status, resp_body, error = None, "", ""
     try:
-        conn.request(method, parsed.path or "/",
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+        conn.request(method, path,
                      body=data if data else (b"" if method in ("POST", "PUT", "PATCH") else None),
                      headers=headers)
         resp = conn.getresponse()
         status = resp.status
+        location = resp.getheader("Location")
         resp_body = resp.read().decode("utf-8", errors="replace")
+        if (method == "GET" and status in (301, 302, 303, 307, 308)
+                and location and _redirects < 5):
+            target = urljoin(url, location)
+            target_parts = urlparse(target)
+            next_headers = dict(headers)
+            if (target_parts.scheme, target_parts.netloc) != (parsed.scheme, parsed.netloc):
+                next_headers.pop("Authorization", None)
+            return _http_json(method, target, data, next_headers, timeout, _redirects + 1)
     except (ConnectionError, OSError, http.client.HTTPException, ssl.SSLError) as exc:
         error = f"{type(exc).__name__}: {exc}"
     finally:

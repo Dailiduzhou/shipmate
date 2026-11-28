@@ -97,8 +97,9 @@ def run_case(ctx) -> None:
                      case_id=ctx.res.case_id, evidence_name="create-commit")
     ctx.res.require("prepare.commit_created", commit.ok, "HTTP 2xx",
                     f"{commit.status} {commit.body[:200]}")
+    probe_sha = (commit.json or {}).get("sha", "")
     push = gh.rest("PATCH", f"/repos/{repo}/git/refs/heads/{branch}",
-                   {"sha": (commit.json or {}).get("sha", ""), "force": False},
+                   {"sha": probe_sha, "force": False},
                    case_id=ctx.res.case_id, evidence_name="push-branch")
     ctx.res.require("prepare.branch_pushed", push.ok, "HTTP 2xx",
                     f"{push.status} {push.body[:200]}")
@@ -112,22 +113,41 @@ def run_case(ctx) -> None:
                     f"{pr.status} {pr.body[:200]}")
     pr_number = (pr.json or {}).get("number") if pr.ok else None
 
-    run_id = _await_pr_run(ctx, gh, repo, branch, timeout_s=1500)
-    run = gh.rest("GET", f"/repos/{repo}/actions/runs/{run_id}",
+    run_id = _await_pr_run(ctx, gh, repo, branch, probe_sha, timeout_s=1500)
+    gh.rest("GET", f"/repos/{repo}/actions/runs/{run_id}",
                   case_id=ctx.res.case_id, evidence_name="run-detail")
-    run_json = run.json or {}
 
-    branches_env = (run_json.get("environment") or []) \
-        if isinstance(run_json.get("environment"), list) else [run_json.get("environment")]
+    jobs_wire = gh.rest("GET", f"/repos/{repo}/actions/runs/{run_id}/jobs",
+                        case_id=ctx.res.case_id, evidence_name="run-jobs")
+    jobs = (jobs_wire.json or {}).get("jobs", []) if jobs_wire.ok else []
+    ctx.res.require("run.jobs_present", bool(jobs), "PR run 至少一个 Job", str(run_id))
+    environments = []
+    for job in jobs:
+        env = job.get("environment")
+        environments.append(env.get("name") if isinstance(env, dict) else env)
     ctx.res.require("run.not_production_environment",
-                    not any(e == "production" for e in branches_env if e),
-                    "PR run 不携带 production environment",
-                    f"environment={branches_env}")
+                    all(e != "production" for e in environments),
+                    "PR Jobs 均未挂 production environment",
+                    f"environment={environments}")
+    test_steps = [step for job in jobs for step in job.get("steps", [])
+                  if step.get("name") == "格式、静态检查与单测"]
+    ctx.res.require("probe.go_test_step_success",
+                    bool(test_steps) and all(s.get("conclusion") == "success" for s in test_steps),
+                    "包含秘密探针的 go test 步骤真实成功",
+                    repr([{s.get('name'): s.get('conclusion')} for s in test_steps]))
+    ctx.capture("pr-jobs.json", jobs)
 
-    logs = gh.rest("GET", f"/repos/{repo}/actions/runs/{run_id}/logs",
-                   case_id=ctx.res.case_id, evidence_name="run-logs",
-                   raw_accept="application/vnd.github+json")
-    log_text = logs.body if logs.status == 200 else ""
+    log_parts = []
+    for job in jobs:
+        logs = gh.rest("GET", f"/repos/{repo}/actions/jobs/{job['id']}/logs",
+                       case_id=ctx.res.case_id,
+                       evidence_name=f"job-{job['id']}-logs",
+                       raw_accept="application/vnd.github+json")
+        ctx.res.require(f"logs.job_{job['id']}_readable", logs.ok,
+                        "Job 文本日志读取成功", f"status={logs.status}")
+        log_parts.append(logs.body)
+    log_text = "\n".join(log_parts)
+    ctx.capture("pr-ci.log", log_text)
     hits = canary.scan_text(log_text)
     ctx.res.require("logs.canary_zero_hits", not hits, "0 命中",
                     f"{len(hits)} 命中: {hits[:3]}")
@@ -149,17 +169,28 @@ def run_case(ctx) -> None:
                 case_id=ctx.res.case_id, evidence_name="delete-branch")
 
 
-def _await_pr_run(ctx, gh, repo: str, branch: str, timeout_s: int):
+def _await_pr_run(ctx, gh, repo: str, branch: str, expected_head_sha: str, timeout_s: int):
     deadline = time.monotonic() + timeout_s
+    expected_path = f".github/workflows/{ctx.cfg.github.pr_checks_workflow}"
     while time.monotonic() < deadline:
         runs = gh.rest("GET",
-                       f"/repos/{repo}/actions/runs?branch={branch}&per_page=5",
+                       f"/repos/{repo}/actions/runs?branch={branch}&event=pull_request"
+                       f"&head_sha={expected_head_sha}&per_page=100",
                        case_id=ctx.res.case_id, evidence_name="runs-poll")
         for run in (runs.json or {}).get("workflow_runs", []):
+            if (run.get("head_sha") != expected_head_sha or run.get("event") != "pull_request"
+                    or run.get("path") != expected_path):
+                continue
             if run.get("status") == "completed":
                 ctx.capture("pr-run.json", {"id": run["id"],
+                                            "head_sha": run.get("head_sha"),
+                                            "event": run.get("event"),
                                             "conclusion": run.get("conclusion"),
                                             "path": run.get("path")})
+                if run.get("conclusion") != "success":
+                    from harness.report import CaseFailure
+                    raise CaseFailure("pr_run.success", "success",
+                                      str(run.get("conclusion")))
                 return int(run["id"])
         time.sleep(10)
     from harness.report import EnvNotProvisioned

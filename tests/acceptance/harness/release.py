@@ -75,8 +75,9 @@ class ReleaseFactory:
     def mode(self) -> str:
         want = self.cfg.github.release_mode
         g = self.cfg.github
-        has_github_chain = bool(g.app_repo and g.ops_repo and g.release_workflow_id and (
-            g.app_token or (g.app_id and g.app_key_path and g.installation_id)))
+        has_github_chain = bool(
+            g.app_repo and g.ops_repo and g.release_workflow_id and g.ops_token and g.approver_token
+            and (g.app_token or (g.app_id and g.app_key_path and g.installation_id)))
         if want == "fixture":
             return "fixture"
         if want == "seed":
@@ -300,6 +301,8 @@ class ReleaseFactory:
                                    "approval_run_id": run_id})
 
     def _prod_for(self, scenario: str) -> dict:
+        if self.mode == "github":
+            return self._real_candidate_for(scenario)
         # Prod-request field sets are recorded by the stage under
         # `<stage>/manifests/release-requests.json` (image digest, config
         # revision, migration fields per scenario).
@@ -315,42 +318,108 @@ class ReleaseFactory:
                 f"stage candidate registry lacks scenario '{scenario}'", "SHIPMATE_STAGE_DIR")
         return entry
 
+    def _real_candidate_for(self, scenario: str) -> dict:
+        g = self.cfg.github
+        if scenario == "expand-volume":
+            raise EnvNotProvisioned(
+                "expand overlay has no independently built F05 candidate",
+                "SHIPMATE_GH_CANDIDATE_JSON for a candidate containing the expand migration")
+        path = Path(g.candidate_file)
+        if not path.is_file():
+            raise EnvNotProvisioned(
+                "github mode requires the real F05 candidate.json; stage-generated "
+                "source/build/image identities are not valid release inputs",
+                "SHIPMATE_GH_CANDIDATE_JSON")
+        candidate = json.loads(path.read_text(encoding="utf-8"))
+        required = {"app_id", "source_sha", "build_run_id", "image",
+                    "migrations_sha256", "highest_migration_version"}
+        if not required <= set(candidate):
+            raise EnvNotProvisioned(
+                f"candidate.json missing fields: {sorted(required - set(candidate))}",
+                "SHIPMATE_GH_CANDIDATE_JSON")
+        if scenario == "baseline-init":
+            migration_mode = "expand"
+        else:
+            migration_mode = "none"
+        return {
+            "schema_version": 1,
+            "app_id": candidate["app_id"],
+            "source_sha": candidate["source_sha"],
+            "build_run_id": str(candidate["build_run_id"]),
+            "image": candidate["image"],
+            "config_revision": g.candidate_config_revision,
+            "migration_mode": migration_mode,
+            "migration_target_version": int(candidate["highest_migration_version"]),
+            "migrations_sha256": candidate["migrations_sha256"],
+        }
+
+    def _ops_rest(self, method: str, path: str, body: Optional[dict] = None,
+                  token: Optional[str] = None, raw_accept: Optional[str] = None) -> Any:
+        g = self.cfg.github
+        token = token or g.ops_token
+        if not token:
+            raise EnvNotProvisioned("ops maintainer token missing", "SHIPMATE_GH_OPS_TOKEN")
+        wire = self.gh.rest(method, path, body, token=token, raw_accept=raw_accept)
+        if not wire.ok:
+            raise EnvNotProvisioned(
+                f"ops API {method} {path} failed: {wire.status} {wire.body[:200]}")
+        return wire.json
+
     def _commit_prod(self, branch: str, prod: dict) -> dict:
         g = self.cfg.github
-        gh = self.gh
-        content = json.dumps(prod, indent=2).encode()
-        head = gh.rest("GET", f"/repos/{g.ops_repo}/git/ref/heads/{g.base_branch}")
-        head_sha = head.json["object"]["sha"]
-        gh.rest("POST", f"/repos/{g.ops_repo}/git/refs",
-                {"ref": f"refs/heads/{branch}", "sha": head_sha})
-        return {"branch": branch, "base": head_sha}
+        head = self._ops_rest("GET", f"/repos/{g.ops_repo}/git/ref/heads/{g.base_branch}")
+        head_sha = head["object"]["sha"]
+        head_commit = self._ops_rest("GET", f"/repos/{g.ops_repo}/git/commits/{head_sha}")
+        content = json.dumps(prod, indent=2) + "\n"
+        blob = self._ops_rest("POST", f"/repos/{g.ops_repo}/git/blobs",
+                              {"content": content, "encoding": "utf-8"})
+        tree = self._ops_rest("POST", f"/repos/{g.ops_repo}/git/trees", {
+            "base_tree": head_commit["tree"]["sha"],
+            "tree": [{"path": "requests/prod.json", "mode": "100644",
+                      "type": "blob", "sha": blob["sha"]}],
+        })
+        commit = self._ops_rest("POST", f"/repos/{g.ops_repo}/git/commits", {
+            "message": f"acceptance release {branch}",
+            "tree": tree["sha"], "parents": [head_sha],
+        })
+        self._ops_rest("POST", f"/repos/{g.ops_repo}/git/refs",
+                       {"ref": f"refs/heads/{branch}", "sha": commit["sha"]})
+        return {"branch": branch, "base": head_sha, "head_sha": commit["sha"]}
 
     def _open_merge_pr(self, branch: str, prod: dict) -> dict:
         g = self.cfg.github
-        gh = self.gh
-        pr = gh.rest("POST", f"/repos/{g.ops_repo}/pulls", {
+        if not g.approver_token:
+            raise EnvNotProvisioned("independent PR reviewer token missing",
+                                    "SHIPMATE_GH_APPROVER_TOKEN")
+        pr = self._ops_rest("POST", f"/repos/{g.ops_repo}/pulls", {
             "title": f"acceptance release {branch}",
             "head": branch, "base": g.base_branch,
             "body": "automated acceptance provisioning (approver identity is separate)",
         })
-        pr_number = pr.json["number"]
-        gh.rest("POST", f"/repos/{g.ops_repo}/pulls/{pr_number}/merge",
-                {"merge_method": "squash"})
-        detail = gh.rest("GET", f"/repos/{g.ops_repo}/pulls/{pr_number}")
-        return {"number": pr_number, "merge_commit_sha": detail.json.get("merge_commit_sha", "")}
+        pr_number = pr["number"]
+        self._ops_rest("POST", f"/repos/{g.ops_repo}/pulls/{pr_number}/reviews",
+                       {"event": "APPROVE", "body": "independent acceptance review"},
+                       token=g.approver_token)
+        merged = self._ops_rest("PUT", f"/repos/{g.ops_repo}/pulls/{pr_number}/merge",
+                                {"merge_method": "squash"})
+        if merged.get("merged") is not True or not merged.get("sha"):
+            raise EnvNotProvisioned(f"ops PR {pr_number} merge was not completed: {merged}")
+        return {"number": pr_number, "merge_commit_sha": merged["sha"]}
 
     def _await_release_run(self, ops_head: str, timeout: int = 1800) -> str:
         g = self.cfg.github
         gh = self.gh
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            runs = gh.rest("GET", f"/repos/{g.ops_repo}/actions/runs?head_sha={ops_head}")
-            for run in (runs.json or {}).get("workflow_runs", []):
-                if str(run.get("workflow_id")) == str(g.release_workflow_id):
+            runs = self._ops_rest("GET", f"/repos/{g.ops_repo}/actions/runs?head_sha={ops_head}")
+            for run in (runs or {}).get("workflow_runs", []):
+                if (str(run.get("workflow_id")) == str(g.release_workflow_id)
+                        and run.get("head_sha") == ops_head):
                     status = run.get("status")
+                    if status == "waiting":
+                        self._maybe_approve_environment(run["id"])
                     if status == "completed":
                         if run.get("conclusion") == "success":
-                            self._maybe_approve_environment(run["id"])
                             return str(run["id"])
                         raise EnvNotProvisioned(
                             f"release workflow run {run['id']} concluded "
@@ -364,24 +433,32 @@ class ReleaseFactory:
         (production environment reviews are 闸门 the whole SEparation is built
         on — the acceptance org's approver bot presses the button)."""
         g = self.cfg.github
-        gh = self.gh
-        if not g.approver_token:
-            return  # environment uses human click; assumption recorded in mode docstring
-        gh.rest("POST", f"/repos/{g.ops_repo}/actions/runs/{run_id}/approvals",
-                {}, token=g.approver_token)
+        pending = self._ops_rest(
+            "GET", f"/repos/{g.ops_repo}/actions/runs/{run_id}/pending_deployments")
+        environment_ids = [d["environment"]["id"] for d in pending or []]
+        if not environment_ids or not g.approver_token:
+            return
+        self._ops_rest(
+            "POST", f"/repos/{g.ops_repo}/actions/runs/{run_id}/pending_deployments",
+            {"environment_ids": environment_ids, "state": "approved",
+             "comment": "independent automated production acceptance approval"},
+            token=g.approver_token)
 
     def _fetch_manifest_asset(self, ops_commit: str, run_id: str) -> Optional[dict]:
         g = self.cfg.github
         gh = self.gh
-        releases = gh.rest("GET", f"/repos/{g.ops_repo}/releases")
-        for rel in (releases.json or []):
+        releases = self._ops_rest("GET", f"/repos/{g.ops_repo}/releases")
+        for rel in releases or []:
             if str(rel.get("tag_name", "")).endswith(ops_commit[:10]) or \
                     str(rel.get("target_commitish", "")) == ops_commit:
                 for asset in rel.get("assets", []):
                     if asset.get("name") == "manifest.json":
-                        blob = gh.rest("GET", asset["url"],
-                                       raw_accept="application/octet-stream")
-                        return blob.json if isinstance(blob.json, dict) else \
-                            json.loads(blob.body)
+                        manifest = self._ops_rest(
+                            "GET", asset["url"], raw_accept="application/octet-stream")
+                        if (manifest.get("ops_commit") != ops_commit
+                                or str(manifest.get("approval_run_id")) != str(run_id)):
+                            raise EnvNotProvisioned(
+                                f"manifest binding mismatch for run {run_id}")
+                        return manifest
         raise EnvNotProvisioned(
             f"manifest.json release asset not found for run {run_id}", "SHIPMATE_OPS_REPO")

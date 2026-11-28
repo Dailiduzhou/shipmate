@@ -37,7 +37,7 @@ jobs:
       - name: 安装 Go
         uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
-          go-version-file: go.mod
+          go-version: 1.27.4
           cache: true
 
       - name: 单测（构建前门禁）
@@ -46,6 +46,7 @@ jobs:
       - name: 按精确 sha 构建并导出 docker tar
         run: |
           set -euo pipefail
+          docker buildx create --name shipmate-main-builder --driver docker-container --use
           docker buildx build \
             --build-arg APP_ID=student-app \
             --build-arg SOURCE_SHA="${GITHUB_SHA}" \
@@ -55,7 +56,7 @@ jobs:
           test -s image-oci.tar
 
       - name: 高危/严重漏洞阻断扫描
-        uses: aquasecurity/trivy-action@915b19bbe73b92a6cf82a1bc12b087c9a19a5fe2 # v0.28.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           input: image-oci.tar
           scanners: vuln
@@ -65,7 +66,7 @@ jobs:
           format: table
 
       - name: 生成 SBOM（SPDX JSON）
-        uses: aquasecurity/trivy-action@915b19bbe73b92a6cf82a1bc12b087c9a19a5fe2 # v0.28.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           input: image-oci.tar
           scanners: vuln

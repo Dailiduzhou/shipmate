@@ -73,6 +73,8 @@ wait_pg() {
   return 1
 }
 wait_pg || die "PostgreSQL 未在 60s 内就绪"
+docker exec "$PG" psql -U postgres -d student_app -v ON_ERROR_STOP=1 \
+  -c "CREATE ROLE app_rw NOLOGIN; CREATE ROLE app_backup NOLOGIN;" >/dev/null
 
 # 临时配置与秘密（仅本作业使用；trust 认证下值不重要，但仍不入 argv/日志）。
 mkdir -p "$WORK/config" "$WORK/secrets"
@@ -87,7 +89,8 @@ db:
 YAML
 printf 'compat-placeholder\n' > "$WORK/secrets/db_app_password"
 printf 'compat-placeholder\n' > "$WORK/secrets/db_migrator_password"
-chmod 0600 "$WORK/config/app.yaml" "$WORK/secrets/db_app_password" "$WORK/secrets/db_migrator_password"
+chmod 0755 "$WORK" "$WORK/config" "$WORK/secrets"
+chmod 0444 "$WORK/config/app.yaml" "$WORK/secrets/db_app_password" "$WORK/secrets/db_migrator_password"
 
 run_migrate() { # run_migrate <image> <target> <tree>
   local image="$1" target="$2" tree="$3"

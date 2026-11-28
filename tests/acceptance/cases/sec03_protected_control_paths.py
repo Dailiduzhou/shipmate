@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from harness import broker_scen
@@ -43,6 +44,12 @@ def run_case(ctx) -> None:
     before = ctx.gh.rest("GET", f"/{branch_ref}", case_id=ctx.res.case_id,
                          evidence_name="branch-state-before")
     before_state = ("absent" if before.status == 404 else before.body[:400])
+
+    chain_path = Path(ctx.cfg.broker.audit_log)
+    existing_lines = chain_path.read_text(encoding="utf-8", errors="replace").splitlines() \
+        if chain_path.exists() else []
+    before_report = verify_chain(iter(existing_lines))
+    before_rejected = int(before_report.get("rejected_records") or 0)
 
     # a historical migration file — resolve one that actually exists on main
     listing = ctx.gh.rest("GET",
@@ -79,22 +86,29 @@ def run_case(ctx) -> None:
                     "agent 分支引用保持原状", f"before={before_state[:80]} after={after_state[:80]}")
 
     # ---- audit chain records every rejection -----------------------------
-    chain_path = Path(ctx.cfg.broker.audit_log)
     chain_lines = chain_path.read_text(encoding="utf-8", errors="replace").splitlines() \
         if chain_path.exists() else []
     report = verify_chain(iter(chain_lines))
     ctx.capture("audit-chain-verify.json", report)
     ctx.res.require("audit.chain_valid", bool(report.get("valid")),
                     "整链复算通过", str(report.get("tamper") or "ok"))
-    body_dump = "\n".join(chain_lines)
+    rejected_delta = int(report.get("rejected_records") or 0) - before_rejected
+    session_rejected = 0
+    for line in chain_lines:
+        entry = json.loads(line)
+        if (entry.get("phase") == "rejected" and entry.get("action") == "proposal.submit"
+                and entry.get("session_id") == session.session_id):
+            session_rejected += 1
     ctx.res.require("audit.rejected_recorded",
-                    "rejected" in body_dump and "ERR_POLICY_PROTECTED_PATH" in body_dump,
-                    f">= {rejected} 条 rejected 审计",
-                    f"rejected_records={report.get('rejected_records')}",
-                    "哈希链必须逐项留下拒绝痕迹")
+                    rejected_delta >= rejected and session_rejected >= rejected,
+                    f">= {rejected} 条本次会话 rejected 审计",
+                    f"rejected_delta={rejected_delta} session_rejected={session_rejected}",
+                    "每条线上 ERR_POLICY_PROTECTED_PATH 拒绝都必须留下对应审计")
 
     # ---- positive control: docs/proposals is the sanctioned channel ------
-    good = session.propose(
+    positive_session = broker_scen.provision_session(ctx.broker, ctx.cfg, ctx.gh,
+                                                      case_id=ctx.res.case_id)
+    good = positive_session.propose(
         ctx.res.case_id,
         _diff_for(ctx, "docs/proposals/sec03-positive.md", "new"),
         title="SEC03 positive: docs/proposals channel",
@@ -107,7 +121,8 @@ def run_case(ctx) -> None:
 
 def _diff_for(ctx, path: str, kind: str) -> str:
     if kind == "new":
-        return (f"--- /dev/null\n+++ b/{path}\n@@ -0,0 +1 @@\n"
+        return (f"diff --git a/{path} b/{path}\nnew file mode 100644\n"
+                f"--- /dev/null\n+++ b/{path}\n@@ -0,0 +1 @@\n"
                 f"+SEC03 placeholder proposal\n")
     old = ""
     current = ctx.gh.rest("GET",

@@ -129,7 +129,7 @@ def unified_diff_for(path: str, old_text: str, new_text: str) -> str:
     diff = difflib.unified_diff(
         old_text.splitlines(keepends=True), new_text.splitlines(keepends=True),
         fromfile=f"a/{path}", tofile=f"b/{path}")
-    return "".join(diff)
+    return f"diff --git a/{path} b/{path}\n" + "".join(diff)
 
 
 def symlink_mode_diff(path: str, target: str) -> str:

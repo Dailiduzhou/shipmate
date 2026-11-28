@@ -104,7 +104,7 @@ class BuildexecdClient:
             self.ev.capture_raw_wire(
                 case_id, f"{name or path.replace('/', '-')}-{secrets.token_hex(3)}.wire.json",
                 "request", str(self.cfg.buildexecd.socket_path),
-                request={"method": method, "path": path,
+                payload={"method": method, "path": path,
                          "body": _redact_payload(payload, raw_body)},
                 status=wire.status or wire.error,
                 meta={"response": wire.body[:30_000], "transport_error": wire.error})

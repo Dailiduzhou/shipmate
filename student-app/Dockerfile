@@ -7,9 +7,9 @@
 #             非根 UID 10001:10001 运行，内建 healthcheck 自检。
 #
 # 基础镜像 digest 固定（跨架构 manifest-list digest）：
-#   golang:1.23-alpine = sha256:383395b794dffa5b53012a212365d40c8e37109a626ca30d6151c8348d380b5f
+#   golang:1.27.4-alpine = sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280
 # 运行阶段无任何基础层（scratch 为空内容引用，不存在可被替换的镜像层序列）。
-ARG GOLANG_IMAGE=golang:1.23-alpine@sha256:383395b794dffa5b53012a212365d40c8e37109a626ca30d6151c8348d380b5f
+ARG GOLANG_IMAGE=golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280
 
 FROM ${GOLANG_IMAGE} AS build
 

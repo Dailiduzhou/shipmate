@@ -114,10 +114,13 @@ class GithubConfig:
     app_key_path: Path = Path("")        # PEM for the GitHub App private key
     installation_id: str = ""
     app_token: str = ""                   # installation token supplied directly (skips JWT minting)
+    ops_token: str = ""                   # maintainer PAT for ops branches, PRs, merges and reads
     approver_token: str = ""              # token of the independent approval identity
     base_branch: str = "main"
     pr_checks_workflow: str = "ci.yaml"
     release_seed: Path = Path("")         # optional pre-recorded approved release chain (release factory seed mode)
+    candidate_file: Path = Path("")       # real F05 candidate.json used by github mode
+    candidate_config_revision: str = "prod-cfg-v1"
     # 授权 Release 源：auto（seed 优先，其次真实 GitHub）| seed | github | fixture。
     # fixture 是显式选择的 stage-owned GitHub Releases 替身，绝不隐式降级。
     release_mode: str = "auto"
@@ -254,9 +257,12 @@ class Config:
             app_key_path=Path(_env("SHIPMATE_GH_APP_KEY", "")),
             installation_id=_env("SHIPMATE_GH_INSTALLATION_ID", ""),
             app_token=_env("SHIPMATE_GH_APP_TOKEN", ""),
+            ops_token=_env("SHIPMATE_GH_OPS_TOKEN", ""),
             approver_token=_env("SHIPMATE_GH_APPROVER_TOKEN", ""),
             pr_checks_workflow=_env("SHIPMATE_PR_CHECKS_WORKFLOW", "ci.yaml"),
             release_seed=Path(_env("SHIPMATE_RELEASE_SEED", "")),
+            candidate_file=Path(_env("SHIPMATE_GH_CANDIDATE_JSON", "")),
+            candidate_config_revision=_env("SHIPMATE_GH_CONFIG_REVISION", "prod-cfg-v1"),
             release_mode=_env("SHIPMATE_RELEASE_MODE", "auto"),
             api_timeout_s=_env_int("SHIPMATE_GH_TIMEOUT", 30),
         )
