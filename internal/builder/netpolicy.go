@@ -17,6 +17,7 @@ import (
 // 归并到 IPv4 规则。
 var (
 	deniedV4Prefixes = []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/32"),
 		netip.MustParsePrefix("127.0.0.0/8"),
 		netip.MustParsePrefix("10.0.0.0/8"),
 		netip.MustParsePrefix("172.16.0.0/12"),
@@ -25,6 +26,7 @@ var (
 		netip.MustParsePrefix("100.64.0.0/10"),
 	}
 	deniedV6Prefixes = []netip.Prefix{
+		netip.MustParsePrefix("::/128"),
 		netip.MustParsePrefix("::1/128"),
 		netip.MustParsePrefix("fc00::/7"),
 		netip.MustParsePrefix("fe80::/10"),
