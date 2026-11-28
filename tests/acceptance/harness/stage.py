@@ -193,8 +193,8 @@ class Stage:
             return None
         if g.release_seed and Path(g.release_seed).exists():
             return None
-        if g.app_repo and g.ops_repo and g.release_workflow_id and (
-                g.app_token or (g.app_id and g.app_key_path and g.installation_id)):
+        if (g.app_repo and g.ops_repo and g.release_workflow_id and g.ops_token and g.approver_token
+                and (g.app_token or (g.app_id and g.app_key_path and g.installation_id))):
             return None
         return "no authorized release chain source (SHIPMATE_RELEASE_SEED or full github chain)"
 

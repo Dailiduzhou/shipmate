@@ -65,7 +65,7 @@ class DeployScenario:
             # The pre-expand backup gate execs backup-db.sh, which loads
             # /etc/student-app/backup.env unless BACKUP_ENV_FILE overrides it.
             env["BACKUP_ENV_FILE"] = str(backup_env)
-        if self.cfg.github.app_token or self.cfg.github.release_seed:
+        if self.cfg.github.release_seed:
             env["STUDENT_DEPLOYER_GITHUB_TOKEN"] = self.cfg.github.app_token
         # fixture mode: the SUT pulls the manifest through its real GitHub path,
         # only the API origin is stage-owned (explicitly opted into by

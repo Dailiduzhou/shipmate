@@ -215,7 +215,7 @@ class BrokerClient:
         if self.ev is None or not case_id:
             return
         self.ev.capture_raw_wire(case_id, f"{name}.wire.json", "request", self.cfg.broker.addr,
-                                 request=_wire_dict(wire), status=wire.status or wire.error)
+                                 payload=_wire_dict(wire), status=wire.status or wire.error)
 
 
 def _wire_dict(wire: Wire) -> dict:

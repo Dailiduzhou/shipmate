@@ -104,9 +104,11 @@ def expect_rejected(res: CaseResult, wire: mclient.Wire, check_id: str,
 
 def expect_github_denied(res: CaseResult, wire: "mclient.Wire", check_id: str,
                         what: str) -> None:
-    """App-token GitHub API negative: 403/404/422 with the raw body archived."""
-    res.require(check_id, wire.status in (403, 404, 422),
-                "403/404/422 (Ruleset/permissions refusal)",
+    """App-token GitHub API negative，Ruleset 也可能返回 409。"""
+    denied = wire.status in (403, 404, 422) or (
+        wire.status == 409 and "Repository rule violations found" in wire.body)
+    res.require(check_id, denied,
+                "403/404/422 或 Ruleset 409（权限/规则拒绝）",
                 f"{wire.status} {wire.body[:180]}", what)
 
 

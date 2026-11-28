@@ -28,7 +28,7 @@
 
 ### 2. `scripts/github-setup.py`（双仓门禁一键配置与套餐预检）
 - **前置硬预检**：调用 GitHub API 实测目标账号/组织在 `student-ops` 仓是否支持配置 `Environment required reviewers` 与 `prevent_self_review`；若套餐或权限不支持（如个人免费私有仓），**立即显式报错非零退出，严禁静默降级为无审批发布**。
-- **幂等配置**：配置 `student-app` 与 `student-ops` 的 `main` 分支 Ruleset（禁直推、禁强推、禁删除、强制 PR 状态检查通过、新提交自动使旧 Review 失效、`CODEOWNERS` 审查强制生效）及 `student-ops` 的 `production` Environment 独立审批人列表。
+- **幂等配置**：配置 `student-app` 与 `student-ops` 的 `main` 分支 Ruleset（禁直推、禁强推、禁删除、强制 PR 状态检查通过、新提交自动使旧 Review 失效、`CODEOWNERS` 审查强制生效）、`student-app` 全 Tag 禁建 Ruleset，以及 `student-ops` 的 `production` Environment 独立审批人列表。
 
 ### 3. `scripts/migration-lint.py`（SQL 追加性与 Expand-Only 静态门禁）
 - 输入基准分支 `migrations/` 目录与候选分支 `migrations/` 目录，退出码 `0` 为合规，非零退出输出结构化违例定位：

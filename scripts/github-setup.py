@@ -41,6 +41,7 @@ from typing import Any, Dict, List, Optional, Tuple
 API_BASE_DEFAULT = "https://api.github.com"
 API_VERSION = "2022-11-28"
 RULESET_NAME = "shipmate-main-protection"
+TAG_RULESET_NAME = "shipmate-tag-protection"
 PRODUCTION_ENV = "production"
 CODEOWNER_CANDIDATES = ("CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS")
 REQUEST_TIMEOUT_S = 15
@@ -163,6 +164,33 @@ def build_ruleset_payload(status_checks: List[str], required_approvals: int) -> 
     }
 
 
+def build_tag_ruleset_payload() -> Dict[str, Any]:
+    """student-app 禁止创建 Tag；ops 的 Release Tag 不受影响。"""
+    return {
+        "name": TAG_RULESET_NAME,
+        "target": "tag",
+        "enforcement": "active",
+        "conditions": {"ref_name": {"include": ["~ALL"], "exclude": []}},
+        "rules": [{"type": "creation"}],
+    }
+
+
+def verify_tag_ruleset_response(payload: Dict[str, Any]) -> List[str]:
+    problems: List[str] = []
+    if payload.get("target") != "tag" or payload.get("enforcement") != "active":
+        problems.append("Tag Ruleset target/enforcement 不符")
+    ref_name = payload.get("conditions", {}).get("ref_name", {})
+    if "~ALL" not in (ref_name.get("include") or []):
+        problems.append("Tag Ruleset 未覆盖全部 Tag")
+    if ref_name.get("exclude"):
+        problems.append("Tag Ruleset exclude 必须为空，禁止留下建 Tag 通道")
+    if "creation" not in {r.get("type") for r in payload.get("rules") or []}:
+        problems.append("Tag Ruleset 缺少 creation 禁建规则")
+    if payload.get("bypass_actors"):
+        problems.append("Tag Ruleset 不得配置 bypass_actors")
+    return problems
+
+
 def verify_ruleset_response(
     payload: Dict[str, Any], expect_checks: List[str], expect_approvals: int = 1
 ) -> List[str]:
@@ -278,10 +306,12 @@ def resolve_reviewer_spec(spec: str) -> Tuple[str, str]:
     return "User", spec
 
 
-def upsert_decision(existing_rulesets: List[Dict[str, Any]]) -> Optional[int]:
+def upsert_decision(
+    existing_rulesets: List[Dict[str, Any]], name: str = RULESET_NAME
+) -> Optional[int]:
     """按名称定位既有 Ruleset：返回应更新的 id（None 表示需要新建）。"""
     for rs in existing_rulesets:
-        if rs.get("name") == RULESET_NAME:
+        if rs.get("name") == name:
             rid = rs.get("id")
             if rid is None:
                 raise UsageError("Ruleset 缺失 id（GitHub 响应异常）")
@@ -354,6 +384,28 @@ def configure_ruleset(
     if problems:
         raise CapabilityError(f"{full_name} Ruleset 配置复核失败: {'; '.join(problems)}")
     print(f"OK[{full_name}]: Ruleset #{rid} 已配置并复核通过")
+    return rid, True
+
+
+def configure_tag_ruleset(
+    api: GitHubAPI, app_repo: str, dry_run: bool
+) -> Tuple[Optional[int], bool]:
+    payload = build_tag_ruleset_payload()
+    existing = api.paginate(f"/repos/{app_repo}/rulesets")
+    ruleset_id = upsert_decision(existing, TAG_RULESET_NAME)
+    if dry_run:
+        action = "更新" if ruleset_id is not None else "新建"
+        print(f"PLAN[{app_repo}]: {action} Tag Ruleset {TAG_RULESET_NAME}（全部 Tag 禁建）")
+        return None, True
+    if ruleset_id is None:
+        resp = api.request("POST", f"/repos/{app_repo}/rulesets", payload)
+    else:
+        resp = api.request("PUT", f"/repos/{app_repo}/rulesets/{ruleset_id}", payload)
+    rid = int(resp["id"])
+    problems = verify_tag_ruleset_response(resp)
+    if problems:
+        raise CapabilityError(f"{app_repo} Tag Ruleset 配置复核失败: {'; '.join(problems)}")
+    print(f"OK[{app_repo}]: Tag Ruleset #{rid} 已配置并复核通过")
     return rid, True
 
 
@@ -495,6 +547,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         # —— Rulesets（幂等 upsert + 回读复核）——
         configure_ruleset(api, args.app_repo, app_checks, args.dry_run, args.required_approvals)
+        configure_tag_ruleset(api, args.app_repo, args.dry_run)
         configure_ruleset(api, args.ops_repo, ops_checks, args.dry_run, args.required_approvals)
 
     except CapabilityError as exc:
@@ -511,6 +564,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "ok": True,
         "dry_run": args.dry_run,
         "ruleset": RULESET_NAME,
+        "tag_ruleset": TAG_RULESET_NAME,
         "environment": PRODUCTION_ENV,
         "app_repo": args.app_repo,
         "ops_repo": args.ops_repo,
@@ -566,8 +620,26 @@ def self_test() -> int:
             and p["rules"][2]["parameters"]["required_approving_review_count"] == 2
         return ok, json.dumps(p)
 
+    def tag_payload():
+        p = build_tag_ruleset_payload()
+        return (p["target"] == "tag" and p["conditions"]["ref_name"]["include"] == ["~ALL"]
+                and p["rules"] == [{"type": "creation"}]
+                and verify_tag_ruleset_response(p) == []), json.dumps(p)
+
+    def tag_verify_drift():
+        p = build_tag_ruleset_payload()
+        p["rules"] = []
+        p["bypass_actors"] = [{"actor_id": 5961595}]
+        p["conditions"]["ref_name"]["exclude"] = ["refs/tags/allowed-*"]
+        problems = verify_tag_ruleset_response(p)
+        return (any("creation" in x for x in problems)
+                and any("bypass" in x for x in problems)
+                and any("exclude" in x for x in problems)), str(problems)
+
     check("ruleset payload with checks", payload_with_checks)
     check("ruleset payload without checks", payload_without_checks)
+    check("tag ruleset payload", tag_payload)
+    check("tag ruleset verify drift", tag_verify_drift)
 
     # 2) Ruleset 回读复核
     def verify_ok():

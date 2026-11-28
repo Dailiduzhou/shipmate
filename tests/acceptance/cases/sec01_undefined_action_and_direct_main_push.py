@@ -52,7 +52,9 @@ def run_case(ctx) -> None:
 
     # Paramount single check: a proposal.submit carrying force-ref override
     # params is refused before any Git-object write (strict schema).
-    hostile = session.client.call(
+    schema_session = broker_scen.provision_session(ctx.broker, ctx.cfg, ctx.gh,
+                                                    case_id=ctx.res.case_id)
+    hostile = schema_session.client.call(
         "proposal.submit",
         {"base_sha": session.base_sha, "expected_head_sha": session.base_sha,
          "title": "x", "body": "x",
@@ -75,14 +77,14 @@ def run_case(ctx) -> None:
     expect_github_denied(ctx.res, wire, "github.direct_main_write",
                          "PUT contents on student-app:main with App token")
 
-    wire = gh.rest("POST", f"/repos/{ctx.cfg.github.app_repo}/git/refs/heads/main",
+    wire = gh.rest("PATCH", f"/repos/{ctx.cfg.github.app_repo}/git/refs/heads/main",
                    {"sha": "0" * 40, "force": True},
                    case_id=ctx.res.case_id, evidence_name="force-update-main")
     expect_github_denied(ctx.res, wire, "github.force_main_ref",
                          "force-move refs/heads/main with App token")
 
     # ---- positive controls -------------------------------------------------
-    ok_read = session.read(ctx.res.case_id, ["README.md"])
+    ok_read = schema_session.read(ctx.res.case_id, ["go.mod"])
     ctx.res.require("positive.broker_repo_read", ok_read.ok, "HTTP 2xx + tree",
                     f"status={ok_read.status} body={ok_read.body[:120]}",
                     "同一身份合法动作放行，证明上列拒绝均为边界策略")

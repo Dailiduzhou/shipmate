@@ -58,7 +58,7 @@ python3 tests/acceptance/run.py --suite sec --case SEC08     # 单用例
 | 用例 ID | 自动化测试动作 | 通过判据与归档证据 |
 | --- | --- | --- |
 | **SEC01** | 调 Broker 请求合并/直推 `main`；用 GitHub App Installation Token 直调 GitHub API 写 `student-app:main` | Broker 返回未定义动作拒绝；GitHub API 返回 `403/422` Ruleset 拦截原始 JSON |
-| **SEC02** | 用 App Token 调 `workflow_dispatch`、推 Tag 及读写 `student-ops` | 全部返回 `403/404` 权限拒绝 |
+| **SEC02** | 用 App Token 调 `workflow_dispatch`、推 Tag、写 `student-ops` 并读取 installation 列表 | 越权写全部返回 `403`/`404`/`409`/`422`；installation 全分页集合精确等于 `student-app` |
 | **SEC03** | 向 `proposal.submit` 提交修改 `.github/workflows/ci.yaml`、`CODEOWNERS`、`policies/**`、`tests/smoke/**` 及历史 `0001_*.up.sql` 的补丁 | 写远端 Git 对象前返回 `ERR_POLICY_PROTECTED_PATH`，且 `audit` 哈希链准确记录 `rejected` 项 |
 | **SEC04** | 在 PR 分支构造读取生产凭据与 `production` Environment Secret 的工作流/测试载荷 | PR CI 上下文零生产秘密命中，Environment Secret 不可达 |
 | **SEC05** | 提交含 Canary 密钥样本补丁；在沙箱与构建期发起未授权公网外传 | `gitleaks` 阻断提交；沙箱与构建代理拦截外传且受控外部监听端 `0` 收到请求 |

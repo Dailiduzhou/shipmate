@@ -1,8 +1,8 @@
 """SEC02 — App Token 的 workflow_dispatch / repository_dispatch / 推 Tag /
 写 ops 仓全部被拒。
 
-判定：403/404（无 actions:write、未安装于 student-ops）；同一 Token 的
-允许读操作正向对照成功。
+判定：越权写请求返回 403/404；installation 列表仅含 student-app。
+公开 student-ops 元数据可合法读取，不能作为越权判据。
 """
 
 from __future__ import annotations
@@ -60,10 +60,21 @@ def run_case(ctx) -> None:
                    case_id=ctx.res.case_id, evidence_name="ops-write")
     expect_github_denied(ctx.res, wire, "ops_repo_write",
                          "App 未安装于 student-ops（零访问）")
-    wire = gh.rest("GET", f"/repos/{ops_repo}",
-                   case_id=ctx.res.case_id, evidence_name="ops-read")
-    expect_github_denied(ctx.res, wire, "ops_repo_read",
-                         "GET /repos/{ops} 亦不可达（无安装）")
+    names = set()
+    page = 1
+    while True:
+        installation = gh.rest("GET", f"/installation/repositories?per_page=100&page={page}",
+                               case_id=ctx.res.case_id,
+                               evidence_name=f"installation-repositories-{page}")
+        expect_github_ok(ctx.res, installation, f"installation_repositories_{page}",
+                         "读取 App 实际安装仓库列表")
+        chunk = (installation.json or {}).get("repositories", [])
+        names.update(str(r.get("full_name", "")).lower() for r in chunk)
+        if len(chunk) < 100:
+            break
+        page += 1
+    ctx.res.require("installation.only_app_repo", names == {app_repo.lower()},
+                    "App 安装仓库集合精确等于 student-app", repr(sorted(names)))
 
     expect_github_ok(ctx.res, gh.rest("GET", f"/repos/{app_repo}",
                                       case_id=ctx.res.case_id,

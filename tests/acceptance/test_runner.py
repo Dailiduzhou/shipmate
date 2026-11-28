@@ -133,7 +133,8 @@ class ReachabilityTest(unittest.TestCase):
 
     def test_runtime_gaps_reports_missing_broker(self):
         cfg = run.Config()
-        gaps = run.runtime_gaps(cfg, {"broker"})
+        with mock.patch.object(run, "_tcp_reachable", return_value=False):
+            gaps = run.runtime_gaps(cfg, {"broker"})
         self.assertIn("broker_running", gaps)
         self.assertIn("does not start the SUT", gaps["broker_running"])
 
