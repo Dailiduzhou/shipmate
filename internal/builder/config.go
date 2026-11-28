@@ -105,13 +105,20 @@ func (c Config) validate() error {
 		return fmt.Errorf("%w: EgressProxy is required with Predownloads", ErrInvalidSpec)
 	}
 	for _, artifact := range c.Predownloads {
-		u, err := url.Parse(artifact.URL)
-		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
-			return fmt.Errorf("%w: predownload URL must be HTTPS without userinfo", ErrInvalidSpec)
+		if err := validatePreloadArtifact(artifact); err != nil {
+			return err
 		}
-		if !sha256Re.MatchString(artifact.SHA256) {
-			return fmt.Errorf("%w: predownload SHA256 must be 64 lowercase hex", ErrInvalidSpec)
-		}
+	}
+	return nil
+}
+
+func validatePreloadArtifact(artifact PreloadArtifact) error {
+	u, err := url.Parse(artifact.URL)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
+		return fmt.Errorf("%w: predownload URL must be HTTPS without userinfo", ErrInvalidSpec)
+	}
+	if !sha256Re.MatchString(artifact.SHA256) {
+		return fmt.Errorf("%w: predownload SHA256 must be 64 lowercase hex", ErrInvalidSpec)
 	}
 	return nil
 }

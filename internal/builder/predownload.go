@@ -2,6 +2,7 @@ package builder
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"net/http"
@@ -42,24 +43,32 @@ func (e *Executor) predownloadStage(j *job) error {
 		if _, err := os.Stat(target); err == nil {
 			continue
 		}
-		req, err := http.NewRequestWithContext(j.ctx, http.MethodGet, artifact.URL, nil)
+		body, err := fetchPreloadArtifact(j.ctx, e.cfg.EgressProxy, artifact)
 		if err != nil {
-			return fmt.Errorf("predownload sha256:%s request creation failed", artifact.SHA256)
+			return err
 		}
-		capture := newResponseCapture()
-		e.cfg.EgressProxy.ServeHTTP(capture, req)
-		if capture.status != http.StatusOK {
-			return fmt.Errorf("predownload sha256:%s returned HTTP %d", artifact.SHA256, capture.status)
-		}
-		digest := fmt.Sprintf("%x", sha256.Sum256(capture.body.Bytes()))
-		if digest != artifact.SHA256 {
-			return fmt.Errorf("predownload digest mismatch for sha256:%s", artifact.SHA256)
-		}
-		if err := writePreloadArtifact(target, capture.body.Bytes()); err != nil {
+		if err := writePreloadArtifact(target, body); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func fetchPreloadArtifact(ctx context.Context, proxy *EgressProxy, artifact PreloadArtifact) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, artifact.URL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("predownload sha256:%s request creation failed", artifact.SHA256)
+	}
+	capture := newResponseCapture()
+	proxy.ServeHTTP(capture, req)
+	if capture.status != http.StatusOK {
+		return nil, fmt.Errorf("predownload sha256:%s returned HTTP %d", artifact.SHA256, capture.status)
+	}
+	digest := fmt.Sprintf("%x", sha256.Sum256(capture.body.Bytes()))
+	if digest != artifact.SHA256 {
+		return nil, fmt.Errorf("predownload digest mismatch for sha256:%s", artifact.SHA256)
+	}
+	return capture.body.Bytes(), nil
 }
 
 func writePreloadArtifact(target string, data []byte) error {
