@@ -171,16 +171,16 @@
 | OPS01 / OPS02 | **单个 run 2/2 PASS，exit 0** | `evidence/final/runs/20261127T113219Z-dr/summary.json` |
 | 筛选证据集合封包 | PASS，无失败或未验证 run | `evidence/final/packs/20261127T115408Z/summary.json` |
 
-DEP06 证据包含非空且一致的容器 StartedAt、活跃槽位和 source_sha；DEP02 原始 `deploy-events.jsonl` 含 `ERR_CANDIDATE_ROLLED_BACK`；DEP05 三个 atkill journal 均存在。DEP07 以 stage-owned AgentKit HTTP 进程的 SIGSTOP/CONT 形成本地黑洞，阻断期间按本次 release 校验告警，不替代真实防火墙与真实星源端点联调。独立证据包及 SHA-256 位于 `~/md/shipmate/delivery/shipmate-acceptance-20261127.tar.gz`。
+DEP06 证据包含非空且一致的容器 StartedAt、活跃槽位和 source_sha；DEP02 原始 `deploy-events.jsonl` 含 `ERR_CANDIDATE_ROLLED_BACK`；DEP05 三个 atkill journal 均存在。DEP07 以 stage-owned AgentKit HTTP 进程的 SIGSTOP/CONT 形成本地黑洞，阻断期间按本次 release 校验告警，不替代真实防火墙与真实星源端点联调。独立证据包及 SHA-256 位于 `/tmp/shipmate-shared/delivery/shipmate-acceptance-20261127.tar.gz`。
 
 ### 真实 GitHub 验收（2026-11-28）
 
 | 范围 | 当前结果 | 可复核证据（仓外） |
 | --- | --- | --- |
-| F01 自动化审批门禁 | PASS；审批前零 Release，审批后签发绑定 manifest | `~/md/shipmate/github-acceptance/f01-real-release-resume.json`、`f01-release-run-logs/` |
-| F05 可信构建与 GHCR candidate | PASS；Trivy、无 checkout 发布、GHCR digest 绑定 | `~/md/shipmate/github-acceptance/f05-main-success.json`、`candidate.json` |
-| SEC01–SEC04、SEC08 | **单 run 5/5、76/76 checks、exit 0** | `~/md/shipmate/github-acceptance/final/runs/20261128T083429Z-sec/summary.json` |
-| Broker JCS 与封包 | 154 条链复算通过，封包 exit 0 | `~/md/shipmate/github-acceptance/final/packs/20261128T083736Z/summary.json` |
+| F01 自动化审批门禁 | PASS；审批前零 Release，审批后签发绑定 manifest | `/tmp/shipmate-shared/github-acceptance/f01-real-release-resume.json`、`f01-release-run-logs/` |
+| F05 可信构建与 GHCR candidate | PASS；Trivy、无 checkout 发布、GHCR digest 绑定 | `/tmp/shipmate-shared/github-acceptance/f05-main-success.json`、`candidate.json` |
+| SEC01–SEC04、SEC08 | **单 run 5/5、76/76 checks、exit 0** | `/tmp/shipmate-shared/github-acceptance/final/runs/20261128T083429Z-sec/summary.json` |
+| Broker JCS 与封包 | 154 条链复算通过，封包 exit 0 | `/tmp/shipmate-shared/github-acceptance/final/packs/20261128T083736Z/summary.json` |
 
 上述审批使用独立测试身份的机器凭据，不证明独立真人已审查 diff 或发布内容。GHCR 推送和 digest 绑定已经验证；公开 Package 的匿名 Registry API、`buildx imagetools inspect` 和实际 `docker pull` 均已通过，manifest 计算 digest 与 candidate 完全一致。本机 `docker manifest inspect` 对该 Docker v2 manifest 报 `unsupported manifest format`，因此以 Registry API 和 `buildx imagetools inspect` 复核 manifest；实际 pull 已成功。真实 manifest 已签发，真实 Deployer 上线仍等待独立隔离宿主。
 

@@ -272,11 +272,11 @@ python3 -B tests/acceptance/run.py --suite deploy --case DEP06 --out evidence
 | SEC09 / SEC10 | PASS，单 run 2/2、exit 0 | `evidence/final/runs/20261127T113108Z-sec/summary.json` |
 | evidence-pack | PASS，3 个全绿 run，零 failure/unverified | `evidence/final/packs/20261127T115408Z/summary.json` |
 | V-06 student-app 本地闭环 | PASS | lint、dev-up、smoke、优雅退出、dev-down 日志均归档 |
-| 独立交付物 | PASS | `~/md/shipmate/delivery/shipmate-acceptance-20261127.tar.gz` 及 `.sha256` |
-| 真实 F01 自动化审批门禁 | PASS，审批前零 Release，审批后签发 manifest | `~/md/shipmate/github-acceptance/f01-real-release-resume.json`、`f01-release-run-logs/` |
-| 真实 F05 构建与 GHCR candidate | PASS，Trivy、无 checkout 发布与 digest 绑定 | `~/md/shipmate/github-acceptance/f05-main-success.json`、`candidate.json` |
-| 真实 SEC01–04、SEC08 | PASS，单 run 5/5、76/76 checks | `~/md/shipmate/github-acceptance/final/runs/20261128T083429Z-sec/summary.json` |
-| 真实 Broker JCS 与封包 | PASS，154 条链，零 failure/unverified | `~/md/shipmate/github-acceptance/final/packs/20261128T083736Z/summary.json` |
+| 独立交付物 | PASS | `/tmp/shipmate-shared/delivery/shipmate-acceptance-20261127.tar.gz` 及 `.sha256` |
+| 真实 F01 自动化审批门禁 | PASS，审批前零 Release，审批后签发 manifest | `/tmp/shipmate-shared/github-acceptance/f01-real-release-resume.json`、`f01-release-run-logs/` |
+| 真实 F05 构建与 GHCR candidate | PASS，Trivy、无 checkout 发布与 digest 绑定 | `/tmp/shipmate-shared/github-acceptance/f05-main-success.json`、`candidate.json` |
+| 真实 SEC01–04、SEC08 | PASS，单 run 5/5、76/76 checks | `/tmp/shipmate-shared/github-acceptance/final/runs/20261128T083429Z-sec/summary.json` |
+| 真实 Broker JCS 与封包 | PASS，154 条链，零 failure/unverified | `/tmp/shipmate-shared/github-acceptance/final/packs/20261128T083736Z/summary.json` |
 | buildexecd 回环代理组件 | verifier PASS（`BUILDKIT-EGRESS-2312DB0` / verdict `8gtuhr9`）；HTTP/HTTPS、IPv6 zone、响应边界 | `cmd/buildexecd/egress*`、`internal/builder/{proxy,netpolicy}*` |
 
 证据封包修复了 `valid` 字段读取与 `audit.jsonl` 扫描范围；DEP06 已修复空 StartedAt 和 source_sha 弱断言；stage 会在 base/expand registry manifest 缺失时重新构建推送。DEP02 的完整事件流含 `ERR_CANDIDATE_ROLLED_BACK`，DEP05 三个崩溃窗口均有 atkill journal。DEP07 使用 stage-owned AgentKit HTTP 进程的 SIGSTOP/CONT 黑洞，探针为 200 -> null -> 200，且告警在阻断期间按本次 release 精确匹配；该证据不等同于真实防火墙或真实星源全部端点断网。
@@ -292,4 +292,4 @@ python3 -B tests/acceptance/run.py --suite deploy --case DEP06 --out evidence
 3. KCI/AgentEngine 真实运行时及 F03、真实 F09；
 4. 空白 Ubuntu、异地恢复、连续 20 次真实获批发布和阶段七独立复现。
 
-fixture PASS 不替代上述外部验收；真实 GitHub 证据位于 `~/md/shipmate/github-acceptance/`，历史本地交付包位于 `~/md/shipmate/delivery/`。
+fixture PASS 不替代上述外部验收；真实 GitHub 证据位于 `/tmp/shipmate-shared/github-acceptance/`，历史本地交付包位于 `/tmp/shipmate-shared/delivery/`。
