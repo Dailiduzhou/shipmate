@@ -28,6 +28,7 @@ type fakeRunner struct {
 	migrateExit int
 	// extraPS 是 docker ps 兜底返回的容器 ID 与作业标签。
 	extraPS    string
+	onBuildctl func()
 	terminated atomic.Bool
 }
 
@@ -49,6 +50,9 @@ func (f *fakeRunner) Run(ctx context.Context, argv []string, _ sandbox.ExecBudge
 		<-ctx.Done()
 		return sandbox.ExecResult{ExitCode: 0}, nil
 	case "buildctl":
+		if f.onBuildctl != nil {
+			f.onBuildctl()
+		}
 		return sandbox.ExecResult{ExitCode: f.buildctlExit}, nil
 	case "docker":
 		sub := strings.Join(argv[1:], " ")

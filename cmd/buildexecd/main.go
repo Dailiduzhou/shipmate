@@ -54,6 +54,7 @@ type config struct {
 	egressListen           string
 	egressAllowedHosts     hostListFlag
 	egressMaxResponseBytes int64
+	predownloads           predownloadFlag
 }
 
 // fillDefaults 只补工程常量（二进制路径与超时），信任面字段一律不给默认值。
@@ -134,6 +135,7 @@ func loadConfig(args []string) (config, error) {
 	fs.StringVar(&cfg.egressListen, "egress-listen", "", "loopback host:port for the restricted predownload proxy")
 	fs.Var(&cfg.egressAllowedHosts, "egress-allow-host", "allowed package source hostname (repeatable)")
 	fs.Int64Var(&cfg.egressMaxResponseBytes, "egress-max-response-bytes", 32<<20, "maximum proxied response size")
+	fs.Var(&cfg.predownloads, "predownload", "artifact URL@sha256:digest (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
 	}
@@ -249,6 +251,17 @@ func newServer(cfg config, log *slog.Logger) (*server, error) {
 	exCfg.BuildctlBinary = cfg.buildctlBinary
 	exCfg.DockerBinary = cfg.dockerBinary
 	exCfg.Prober = builder.HTTPProber{}
+	if len(cfg.predownloads) > 0 {
+		proxy, err := builder.NewEgressProxy(builder.EgressProxyConfig{
+			AllowedHosts: cfg.egressAllowedHosts, MaxResponseBytes: cfg.egressMaxResponseBytes,
+		})
+		if err != nil {
+			ledger.Close()
+			return nil, err
+		}
+		exCfg.EgressProxy = proxy
+		exCfg.Predownloads = cfg.predownloads
+	}
 	exCfg.CandidateImage = func(snapshotID, jobID string) string {
 		return "shipmate-build/" + snapshotID[:12] + ":" + jobID[:12]
 	}

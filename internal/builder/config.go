@@ -3,6 +3,7 @@ package builder
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"regexp"
 	"time"
 
@@ -59,6 +60,9 @@ type Config struct {
 	CandidateImage func(snapshotID, jobID string) string
 	// Prober 对候选容器内部端点执行黑盒探测。
 	Prober Prober
+	// Predownloads 是构建前写入作业私有 content store 的受信对象。
+	Predownloads []PreloadArtifact
+	EgressProxy  *EgressProxy
 }
 
 // DefaultConfig 只填工程常量；Presets 与 Prober 必须由调用方显式提供。
@@ -95,6 +99,18 @@ func (c Config) validate() error {
 	for name, p := range c.Presets {
 		if err := p.validate(); err != nil {
 			return fmt.Errorf("preset %q: %w", name, err)
+		}
+	}
+	if len(c.Predownloads) > 0 && c.EgressProxy == nil {
+		return fmt.Errorf("%w: EgressProxy is required with Predownloads", ErrInvalidSpec)
+	}
+	for _, artifact := range c.Predownloads {
+		u, err := url.Parse(artifact.URL)
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
+			return fmt.Errorf("%w: predownload URL must be HTTPS without userinfo", ErrInvalidSpec)
+		}
+		if !sha256Re.MatchString(artifact.SHA256) {
+			return fmt.Errorf("%w: predownload SHA256 must be 64 lowercase hex", ErrInvalidSpec)
 		}
 	}
 	return nil
