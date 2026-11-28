@@ -44,7 +44,7 @@ func (e *Executor) predownloadStage(j *job) error {
 		}
 		req, err := http.NewRequestWithContext(j.ctx, http.MethodGet, artifact.URL, nil)
 		if err != nil {
-			return err
+			return fmt.Errorf("predownload sha256:%s request creation failed", artifact.SHA256)
 		}
 		capture := newResponseCapture()
 		e.cfg.EgressProxy.ServeHTTP(capture, req)
