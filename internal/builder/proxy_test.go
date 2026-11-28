@@ -1,18 +1,22 @@
 package builder
 
 import (
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
 
 func testProxy(t *testing.T, max int64) *EgressProxy {
 	t.Helper()
+	transport := RestrictedTransport()
+	transport.DialContext = (&net.Dialer{}).DialContext
 	p, err := NewEgressProxy(EgressProxyConfig{
 		AllowedHosts: []string{"127.0.0.1"}, MaxResponseBytes: max,
-		AllowHTTP: true, Transport: &http.Transport{},
+		AllowHTTP: true, Transport: transport,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -102,6 +106,19 @@ func TestEgressProxyHeadPreservesContentLength(t *testing.T) {
 	}
 }
 
+func TestEgressProxyResponseHeaderLimit(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Oversize", strings.Repeat("a", 128<<10))
+	}))
+	defer upstream.Close()
+	p := testProxy(t, 1024)
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, upstream.URL, nil))
+	if rec.Code != http.StatusBadGateway || rec.Body.String() != "ERR_EGRESS_UPSTREAM\n" {
+		t.Fatalf("oversize response headers not rejected: code=%d body=%q", rec.Code, rec.Body.String())
+	}
+}
+
 func TestEgressProxyResponseLimit(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("12345"))
@@ -121,7 +138,8 @@ func TestDeniedIPBoundaries(t *testing.T) {
 		denied bool
 	}{
 		{"0.0.0.0", true}, {"127.0.0.1", true}, {"169.254.169.254", true}, {"100.64.1.2", true},
-		{"::", true}, {"::1", true}, {"::ffff:0.0.0.0", true}, {"::ffff:127.0.0.1", true},
+		{"::", true}, {"::1", true}, {"::1%lo", true}, {"fe80::1%eth0", true},
+		{"fc00::1%eth0", true}, {"::ffff:0.0.0.0", true}, {"::ffff:127.0.0.1", true},
 		{"8.8.8.8", false}, {"2606:4700:4700::1111", false},
 	} {
 		if got := DeniedIP(netip.MustParseAddr(tc.ip)); got != tc.denied {
