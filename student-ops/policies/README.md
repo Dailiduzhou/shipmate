@@ -12,7 +12,7 @@
 | `app_repo_id` | 唯一允许的候选来源仓（`student-app`）数字 ID | `gh api "repos/<owner>/student-app" --jq .id`（workplace 建仓后回填） |
 | `ops_repo_id` | 发布控制仓自身数字 ID | `gh api "repos/<owner>/student-ops" --jq .id` |
 | `release_workflow_id` | `student-ops` 仓 `.github/workflows/release.yaml` 的数字 workflow ID | `gh api "repos/<owner>/student-ops/actions/workflows/release.yaml" --jq .id`（首次推送后回填） |
-| `image_repository_prefix` | 唯一允许的镜像仓库前缀 | 与 `student-app` GHCR 命名空间一致（`ghcr.io/shipmate-demo/`） |
+| `image_repository_prefix` | 唯一允许的镜像仓库前缀 | 与 `student-app` GHCR 命名空间一致（`ghcr.io/shipmatedev/`） |
 | `allowed_config_revisions` | 宿主已存在且允许绑定的 `config_revision` 列表 | 与 `/etc/student-app/config/` 实际修订同步，先在主机装配置、后在此放开 |
 | `ops_scripts_sha256` | 关键宿主运维脚本（`backup-db.sh`、`restore-verify.sh` 等）SHA256 白名单 | 由基础设施管理员在脚本安装/升级的同一提交内用 `sha256sum` 计算回填；Deployer 在 `expand` 发布前备份门禁中校验 `backup-db.sh` 摘要一致后才执行 |
 

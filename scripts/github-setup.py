@@ -109,7 +109,7 @@ class GitHubAPI:
         out: List[Dict[str, Any]] = []
         page = 1
         while True:
-            chunk = self.request(f"{path}{'&' if '?' in path else '?'}per_page=100&page={page}")
+            chunk = self.request("GET", f"{path}{'&' if '?' in path else '?'}per_page=100&page={page}")
             if not isinstance(chunk, list):
                 raise ApiError(0, f"分页响应非列表: {path}", path)
             out.extend(chunk)
@@ -288,7 +288,7 @@ class SetupResult:
 
 
 def fetch_repo(api: GitHubAPI, full_name: str) -> Dict[str, Any]:
-    repo = api.request(f"/repos/{full_name}")
+    repo = api.request("GET", f"/repos/{full_name}")
     if not isinstance(repo, dict) or repo.get("full_name", "").lower() != full_name.lower():
         raise UsageError(f"仓库不存在或不可访问（需 admin）：{full_name}")
     if not (repo.get("permissions") or {}).get("admin"):
@@ -297,9 +297,9 @@ def fetch_repo(api: GitHubAPI, full_name: str) -> Dict[str, Any]:
 
 
 def check_codeowners_exists(api: GitHubAPI, full_name: str) -> Optional[str]:
-    repo = api.request(f"/repos/{full_name}")
+    repo = api.request("GET", f"/repos/{full_name}")
     branch = repo.get("default_branch") or "main"
-    tree_full = api.request(f"/repos/{full_name}/git/trees/{branch}?recursive=1")  # 仓库规模可控，直接全量
+    tree_full = api.request("GET", f"/repos/{full_name}/git/trees/{branch}?recursive=1")  # 仓库规模可控，直接全量
     blobs = {t.get("path") for t in (tree_full or {}).get("tree") or []}
     for candidate in CODEOWNER_CANDIDATES:
         if candidate in blobs:
@@ -342,13 +342,13 @@ def resolve_reviewers(api: GitHubAPI, specs: List[str]) -> List[Dict[str, Any]]:
             continue
         seen.add((kind, value))
         if kind == "User":
-            user = api.request(f"/users/{value}")
+            user = api.request("GET", f"/users/{value}")
             if not isinstance(user, dict) or "id" not in user:
                 raise UsageError(f"用户不存在: {value}")
             reviewers.append({"type": "User", "id": int(user["id"]), "login": value})
         else:
             org, slug = value.split("/")
-            team = api.request(f"/orgs/{org}/teams/{slug}")
+            team = api.request("GET", f"/orgs/{org}/teams/{slug}")
             if not isinstance(team, dict) or "id" not in team:
                 raise UsageError(f"团队不存在: {value}")
             reviewers.append({"type": "Team", "id": int(team["id"]), "slug": value})
@@ -368,7 +368,7 @@ def configure_production_environment(
     expect_ids = [r["id"] for r in reviewers]
     if dry_run:
         # 预检仍实测一次 GET：环境 API 至少可达；写能力留待正式执行判定
-        api.request(f"/repos/{ops_repo}/environments")
+        api.request("GET", f"/repos/{ops_repo}/environments")
         print(f"PLAN[{ops_repo}]: production Environment reviewers={[r.get('login', r.get('slug')) for r in reviewers]}"
               f" prevent_self_review=True wait_timer={wait_timer_s}s")
         return True
@@ -688,6 +688,76 @@ def self_test() -> int:
 
     check("GitHubAPI rejects whitespace token", token_validation)
     check("GitHubAPI rejects empty token", api_requires_token)
+
+    # 9) 完整 dry-run 调用路径：模拟 API，覆盖仓库、Tree、审批人、Environment 与分页 GET。
+    def dry_run_api_methods():
+        import contextlib
+        import io
+        import urllib.parse
+
+        calls = []
+        original_urlopen = urllib.request.urlopen
+
+        class FakeResponse:
+            def __init__(self, payload):
+                self.payload = json.dumps(payload).encode()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return self.payload
+
+        def fake_urlopen(req, timeout):
+            parsed = urllib.parse.urlsplit(req.full_url)
+            path = parsed.path + (("?" + parsed.query) if parsed.query else "")
+            calls.append((req.get_method(), path))
+            if path in ("/repos/acme/app", "/repos/acme/ops"):
+                name = path.rsplit("/", 1)[-1]
+                return FakeResponse({"full_name": f"acme/{name}", "default_branch": "main",
+                                     "permissions": {"admin": True}, "owner": {"type": "Organization"}})
+            if path in ("/repos/acme/app/git/trees/main?recursive=1",
+                        "/repos/acme/ops/git/trees/main?recursive=1"):
+                return FakeResponse({"tree": [{"path": ".github/CODEOWNERS"}]})
+            if path == "/users/alice":
+                return FakeResponse({"id": 7, "login": "alice"})
+            if path == "/orgs/acme/teams/devs":
+                return FakeResponse({"id": 9, "slug": "devs"})
+            if path == "/repos/acme/ops/environments":
+                return FakeResponse({"environments": []})
+            if path in ("/repos/acme/app/rulesets?per_page=100&page=1",
+                        "/repos/acme/ops/rulesets?per_page=100&page=1"):
+                return FakeResponse([])
+            raise AssertionError(f"unexpected API path: {path}")
+
+        try:
+            urllib.request.urlopen = fake_urlopen
+            with tempfile.TemporaryDirectory() as tmp:
+                token_file = Path(tmp) / "token"
+                token_file.write_text("offline-test-token", encoding="utf-8")
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = main(["--dry-run", "--app-repo", "acme/app", "--ops-repo", "acme/ops",
+                               "--approver", "alice", "--approver", "team:acme/devs",
+                               "--token-file", str(token_file)])
+        finally:
+            urllib.request.urlopen = original_urlopen
+        expected = {
+            "/repos/acme/app/git/trees/main?recursive=1",
+            "/repos/acme/ops/git/trees/main?recursive=1",
+            "/users/alice",
+            "/orgs/acme/teams/devs",
+            "/repos/acme/ops/environments",
+            "/repos/acme/app/rulesets?per_page=100&page=1",
+            "/repos/acme/ops/rulesets?per_page=100&page=1",
+        }
+        got_paths = {path for method, path in calls}
+        ok = rc == 0 and expected <= got_paths and all(method == "GET" for method, path in calls)
+        return ok, repr(calls)
+
+    check("dry-run API call paths use explicit GET", dry_run_api_methods)
 
     print(f"github-setup self-test: {cases_passed}/{cases_total} passed")
     return 0 if cases_passed == cases_total else 1
