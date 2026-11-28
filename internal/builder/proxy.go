@@ -14,16 +14,22 @@ type EgressProxyConfig struct {
 	MaxResponseBytes int64
 	// AllowHTTP 仅供本地无秘密回环测试；生产预下载使用 HTTPS。
 	AllowHTTP bool
+	// ForwardAuthorization 仅用于受信 Registry 流程生成的 Bearer token。
+	ForwardAuthorization bool
+	// FollowRedirects 仅允许跳转到 AllowedHosts 中的 HTTPS 主机，默认关闭。
+	FollowRedirects bool
 	// Transport 可由离线测试替换；生产为空时使用 RestrictedTransport。
 	Transport http.RoundTripper
 }
 
 // EgressProxy 是独立预下载阶段的受限正向代理。
 type EgressProxy struct {
-	allowed map[string]struct{}
-	max     int64
-	http    bool
-	client  *http.Client
+	allowed         map[string]struct{}
+	max             int64
+	http            bool
+	forwardAuth     bool
+	followRedirects bool
+	client          *http.Client
 }
 
 func NewEgressProxy(cfg EgressProxyConfig) (*EgressProxy, error) {
@@ -45,19 +51,37 @@ func NewEgressProxy(cfg EgressProxyConfig) (*EgressProxy, error) {
 	if transport == nil {
 		transport = RestrictedTransport()
 	}
-	return &EgressProxy{
-		allowed: allowed,
-		max:     cfg.MaxResponseBytes,
-		http:    cfg.AllowHTTP,
-		client: &http.Client{
-			Transport: transport,
-			Timeout:   30 * time.Second,
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+	proxy := &EgressProxy{
+		allowed:         allowed,
+		max:             cfg.MaxResponseBytes,
+		http:            cfg.AllowHTTP,
+		forwardAuth:     cfg.ForwardAuthorization,
+		followRedirects: cfg.FollowRedirects,
+	}
+	proxy.client = &http.Client{
+		Transport: transport,
+		Timeout:   30 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if !proxy.followRedirects {
 				return http.ErrUseLastResponse
-			},
+			}
+			if len(via) > 3 || req.URL.User != nil {
+				return fmt.Errorf("redirect limit or userinfo rejected")
+			}
+			if _, ok := proxy.allowed[strings.ToLower(req.URL.Hostname())]; !ok {
+				return fmt.Errorf("redirect host is not allowlisted")
+			}
+			if req.URL.Scheme != "https" && !proxy.http {
+				return fmt.Errorf("redirect scheme is not HTTPS")
+			}
+			return nil
 		},
-	}, nil
+	}
+	return proxy, nil
 }
+
+func (p *EgressProxy) ForwardAuthorizationEnabled() bool { return p.forwardAuth }
+func (p *EgressProxy) FollowRedirectsEnabled() bool      { return p.followRedirects }
 
 func (p *EgressProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -78,6 +102,9 @@ func (p *EgressProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out.Header.Set("User-Agent", "shipmate-predownloader/1.0")
+	if p.forwardAuth {
+		out.Header.Set("Authorization", r.Header.Get("Authorization"))
+	}
 	resp, err := p.client.Do(out)
 	if err != nil {
 		http.Error(w, "ERR_EGRESS_UPSTREAM", http.StatusBadGateway)

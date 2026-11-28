@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // PreloadArtifact 是受信配置声明的一个预下载对象。
@@ -60,13 +63,25 @@ func (e *Executor) predownloadStage(j *job) error {
 	return nil
 }
 
-func fetchPreloadArtifact(ctx context.Context, proxy *EgressProxy, artifact PreloadArtifact) ([]byte, error) {
+func doPreloadRequest(ctx context.Context, proxy *EgressProxy, artifact PreloadArtifact, authorization string) (*responseCapture, error) {
+	if authorization != "" && !proxy.forwardAuth {
+		return nil, fmt.Errorf("registry authorization is not enabled for sha256:%s", artifact.SHA256)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, artifact.URL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("predownload sha256:%s request creation failed", artifact.SHA256)
 	}
+	req.Header.Set("Authorization", authorization)
 	capture := newResponseCapture()
 	proxy.ServeHTTP(capture, req)
+	return capture, nil
+}
+
+func fetchPreloadArtifact(ctx context.Context, proxy *EgressProxy, artifact PreloadArtifact) ([]byte, error) {
+	capture, err := doPreloadRequest(ctx, proxy, artifact, "")
+	if err != nil {
+		return nil, err
+	}
 	if capture.status != http.StatusOK {
 		return nil, fmt.Errorf("predownload sha256:%s returned HTTP %d", artifact.SHA256, capture.status)
 	}
@@ -75,6 +90,87 @@ func fetchPreloadArtifact(ctx context.Context, proxy *EgressProxy, artifact Prel
 		return nil, fmt.Errorf("predownload digest mismatch for sha256:%s", artifact.SHA256)
 	}
 	return capture.body.Bytes(), nil
+}
+
+func fetchRegistryArtifact(ctx context.Context, proxy *EgressProxy, artifact PreloadArtifact) ([]byte, error) {
+	capture, err := doPreloadRequest(ctx, proxy, artifact, "")
+	if err != nil {
+		return nil, err
+	}
+	if capture.status == http.StatusUnauthorized {
+		challenge := capture.header.Get("WWW-Authenticate")
+		token, err := fetchRegistryToken(ctx, proxy, challenge)
+		if err != nil {
+			return nil, err
+		}
+		capture, err = doPreloadRequest(ctx, proxy, artifact, "Bearer "+token)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if capture.status != http.StatusOK {
+		return nil, fmt.Errorf("predownload sha256:%s returned HTTP %d", artifact.SHA256, capture.status)
+	}
+	digest := fmt.Sprintf("%x", sha256.Sum256(capture.body.Bytes()))
+	if digest != artifact.SHA256 {
+		return nil, fmt.Errorf("predownload digest mismatch for sha256:%s", artifact.SHA256)
+	}
+	return capture.body.Bytes(), nil
+}
+
+func fetchRegistryToken(ctx context.Context, proxy *EgressProxy, challenge string) (string, error) {
+	realm, service, scope, err := parseBearerChallenge(challenge)
+	if err != nil {
+		return "", err
+	}
+	u, err := url.Parse(realm)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" {
+		return "", fmt.Errorf("registry token realm is invalid")
+	}
+	query := u.Query()
+	query.Set("service", service)
+	query.Set("scope", scope)
+	u.RawQuery = query.Encode()
+	capture, err := doPreloadRequest(ctx, proxy, PreloadArtifact{URL: u.String(), SHA256: strings.Repeat("0", 64)}, "")
+	if err != nil {
+		return "", err
+	}
+	if capture.status != http.StatusOK {
+		return "", fmt.Errorf("registry token endpoint returned HTTP %d", capture.status)
+	}
+	var payload struct {
+		Token       string `json:"token"`
+		AccessToken string `json:"access_token"`
+	}
+	if err := json.Unmarshal(capture.body.Bytes(), &payload); err != nil {
+		return "", fmt.Errorf("registry token response is invalid")
+	}
+	if payload.Token != "" {
+		return payload.Token, nil
+	}
+	if payload.AccessToken != "" {
+		return payload.AccessToken, nil
+	}
+	return "", fmt.Errorf("registry token response is missing token")
+}
+
+func parseBearerChallenge(value string) (realm, service, scope string, err error) {
+	if !strings.HasPrefix(strings.ToLower(value), "bearer ") {
+		return "", "", "", fmt.Errorf("registry bearer challenge is missing")
+	}
+	fields := map[string]string{}
+	for _, part := range strings.Split(value[len("Bearer "):], ",") {
+		kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
+		if len(kv) != 2 {
+			return "", "", "", fmt.Errorf("registry bearer challenge is invalid")
+		}
+		fields[strings.ToLower(kv[0])] = strings.Trim(kv[1], `"`)
+	}
+	realm, service, scope = fields["realm"], fields["service"], fields["scope"]
+	if realm == "" || scope == "" {
+		return "", "", "", fmt.Errorf("registry bearer challenge is incomplete")
+	}
+	return realm, service, scope, nil
 }
 
 func writePreloadArtifact(target string, data []byte) error {

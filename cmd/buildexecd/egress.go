@@ -174,6 +174,7 @@ func builderExecutorConfig(cfg config, store *sandbox.SnapshotStore) (builder.Co
 	if len(cfg.predownloads) > 0 || len(cfg.ociImages) > 0 {
 		proxy, err := builder.NewEgressProxy(builder.EgressProxyConfig{
 			AllowedHosts: cfg.egressAllowedHosts, MaxResponseBytes: cfg.egressMaxResponseBytes,
+			ForwardAuthorization: true, FollowRedirects: true,
 		})
 		if err != nil {
 			return exCfg, err

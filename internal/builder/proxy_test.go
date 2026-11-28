@@ -74,6 +74,33 @@ func TestEgressProxyRejectsMethodHostAndPlainHTTP(t *testing.T) {
 	}
 }
 
+func TestEgressProxyFollowsOnlyAllowlistedRedirects(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/final":
+			_, _ = w.Write([]byte("ok"))
+		case "/evil":
+			w.Header().Set("Location", "https://example.com/secret")
+			w.WriteHeader(http.StatusTemporaryRedirect)
+		default:
+			http.Redirect(w, r, "/final", http.StatusFound)
+		}
+	}))
+	defer upstream.Close()
+	p := testProxy(t, 1024)
+	p.followRedirects = true
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, upstream.URL+"/redirect", nil))
+	if rec.Code != 200 || rec.Body.String() != "ok" {
+		t.Fatalf("allowlisted redirect failed: %d %q", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, upstream.URL+"/evil", nil))
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("cross-host redirect was allowed: %d", rec.Code)
+	}
+}
+
 func TestEgressProxyRejectsRedirectWithoutFollowing(t *testing.T) {
 	var finalCalls atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

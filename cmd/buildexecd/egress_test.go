@@ -68,7 +68,10 @@ func TestLoadConfigOCIImageAndAssembly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if exCfg.EgressProxy == nil || len(exCfg.OCIImages) != 1 || exCfg.OCIImages[0].Manifest.SHA256 != digest {
+	if exCfg.EgressProxy == nil || !exCfg.EgressProxy.ForwardAuthorizationEnabled() || !exCfg.EgressProxy.FollowRedirectsEnabled() {
+		t.Fatal("executor registry forwarding not assembled")
+	}
+	if len(exCfg.OCIImages) != 1 || exCfg.OCIImages[0].Manifest.SHA256 != digest {
 		t.Fatalf("OCI spec not assembled: %+v", exCfg)
 	}
 	if len(exCfg.OCIImages[0].Layers) != 1 || exCfg.OCIImages[0].Reference != "example" {

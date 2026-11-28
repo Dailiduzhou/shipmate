@@ -188,7 +188,7 @@ func WriteOCIImageLayout(ctx context.Context, dir string, spec OCIImageSpec, pro
 	}
 	bodies := make(map[string][]byte, len(artifacts))
 	for _, artifact := range artifacts {
-		body, err := fetchPreloadArtifact(ctx, proxy, artifact)
+		body, err := fetchRegistryArtifact(ctx, proxy, artifact)
 		if err != nil {
 			return err
 		}
