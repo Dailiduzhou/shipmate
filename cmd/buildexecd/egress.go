@@ -2,16 +2,21 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/Dailiduzhou/shipmate/internal/builder"
+	"github.com/Dailiduzhou/shipmate/internal/sandbox"
 )
 
 type predownloadFlag []builder.PreloadArtifact
@@ -48,8 +53,8 @@ func (c *config) validateEgress() error {
 	if c.egressListen == "" && len(c.egressAllowedHosts) > 0 {
 		return errors.New("egress-listen is required when egress-allow-host is set")
 	}
-	if c.egressListen == "" && len(c.predownloads) > 0 {
-		return errors.New("egress-listen is required with predownload")
+	if c.egressListen == "" && (len(c.predownloads) > 0 || len(c.ociImages) > 0) {
+		return errors.New("egress-listen is required with predownload or OCI images")
 	}
 	if c.egressListen == "" {
 		return nil
@@ -69,6 +74,72 @@ func (c *config) validateEgress() error {
 		return errors.New("egress-listen must use a loopback IP literal")
 	}
 	return nil
+}
+
+type ociArtifactJSON struct {
+	URL    string `json:"url"`
+	SHA256 string `json:"sha256"`
+}
+
+type ociImageJSON struct {
+	Manifest  ociArtifactJSON   `json:"manifest"`
+	Config    ociArtifactJSON   `json:"config"`
+	Layers    []ociArtifactJSON `json:"layers"`
+	Reference string            `json:"reference"`
+}
+
+func loadOCIImageSpec(path string) (builder.OCIImageSpec, error) {
+	var spec builder.OCIImageSpec
+	f, err := os.Open(path)
+	if err != nil {
+		return spec, fmt.Errorf("read OCI image spec %s: %w", path, err)
+	}
+	defer f.Close()
+	var input ociImageJSON
+	dec := json.NewDecoder(io.LimitReader(f, 1<<20))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&input); err != nil {
+		return spec, fmt.Errorf("parse OCI image spec %s", path)
+	}
+	if err := dec.Decode(new(any)); err != io.EOF {
+		return spec, fmt.Errorf("parse OCI image spec %s: trailing content", path)
+	}
+	convert := func(a ociArtifactJSON) builder.PreloadArtifact {
+		return builder.PreloadArtifact{URL: a.URL, SHA256: a.SHA256}
+	}
+	spec.Manifest = convert(input.Manifest)
+	spec.Config = convert(input.Config)
+	spec.Reference = input.Reference
+	for _, layer := range input.Layers {
+		spec.Layers = append(spec.Layers, convert(layer))
+	}
+	return spec, nil
+}
+
+func builderExecutorConfig(cfg config, store *sandbox.SnapshotStore) (builder.Config, error) {
+	exCfg := builder.DefaultConfig(filepath.Join(cfg.stateDir, "builder"))
+	exCfg.SnapshotStore = store
+	exCfg.Presets = map[string]builder.Preset{cfg.presetName: cfg.preset}
+	exCfg.JobDeadline = cfg.jobDeadline
+	exCfg.BuildkitBinary = cfg.buildkitBinary
+	exCfg.BuildctlBinary = cfg.buildctlBinary
+	exCfg.DockerBinary = cfg.dockerBinary
+	exCfg.Prober = builder.HTTPProber{}
+	if len(cfg.predownloads) > 0 || len(cfg.ociImages) > 0 {
+		proxy, err := builder.NewEgressProxy(builder.EgressProxyConfig{
+			AllowedHosts: cfg.egressAllowedHosts, MaxResponseBytes: cfg.egressMaxResponseBytes,
+		})
+		if err != nil {
+			return exCfg, err
+		}
+		exCfg.EgressProxy = proxy
+		exCfg.Predownloads = cfg.predownloads
+		exCfg.OCIImages = cfg.ociImages
+	}
+	exCfg.CandidateImage = func(snapshotID, jobID string) string {
+		return "shipmate-build/" + snapshotID[:12] + ":" + jobID[:12]
+	}
+	return exCfg, nil
 }
 
 func (s *server) startEgress(ctx context.Context) (func(), error) {

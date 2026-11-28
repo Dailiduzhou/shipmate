@@ -66,6 +66,7 @@ type BuildExecutor interface {
    - 若需预下载新增语言依赖，仅在独立无秘密预下载阶段经 `buildexecd` 内置受控正向代理访问白名单包源（限制域名、方法 `GET/HEAD`、响应大小上限，禁跨域重定向），并在 `net.Dialer.Control` 层对 DNS 解析后的最终目标 IP 强制阻断：
      - 代理由 `-egress-listen` 指定回环 IP 字面量监听，`-egress-allow-host` 逐项配置精确域名，`-egress-max-response-bytes` 限制完整响应；缺项或监听非回环地址时启动失败。客户端使用 absolute-form GET/HEAD，CONNECT 等其他方法一律拒绝。
      - `-predownload URL@sha256:digest` 声明构建前预下载对象，Executor 经同一代理校验摘要后以 `0400` 原子写入作业私有 `jobs/<id>/content/<digest>`；普通依赖文件与 OCI 镜像 content store 分属不同格式，摘要错误在启动 buildkitd 前失败。
+     - `-oci-image <path>` 声明 OCI 镜像 JSON 配置（`manifest`、`config`、`layers`、可选 `reference`），每项含 `url` 与 `sha256`；buildexecd 装配时将配置传给 Executor，在 rootlesskit 启动前生成 `jobs/<id>/oci-images/<manifest digest>/` 标准布局。
      - **IPv4 阻断网段**：`127.0.0.0/8`、`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`169.254.0.0/16`（含云元数据 `169.254.169.254`）、`100.64.0.0/10`；
      - **IPv6 阻断网段**：`::1/128`、`fc00::/7`、`fe80::/10` 及 IPv4-mapped IPv6 私网地址。
 2. **配额与孤儿清理**：

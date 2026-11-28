@@ -27,9 +27,10 @@ type fakeRunner struct {
 	// migrateExit 非 0 时模拟迁移失败。
 	migrateExit int
 	// extraPS 是 docker ps 兜底返回的容器 ID 与作业标签。
-	extraPS    string
-	onBuildctl func()
-	terminated atomic.Bool
+	extraPS       string
+	onBuildctl    func()
+	onRootlesskit func()
+	terminated    atomic.Bool
 }
 
 func (f *fakeRunner) Run(ctx context.Context, argv []string, _ sandbox.ExecBudget) (sandbox.ExecResult, error) {
@@ -40,6 +41,9 @@ func (f *fakeRunner) Run(ctx context.Context, argv []string, _ sandbox.ExecBudge
 	base := filepath.Base(argv[0])
 	switch base {
 	case "rootlesskit":
+		if f.onRootlesskit != nil {
+			f.onRootlesskit()
+		}
 		for i, a := range argv {
 			if a == "--addr" && i+1 < len(argv) {
 				sock := strings.TrimPrefix(argv[i+1], "unix://")

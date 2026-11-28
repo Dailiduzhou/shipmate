@@ -130,6 +130,36 @@ func TestPredownloadHTTPErrorDoesNotLeakURLSecrets(t *testing.T) {
 	}
 }
 
+func TestPredownloadWritesOCILayoutBeforeBuild(t *testing.T) {
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte("module-v1\n")))
+	ex, runner, _ := newPredownloadExecutor(t, digest)
+	ex.cfg.Predownloads = nil
+	f := newOCIFixture(t)
+	ex.cfg.EgressProxy = f.proxy(t)
+	ex.cfg.OCIImages = []OCIImageSpec{{Manifest: f.manifest, Config: f.config, Layers: f.layers}}
+	snapshot := mintSnapshot(t, ex, "sess-1", map[string]string{"Dockerfile": "FROM scratch\n"})
+	var index []byte
+	runner.onRootlesskit = func() {
+		matches, _ := filepath.Glob(filepath.Join(ex.cfg.RootDir, "jobs", "*", "oci-images", f.manifest.SHA256, "index.json"))
+		if len(matches) != 1 {
+			t.Errorf("OCI index missing before buildctl: %v", matches)
+			return
+		}
+		index, _ = os.ReadFile(matches[0])
+	}
+	id, err := ex.Submit(context.Background(), spec(snapshot))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state := waitTerminal(t, ex, id); state.Status != JobSucceeded {
+		result, _ := ex.Result(context.Background(), id)
+		t.Fatalf("OCI build job failed: %+v", result)
+	}
+	if !strings.Contains(string(index), f.manifest.SHA256) {
+		t.Fatalf("OCI index does not reference manifest: %s", index)
+	}
+}
+
 func TestPredownloadConfigRequiresProxy(t *testing.T) {
 	cfg := DefaultConfig(t.TempDir())
 	cfg.Presets = map[string]Preset{"test": testPreset()}
@@ -138,5 +168,17 @@ func TestPredownloadConfigRequiresProxy(t *testing.T) {
 	cfg.Predownloads = []PreloadArtifact{{URL: "https://example.com/mod", SHA256: strings.Repeat("a", 64)}}
 	if _, err := NewExecutor(cfg); err == nil {
 		t.Fatal("Predownloads without EgressProxy must be rejected")
+	}
+}
+
+func TestOCIImagesConfigRequiresProxy(t *testing.T) {
+	cfg := DefaultConfig(t.TempDir())
+	cfg.Presets = map[string]Preset{"test": testPreset()}
+	cfg.Prober = &fakeProber{}
+	cfg.CandidateImage = func(snapshotID, jobID string) string { return "candidate/" + jobID }
+	artifact := PreloadArtifact{URL: "https://example.com/mod", SHA256: strings.Repeat("a", 64)}
+	cfg.OCIImages = []OCIImageSpec{{Manifest: artifact, Config: artifact}}
+	if _, err := NewExecutor(cfg); err == nil {
+		t.Fatal("OCIImages without EgressProxy must be rejected")
 	}
 }
