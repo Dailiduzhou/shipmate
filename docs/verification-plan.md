@@ -118,11 +118,11 @@
 
 | 门禁 / 阶段 | 属性 | 完整验证方式 | 通过判据与归档产物 | 对应状态 |
 | --- | --- | --- | --- | --- |
-| **F01** 未审批不出 Release & 禁直推 `main` | `外部依赖` | 在真实 GitHub 双仓先运行 `python3 scripts/github-setup.py --dry-run --app-repo "$SHIPMATE_APP_REPO" --ops-repo "$SHIPMATE_OPS_REPO" --approver "$SHIPMATE_GH_APPROVER" --token-file "$SHIPMATE_GH_TOKEN_FILE"`，确认计划后去掉 `--dry-run` 正式执行配置 Ruleset 与 `production` Environment（含 `prevent_self_review`）；验证提交者无法自批、未点 Approve 前无 Release 资产；并跑 `SEC01`、`SEC02`、`SEC09` | 套餐不支持时 `github-setup.py` 退出 `1` 不降级；未审批零 Release；App Token 直推 `main` 返回 `403`/`422`；独立审批人点 Approve 后签发不可变 `manifest.json` | 静态 + `SEC09` 已过；真实双仓待测 |
+| **F01** 未审批不出 Release & 禁直推 `main` | `外部依赖` | 在真实 GitHub 双仓先运行 `python3 scripts/github-setup.py --dry-run --app-repo "$SHIPMATE_APP_REPO" --ops-repo "$SHIPMATE_OPS_REPO" --approver "$SHIPMATE_GH_APPROVER" --token-file "$SHIPMATE_GH_TOKEN_FILE"`，确认计划后去掉 `--dry-run` 正式执行配置 Ruleset 与 `production` Environment（含 `prevent_self_review`）；验证提交者无法自批、未点 Approve 前无 Release 资产；并跑 `SEC01`、`SEC02`、`SEC09` | 套餐不支持时 `github-setup.py` 退出 `1` 不降级；未审批零 Release；App Token 直推 `main` 返回 `403`/`422`；独立审批人点 Approve 后签发不可变 `manifest.json` | **真实双仓 PASS**（自动化机器审批；run `46125837916`；真实 Deployer 尚未执行） |
 | **F02** mTLS + `session_token` + 严格 JSON | `离线只读` + `外部依赖` | 本地跑 `V-02`（`TestF02Local`）；联调环境跑 `SEC01` + `SEC08` + 真实星源 AgentEngine Checkpoint 与 Trace 扫描 | 本地与联调全拒越权，上下文与 Trace 零认证材料、零 `SSLKEYLOGFILE` 泄露 | 本地段 **已通过**；真实 Trace 联调待测 |
 | **F03** KCI 沙箱隔离 | `外部依赖` + `破坏性注入` | 待 `cmd/buildexecd` 装配 `kci` 后端后，在真实星源 KCI 工作区沙箱执行 Canary 读取、生产网与 `169.254.169.254` 访问探测 + 正向可用对照 | Canary/生产网/元数据全部不可达，正向工具操作可用；留存 KCI 审计与 Canary 扫描报告 | **未接线**（缺 `kci` 装配与环境） |
 | **F04** 无特权构建 + 契约测试零残留 | `外部依赖` | 在 Linux x86_64 宿主安装 `rootlesskit`/`buildkitd`/`buildctl` 并补齐受控正向代理/缓存预置后，启动 `cmd/buildexecd`，执行多阶段构建 + 临时 PG16 契约黑盒验证 + `SEC06`，销毁作业后核查宿主机容器/镜像/目录 | 无 `/var/run/docker.sock`、无 `--privileged`、编译期 `rootlesskit --net=none` 完成构建与契约测试，销毁后跨任务零残留 | **未验证**（需 Linux + 代理预置） |
-| **F05** 无 `checkout` 推送 GHCR | `外部依赖` | 在真实 `student-app` 合并 PR 至 `main` 触发 `.github/workflows/image-publish.yaml` | `main-verify-build` 通过单测/Trivy HIGH+CRITICAL 阻断/SBOM；`image-publish` Job 无 `actions/checkout`、`test ! -d .git` 通过，成功推送 GHCR 并产出精确 `@sha256:digest` 的 `candidate.json` | 静态已核对；真实 GHCR Run 待测 |
+| **F05** 无 `checkout` 推送 GHCR | `外部依赖` | 在真实 `student-app` 合并 PR 至 `main` 触发 `.github/workflows/image-publish.yaml` | `main-verify-build` 通过单测/Trivy HIGH+CRITICAL 阻断/SBOM；`image-publish` Job 无 `actions/checkout`、`test ! -d .git` 通过，成功推送 GHCR 并产出精确 `@sha256:digest` 的 `candidate.json` | **真实 Run PASS**（run `46123742334`，GHCR digest 与 candidate 绑定；部署宿主拉取权限待核验） |
 | **F06** `expand` 迁移 + ≤120s 自动回滚 | `破坏性注入` + `外部依赖` | 独立验收宿主依次跑 `DATA02`、`DEP02`、`DATA01` | `app_migrator` 一次性幂等完成；`app_rw` DDL 返回 `42501`；切流后注入故障 **≤ 120s** 自动切回 `N-1` 且新旧槽读写正常 | 本地 fixture 段 **已通过**（`20261127T114658Z-deploy`）；真实获批发布链待测 |
 | **F07** 三窗口 `SIGKILL` 崩溃收敛 | `破坏性注入` + `外部依赖` | 独立验收宿主跑 `DEP05` | 在迁移后、Caddy 重载后未写 `state.json` 前、回滚中途分别 `SIGKILL`，重启 `Reconcile()` 均自动收敛至一致健康态 | 本地 fixture 段 **已通过**（`20261127T114658Z-deploy`，三窗口均命中） |
 | **F08** 空白 Ubuntu LTS 单命令自举与端口扫描 | `外部依赖`（改变宿主配置） | 在全新 Ubuntu 22.04/24.04 LTS 云主机先跑 `bash scripts/bootstrap.sh --dry-run`，再跑 `sudo bash scripts/bootstrap.sh`（再重跑一次验证幂等 `CHANGES=0`），并从外部主机做全端口扫描 | 首次自举退出 `0`、二次重跑零变更；`/etc/student-app/secrets` 为 `0700 root:root`，`db_app_password`/`db_migrator_password` 为 `0400 10001:10001`；外部扫描仅开放 `80`/`443`/`SSH`，`5432`/`18080`/`18081` 与公网 `/internal/*`（`403`）不可达 | `--dry-run` 已过；空白 Ubuntu 正式自举待测 |
@@ -173,11 +173,22 @@
 
 DEP06 证据包含非空且一致的容器 StartedAt、活跃槽位和 source_sha；DEP02 原始 `deploy-events.jsonl` 含 `ERR_CANDIDATE_ROLLED_BACK`；DEP05 三个 atkill journal 均存在。DEP07 以 stage-owned AgentKit HTTP 进程的 SIGSTOP/CONT 形成本地黑洞，阻断期间按本次 release 校验告警，不替代真实防火墙与真实星源端点联调。独立证据包及 SHA-256 位于 `~/md/shipmate/delivery/shipmate-acceptance-20261127.tar.gz`。
 
+### 真实 GitHub 验收（2026-11-28）
+
+| 范围 | 当前结果 | 可复核证据（仓外） |
+| --- | --- | --- |
+| F01 自动化审批门禁 | PASS；审批前零 Release，审批后签发绑定 manifest | `~/md/shipmate/github-acceptance/f01-real-release-resume.json`、`f01-release-run-logs/` |
+| F05 可信构建与 GHCR candidate | PASS；Trivy、无 checkout 发布、GHCR digest 绑定 | `~/md/shipmate/github-acceptance/f05-main-success.json`、`candidate.json` |
+| SEC01–SEC04、SEC08 | **单 run 5/5、76/76 checks、exit 0** | `~/md/shipmate/github-acceptance/final/runs/20261128T083429Z-sec/summary.json` |
+| Broker JCS 与封包 | 154 条链复算通过，封包 exit 0 | `~/md/shipmate/github-acceptance/final/packs/20261128T083736Z/summary.json` |
+
+上述审批使用独立测试身份的机器凭据，不证明独立真人已审查 diff 或发布内容。GHCR 推送和 digest 绑定已经验证，但匿名读取返回 `unauthorized`，现有管理 PAT 认证读取 manifest 返回 `404`，尚无已验证的部署拉取凭据。真实 manifest 已签发，真实 Deployer 上线尚未执行。
+
 ### 当前仍未完成的外部验收
 
-1. 真实 GitHub 双仓 Ruleset、`production` 独立审批、禁直推 main、真实 GHCR：F01、F05 与 SEC01–04、SEC08。
+1. 真实 manifest 的 Deployer 上线，以及部署宿主的 GHCR 拉取权限验证。
 2. 受控 BuildKit 网络、rootless 构建与网络/秘密越界负例：F04、SEC05–07。
 3. 星源 KCI 与 AgentEngine 运行时：F03、F02/F09 的真实联调段；当前 `kci` 后端尚未装配，不能靠环境补配绕过。
 4. 空白 Ubuntu 自举及外部端口扫描、异地对象存储恢复、连续 20 次真实获批发布和空白环境独立复现：F08、异地 F10、阶段六、阶段七。
 
-因此，本轮交付结论不是“verification-plan 全部验收完成”，而是“本地验收及证据封包完成，外部封版项明确待执行”。
+因此，当前结论是“本地验收和真实 GitHub 指定外部链通过”，不是 verification-plan 全部验收完成或最终封版完成。

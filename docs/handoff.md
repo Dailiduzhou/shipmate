@@ -245,7 +245,9 @@ python3 -B tests/acceptance/run.py --suite deploy --case DEP06 --out evidence
 8. **OPS02**：OOM 探针改为 shell 变量持续扩张，避免 coreutils 版本差异；错误密码夹具可重复重建。
 9. **Go 1.23 测试兼容性**：Broker 错误 token 负例使用独立 request，避免复用已消费的 body。
 
-### 11.4 仍未替代的外部验证
+### 11.4 历史外部验证缺口（由 §十二替代）
+
+以下是本轮真实 GitHub 验收前的历史记录，不代表当前状态。
 
 - `SEC01–SEC08` 仍需 broker/buildexecd、真实 GitHub 双仓、gitleaks 与受控构建网络；`SEC09/SEC10` 的离线 PASS 不覆盖这些环境。
 - fixture 模式的 DEP07 证明断 AgentKit 时的本地发布、回退与独立告警，不证明真实 GitHub `production` 审批。
@@ -257,9 +259,9 @@ python3 -B tests/acceptance/run.py --suite deploy --case DEP06 --out evidence
 
 ### 12.1 当前基线
 
-- DEP/DATA/OPS 与 SEC09/SEC10 的验收代码基线为 `2dc4cba`，包含证据封包、DEP06、V-06 与 DEP07 的全部整改。
+- 本地 fixture 与真实 GitHub 验收代码基线为 `d16ba07`；真实双仓内容与该提交的 `student-app/`、`student-ops/` 跟踪文件一致。
 - 当前分支、HEAD 与是否干净以 `git status --short --branch`、`git rev-parse HEAD` 为准；不再使用 §二的历史 hash 和未提交文件数描述当前状态。
-- `make self-check` 为 0，acceptance 离线单测 54 个；V-02 的 `TestF02Local`、`TestGitHubReader` 均真实运行并通过。
+- `make self-check` 为 0，acceptance 离线单测 64 个；V-02 的 `TestF02Local`、`TestGitHubReader` 均真实运行并通过。
 
 ### 12.2 当前验证矩阵
 
@@ -271,16 +273,22 @@ python3 -B tests/acceptance/run.py --suite deploy --case DEP06 --out evidence
 | evidence-pack | PASS，3 个全绿 run，零 failure/unverified | `evidence/final/packs/20261127T115408Z/summary.json` |
 | V-06 student-app 本地闭环 | PASS | lint、dev-up、smoke、优雅退出、dev-down 日志均归档 |
 | 独立交付物 | PASS | `~/md/shipmate/delivery/shipmate-acceptance-20261127.tar.gz` 及 `.sha256` |
+| 真实 F01 自动化审批门禁 | PASS，审批前零 Release，审批后签发 manifest | `~/md/shipmate/github-acceptance/f01-real-release-resume.json`、`f01-release-run-logs/` |
+| 真实 F05 构建与 GHCR candidate | PASS，Trivy、无 checkout 发布与 digest 绑定 | `~/md/shipmate/github-acceptance/f05-main-success.json`、`candidate.json` |
+| 真实 SEC01–04、SEC08 | PASS，单 run 5/5、76/76 checks | `~/md/shipmate/github-acceptance/final/runs/20261128T083429Z-sec/summary.json` |
+| 真实 Broker JCS 与封包 | PASS，154 条链，零 failure/unverified | `~/md/shipmate/github-acceptance/final/packs/20261128T083736Z/summary.json` |
 
 证据封包修复了 `valid` 字段读取与 `audit.jsonl` 扫描范围；DEP06 已修复空 StartedAt 和 source_sha 弱断言；stage 会在 base/expand registry manifest 缺失时重新构建推送。DEP02 的完整事件流含 `ERR_CANDIDATE_ROLLED_BACK`，DEP05 三个崩溃窗口均有 atkill journal。DEP07 使用 stage-owned AgentKit HTTP 进程的 SIGSTOP/CONT 黑洞，探针为 200 -> null -> 200，且告警在阻断期间按本次 release 精确匹配；该证据不等同于真实防火墙或真实星源全部端点断网。
 
 ### 12.3 当前边界与下一步
 
-本地可执行项及证据封包已经完成，**不能据此宣称整份 `verification-plan.md` 全部验收完成**。剩余工作只需要真实外部设施或尚未接线的实现：
+本地可执行项、证据封包和真实 GitHub 指定外部链已经完成，**不能据此宣称整份 `verification-plan.md` 全部验收完成**。真实 F01 使用独立测试身份的机器审批，不等于独立真人审查；F05 已验证 GHCR 推送与 digest 绑定，但匿名读取返回 `unauthorized`，现有管理 PAT 认证读取 manifest 返回 `404`，尚无已验证的部署拉取凭据。真实 manifest 已签发，真实 Deployer 上线尚未执行。
 
-1. 真实 GitHub 双仓审批/Ruleset/GHCR 与 SEC01–04、SEC08；
+剩余工作：
+
+1. 真实 Deployer 上线及 GHCR 宿主拉取权限；
 2. 受控 BuildKit 网络、F04 与 SEC05–07；
 3. KCI/AgentEngine 真实运行时及 F03、真实 F09；
 4. 空白 Ubuntu、异地恢复、连续 20 次真实获批发布和阶段七独立复现。
 
-fixture PASS 不替代上述外部验收；最终证据包包含 run、pack summary、门禁日志和文档快照，可脱离本机 `evidence/` 目录独立交付。
+fixture PASS 不替代上述外部验收；真实 GitHub 证据位于 `~/md/shipmate/github-acceptance/`，历史本地交付包位于 `~/md/shipmate/delivery/`。
