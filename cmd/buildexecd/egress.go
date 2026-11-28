@@ -14,6 +14,24 @@ import (
 	"github.com/Dailiduzhou/shipmate/internal/builder"
 )
 
+type predownloadFlag []builder.PreloadArtifact
+
+func (f *predownloadFlag) String() string { return fmt.Sprint(*f) }
+func (f *predownloadFlag) Set(value string) error {
+	const marker = "@sha256:"
+	idx := strings.LastIndex(value, marker)
+	if idx <= 0 || len(value[idx+len(marker):]) != 64 {
+		return errors.New("predownload must be URL@sha256:<64 hex>")
+	}
+	for _, c := range value[idx+len(marker):] {
+		if !strings.ContainsRune("0123456789abcdef", c) {
+			return errors.New("predownload digest must be lowercase hex")
+		}
+	}
+	*f = append(*f, builder.PreloadArtifact{URL: value[:idx], SHA256: value[idx+len(marker):]})
+	return nil
+}
+
 type hostListFlag []string
 
 func (f *hostListFlag) String() string { return strings.Join(*f, ",") }
@@ -29,6 +47,9 @@ func (f *hostListFlag) Set(value string) error {
 func (c *config) validateEgress() error {
 	if c.egressListen == "" && len(c.egressAllowedHosts) > 0 {
 		return errors.New("egress-listen is required when egress-allow-host is set")
+	}
+	if c.egressListen == "" && len(c.predownloads) > 0 {
+		return errors.New("egress-listen is required with predownload")
 	}
 	if c.egressListen == "" {
 		return nil

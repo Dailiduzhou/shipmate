@@ -1,0 +1,142 @@
+package builder
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func newPredownloadExecutor(t *testing.T, expectedDigest string, statuses ...int) (*Executor, *fakeRunner, []byte) {
+	t.Helper()
+	payload := []byte("module-v1\n")
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if len(statuses) > 0 && statuses[0] != http.StatusOK {
+			w.WriteHeader(statuses[0])
+			return
+		}
+		_, _ = w.Write(payload)
+	}))
+	t.Cleanup(upstream.Close)
+	transport := RestrictedTransport()
+	transport.DialContext = (&net.Dialer{}).DialContext
+	transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	proxy, err := NewEgressProxy(EgressProxyConfig{
+		AllowedHosts: []string{"127.0.0.1"}, MaxResponseBytes: 1024,
+		Transport: transport,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := DefaultConfig(t.TempDir())
+	cfg.Presets = map[string]Preset{"test": testPreset()}
+	cfg.Predownloads = []PreloadArtifact{{
+		URL: upstream.URL + "/private/fixture-secret?signature=fixture-secret", SHA256: expectedDigest,
+	}}
+	cfg.EgressProxy = proxy
+	cfg.BuildkitReadyTimeout = 3 * time.Second
+	cfg.JobDeadline = 30 * time.Second
+	cfg.CandidateImage = func(snapshotID, jobID string) string { return "candidate/" + jobID }
+	runner := &fakeRunner{}
+	cfg.Prober = &fakeProber{runner: runner}
+	ex, err := NewExecutor(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ex.runner = runner
+	return ex, runner, payload
+}
+
+func TestPredownloadPopulatesPrivateContentStore(t *testing.T) {
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte("module-v1\n")))
+	ex, runner, payload := newPredownloadExecutor(t, digest)
+	snapshot := mintSnapshot(t, ex, "sess-1", map[string]string{"Dockerfile": "FROM scratch\n"})
+	var stored []byte
+	var mode os.FileMode
+	runner.onBuildctl = func() {
+		matches, err := filepath.Glob(filepath.Join(ex.cfg.RootDir, "jobs", "*", "content", digest))
+		if err != nil || len(matches) != 1 {
+			t.Errorf("predownload artifact missing before buildctl: %v %v", matches, err)
+			return
+		}
+		stored, _ = os.ReadFile(matches[0])
+		info, err := os.Stat(matches[0])
+		if err == nil {
+			mode = info.Mode().Perm()
+		}
+	}
+	id, err := ex.Submit(context.Background(), spec(snapshot))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state := waitTerminal(t, ex, id); state.Status != JobSucceeded {
+		result, _ := ex.Result(context.Background(), id)
+		t.Fatalf("predownload job failed: %+v", result)
+	}
+	if string(stored) != string(payload) || mode != 0o400 {
+		t.Fatalf("content store mismatch: body=%q mode=%#o", stored, mode)
+	}
+}
+
+func TestPredownloadDigestMismatchStopsBeforeBuildkit(t *testing.T) {
+	ex, runner, _ := newPredownloadExecutor(t, strings.Repeat("0", 64))
+	snapshot := mintSnapshot(t, ex, "sess-1", map[string]string{"Dockerfile": "FROM scratch\n"})
+	id, err := ex.Submit(context.Background(), spec(snapshot))
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := waitTerminal(t, ex, id)
+	if state.Status != JobFailed {
+		t.Fatalf("digest mismatch must fail the job: %+v", state)
+	}
+	result, _ := ex.Result(context.Background(), id)
+	for _, message := range []string{state.Message, result.Message} {
+		if strings.Contains(message, "fixture-secret") || !strings.Contains(message, strings.Repeat("0", 64)) {
+			t.Fatalf("error message leaked URL or omitted digest: %q", message)
+		}
+	}
+	for _, argv := range runner.argv() {
+		if filepath.Base(argv[0]) == "rootlesskit" {
+			t.Fatalf("buildkitd started despite digest mismatch: %v", argv)
+		}
+	}
+}
+
+func TestPredownloadHTTPErrorDoesNotLeakURLSecrets(t *testing.T) {
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte("module-v1\n")))
+	ex, _, _ := newPredownloadExecutor(t, digest, http.StatusForbidden)
+	snapshot := mintSnapshot(t, ex, "sess-1", map[string]string{"Dockerfile": "FROM scratch\n"})
+	id, err := ex.Submit(context.Background(), spec(snapshot))
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := waitTerminal(t, ex, id)
+	if state.Status != JobFailed {
+		t.Fatalf("HTTP error must fail the job: %+v", state)
+	}
+	result, _ := ex.Result(context.Background(), id)
+	for _, message := range []string{state.Message, result.Message} {
+		if strings.Contains(message, "fixture-secret") || !strings.Contains(message, digest) {
+			t.Fatalf("HTTP error leaked URL or omitted digest: %q", message)
+		}
+	}
+}
+
+func TestPredownloadConfigRequiresProxy(t *testing.T) {
+	cfg := DefaultConfig(t.TempDir())
+	cfg.Presets = map[string]Preset{"test": testPreset()}
+	cfg.Prober = &fakeProber{}
+	cfg.CandidateImage = func(snapshotID, jobID string) string { return "candidate/" + jobID }
+	cfg.Predownloads = []PreloadArtifact{{URL: "https://example.com/mod", SHA256: strings.Repeat("a", 64)}}
+	if _, err := NewExecutor(cfg); err == nil {
+		t.Fatal("Predownloads without EgressProxy must be rejected")
+	}
+}

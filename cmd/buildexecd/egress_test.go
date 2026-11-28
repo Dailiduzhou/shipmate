@@ -29,12 +29,30 @@ func TestLoadConfigEgressFlags(t *testing.T) {
 	}
 }
 
+func TestLoadConfigPredownload(t *testing.T) {
+	digest := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	cfg, err := loadConfig([]string{
+		"-egress-listen", "127.0.0.1:0", "-egress-allow-host", "example.com",
+		"-predownload", "https://example.com/mod@sha256:" + digest,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.predownloads) != 1 || cfg.predownloads[0].URL != "https://example.com/mod" || cfg.predownloads[0].SHA256 != digest {
+		t.Fatalf("predownload flag not wired: %+v", cfg.predownloads)
+	}
+	if err := cfg.validateEgress(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestValidateEgress(t *testing.T) {
 	for name, cfg := range map[string]config{
-		"missing listener":  {egressAllowedHosts: hostListFlag{"proxy.golang.org"}},
-		"missing host":      {egressListen: "127.0.0.1:0", egressMaxResponseBytes: 1024},
-		"public listener":   {egressListen: "0.0.0.0:8080", egressAllowedHosts: hostListFlag{"proxy.golang.org"}, egressMaxResponseBytes: 1024},
-		"hostname listener": {egressListen: "localhost:8080", egressAllowedHosts: hostListFlag{"proxy.golang.org"}, egressMaxResponseBytes: 1024},
+		"missing listener":             {egressAllowedHosts: hostListFlag{"proxy.golang.org"}},
+		"predownload without listener": {predownloads: predownloadFlag{{URL: "https://example.com/mod", SHA256: "a"}}},
+		"missing host":                 {egressListen: "127.0.0.1:0", egressMaxResponseBytes: 1024},
+		"public listener":              {egressListen: "0.0.0.0:8080", egressAllowedHosts: hostListFlag{"proxy.golang.org"}, egressMaxResponseBytes: 1024},
+		"hostname listener":            {egressListen: "localhost:8080", egressAllowedHosts: hostListFlag{"proxy.golang.org"}, egressMaxResponseBytes: 1024},
 	} {
 		if err := cfg.validateEgress(); err == nil {
 			t.Errorf("%s was accepted", name)

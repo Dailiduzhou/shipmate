@@ -18,6 +18,9 @@ import (
 // buildStage 在 RootlessKit 的无网络命名空间中启动私有 BuildKit，
 // 把 Docker exporter 的归档导入本机构建节点，不推送镜像。
 func (e *Executor) buildStage(j *job) error {
+	if err := e.predownloadStage(j); err != nil {
+		return err
+	}
 	// 持久作业路径含完整摘要，不能用作 Linux 108 字节限制的 Unix socket 路径。
 	runDir, err := os.MkdirTemp("/tmp", "shipmate-bk-")
 	if err != nil {
