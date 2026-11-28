@@ -112,6 +112,8 @@ func loadConfig(args []string) (config, error) {
 	// Flag.Var 会在出现 -sandbox-template 时直接写入 map，必须先实体化。
 	cfg.sandbox.Templates = sandboxTemplateFlag{}
 	fs := flag.NewFlagSet("buildexecd", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.Usage = func() {}
 	fs.StringVar(&cfg.socketPath, "socket", "/run/shipmate/buildexecd.sock", "unix socket path")
 	fs.StringVar(&cfg.stateDir, "state", "/var/lib/shipmate-buildexecd", "state dir (snapshots/jobs)")
 	fs.StringVar(&cfg.auditDir, "audit", "/var/lib/shipmate-buildexecd/audit", "audit chain dir")
@@ -137,7 +139,7 @@ func loadConfig(args []string) (config, error) {
 	fs.Int64Var(&cfg.egressMaxResponseBytes, "egress-max-response-bytes", 32<<20, "maximum proxied response size")
 	fs.Var(&cfg.predownloads, "predownload", "artifact URL@sha256:digest (repeatable)")
 	if err := fs.Parse(args); err != nil {
-		return config{}, err
+		return config{}, errors.New("invalid command line arguments")
 	}
 	cfg.preset.Name = cfg.presetName
 	cfg.preset.Platform = "linux/amd64"

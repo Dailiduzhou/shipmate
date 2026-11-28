@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"strings"
 	"testing"
 )
 
@@ -26,6 +28,33 @@ func TestLoadConfigEgressFlags(t *testing.T) {
 	}
 	if cfg.egressListen != "127.0.0.1:0" || len(cfg.egressAllowedHosts) != 2 || cfg.egressMaxResponseBytes != 2048 {
 		t.Fatalf("egress flags not wired: %+v", cfg)
+	}
+}
+
+func TestLoadConfigPredownloadRejectsSecretWithoutLeak(t *testing.T) {
+	secret := "https://example.com/private/module?signature=fixture-secret@sha256:not-a-digest"
+	oldStderr := os.Stderr
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = w
+	_, loadErr := loadConfig([]string{"-predownload", secret})
+	_ = w.Close()
+	os.Stderr = oldStderr
+	output, _ := io.ReadAll(r)
+	_ = r.Close()
+	if loadErr == nil {
+		t.Fatal("invalid digest must fail config parsing")
+	}
+	if strings.Contains(loadErr.Error(), "fixture-secret") || strings.Contains(string(output), "fixture-secret") {
+		t.Fatalf("config error leaked secret: err=%q stderr=%q", loadErr, output)
+	}
+	if loadErr.Error() != "invalid command line arguments" {
+		t.Fatalf("unexpected sanitized error: %q", loadErr)
+	}
+	if len(output) != 0 {
+		t.Fatalf("flag package wrote usage or raw value: %q", output)
 	}
 }
 
