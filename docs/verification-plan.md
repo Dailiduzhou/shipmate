@@ -31,7 +31,7 @@
 ### 3. 已知前置阻断项与已解除项（执行全链路验证前必修/必配）
 
 1. **Harness 策略夹具（已修复：`ad1440f`）**：`tests/acceptance/harness/hostpolicy.py` 成为 `host-policy.json` 的唯一生成点（`stage.py:_write_policy()` 仅做转发），严格对齐 `internal/schema` 的 `schemaHostPolicy`（`additionalProperties: false`）：`environment: "production"`、`ops_scripts_sha256` 固化 `scripts/backup-db.sh` 实测哈希、`image_registry_prefixes` 以 `/` 结尾、id 为正整数。未配置真实 ID 时使用 stage-owned fixture ID（`12345678`/`424242`/`7`，与 `release_fixture.py` 一致）；生产仍由 `bootstrap.sh` 脚手架 + 管理员固化。回归用例：`tests/acceptance/test_host_policy_fixture.py`（键集对比 `student-ops/policies/host-policy.json`）。
-2. **构建代理接线与缓存预置未完成（阻断 `F04`、`SEC05–07`）**：`internal/builder/proxy.go` 已实现精确域名白名单、GET/HEAD、HTTPS、禁重定向、响应上限及私网拨号阻断，并已接入 `buildexecd` 的回环监听启动参数，通过回环 HTTP/HTTPS 回归，组件级 verifier PASS（`BUILDKIT-EGRESS-2312DB0` / verdict `8gtuhr9`）；预下载及作业私有文件 content store 已实现并有回环回归，获组件级 verifier PASS（`BUILDKIT-PREDOWNLOAD-5320D57` / verdict `yt6jyg4`）；OCI 镜像 content store 与真实构建链仍未完成，`buildkitd` 在 `rootlesskit --net=none` 下仍需预置对应缓存（见 `docs/handoff.md §六.3`）。
+2. **构建代理接线与缓存预置未完成（阻断 `F04`、`SEC05–07`）**：`internal/builder/proxy.go` 已实现精确域名白名单、GET/HEAD、HTTPS、禁重定向、响应上限及私网拨号阻断，并已接入 `buildexecd` 的回环监听启动参数，通过回环 HTTP/HTTPS 回归，组件级 verifier PASS（`BUILDKIT-EGRESS-2312DB0` / verdict `8gtuhr9`）；预下载及作业私有文件 content store 已实现并有回环回归，获组件级 verifier PASS（`BUILDKIT-PREDOWNLOAD-5320D57` / verdict `yt6jyg4`）；标准 OCI Image Layout 已实现并待 verifier 验收；BuildKit 元数据导入与真实构建链仍未完成，`buildkitd` 在 `rootlesskit --net=none` 下仍需预置对应缓存（见 `docs/handoff.md §六.3`）。
 3. **KCI 与 AgentEngine 运行时未接线（阻断 `F03`、`F09` 完整联调）**：`cmd/buildexecd` 仅支持 `-sandbox-backend local`（`internal/sandbox/kci.go` 未装配）；`agent/` 为离线 Protocol 骨架，未接真实 `KSADK`/`LangGraph`。
 
 ---
