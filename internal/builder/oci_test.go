@@ -154,6 +154,42 @@ func TestWriteOCIImageLayoutRejectsMalformedDescriptor(t *testing.T) {
 	}
 }
 
+func TestWriteOCIImageLayoutRejectsMissingAndNullFields(t *testing.T) {
+	for name, mutate := range map[string]func(*ociFixture){
+		"null layers": func(f *ociFixture) {
+			raw := string(f.contents["manifest"])
+			idx := strings.Index(raw, `"layers":`)
+			f.contents["manifest"] = []byte(raw[:idx] + `"layers":null}`)
+		},
+		"case folded layers": func(f *ociFixture) {
+			f.contents["manifest"] = []byte(strings.Replace(string(f.contents["manifest"]), `"layers":`, `"Layers":`, 1))
+		},
+		"missing config size": func(f *ociFixture) {
+			marker := fmt.Sprintf(`,"size":%d`, len(f.contents["config"]))
+			f.contents["manifest"] = []byte(strings.Replace(string(f.contents["manifest"]), marker, "", 1))
+		},
+		"negative config size": func(f *ociFixture) {
+			marker := fmt.Sprintf(`"size":%d`, len(f.contents["config"]))
+			f.contents["manifest"] = []byte(strings.Replace(string(f.contents["manifest"]), marker, `"size":-1`, 1))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newOCIFixture(t)
+			mutate(f)
+			f.manifest.SHA256 = fmt.Sprintf("%x", sha256.Sum256(f.contents["manifest"]))
+			dir := t.TempDir()
+			err := WriteOCIImageLayout(context.Background(), dir, OCIImageSpec{Manifest: f.manifest, Config: f.config, Layers: f.layers}, f.proxy(t))
+			if err == nil {
+				t.Fatal("malformed manifest was accepted")
+			}
+			entries, _ := os.ReadDir(dir)
+			if len(entries) != 0 {
+				t.Fatalf("malformed manifest produced layout files: %v", entries)
+			}
+		})
+	}
+}
+
 func TestWriteOCIImageLayoutRejectsExtraLayerWithoutPanic(t *testing.T) {
 	f := newOCIFixture(t)
 	raw := strings.TrimSuffix(string(f.contents["manifest"]), "]}")
