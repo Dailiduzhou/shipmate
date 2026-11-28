@@ -2,12 +2,12 @@
   "schema_version": 1,
   "app_id": "student-app",
   "environment": "production",
-  "app_repo_id": "881029384",
-  "ops_repo_id": "881029385",
+  "app_repo_id": "1475104513",
+  "ops_repo_id": "1475104729",
   "release_workflow_id": "104211893",
-  "image_registry_prefixes": ["ghcr.io/shipmate-demo/"],
+  "image_registry_prefixes": ["ghcr.io/shipmatedev/"],
   "allowed_config_revisions": ["prod-cfg-v1", "prod-cfg-v2"],
   "ops_scripts_sha256": {
-    "scripts/backup-db.sh": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    "scripts/backup-db.sh": "3423997a902d28d8315e39aa6aaaadaf44f06a46655de7e857fecb8c2e5f333e"
   }
 }
