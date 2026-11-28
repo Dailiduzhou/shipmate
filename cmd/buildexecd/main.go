@@ -38,19 +38,22 @@ const (
 )
 
 type config struct {
-	socketPath     string
-	stateDir       string
-	auditDir       string
-	sessionsFile   string
-	presetName     string
-	preset         builder.Preset
-	jobDeadline    time.Duration
-	reapInterval   time.Duration
-	snapshotTTL    time.Duration
-	buildkitBinary string
-	buildctlBinary string
-	dockerBinary   string
-	sandbox        sandboxConfig
+	socketPath             string
+	stateDir               string
+	auditDir               string
+	sessionsFile           string
+	presetName             string
+	preset                 builder.Preset
+	jobDeadline            time.Duration
+	reapInterval           time.Duration
+	snapshotTTL            time.Duration
+	buildkitBinary         string
+	buildctlBinary         string
+	dockerBinary           string
+	sandbox                sandboxConfig
+	egressListen           string
+	egressAllowedHosts     hostListFlag
+	egressMaxResponseBytes int64
 }
 
 // fillDefaults 只补工程常量（二进制路径与超时），信任面字段一律不给默认值。
@@ -77,6 +80,9 @@ func (c *config) fillDefaults() {
 		c.preset.GracePeriod = 45 * time.Second
 	}
 	c.sandbox.fillDefaults()
+	if c.egressMaxResponseBytes <= 0 {
+		c.egressMaxResponseBytes = 32 << 20
+	}
 }
 
 func (c config) validate() error {
@@ -97,7 +103,7 @@ func (c config) validate() error {
 	if err := c.sandbox.validate(); err != nil {
 		return err
 	}
-	return nil
+	return c.validateEgress()
 }
 
 func loadConfig(args []string) (config, error) {
@@ -125,6 +131,9 @@ func loadConfig(args []string) (config, error) {
 	fs.Var(&cfg.sandbox.Templates, "sandbox-template", "sandbox template name=src1,src2 (repeatable)")
 	fs.IntVar(&cfg.sandbox.MaxInstances, "sandbox-max-instances", 8, "max concurrent sandbox instances")
 	fs.DurationVar(&cfg.sandbox.DefaultTTL, "sandbox-ttl", 4*time.Hour, "idle sandbox instance TTL")
+	fs.StringVar(&cfg.egressListen, "egress-listen", "", "loopback host:port for the restricted predownload proxy")
+	fs.Var(&cfg.egressAllowedHosts, "egress-allow-host", "allowed package source hostname (repeatable)")
+	fs.Int64Var(&cfg.egressMaxResponseBytes, "egress-max-response-bytes", 32<<20, "maximum proxied response size")
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
 	}
@@ -183,15 +192,18 @@ func main() {
 }
 
 type server struct {
-	cfg            config
-	log            *slog.Logger
-	store          *sandbox.SnapshotStore
-	ex             builder.BuildExecutor
-	sb             *sandboxPlane
-	ledger         *audit.Ledger
-	tokens         map[string]string // token -> session_id
-	snapshotLimits sandbox.ArchiveLimits
-	mu             sync.Mutex
+	cfg             config
+	log             *slog.Logger
+	store           *sandbox.SnapshotStore
+	ex              builder.BuildExecutor
+	sb              *sandboxPlane
+	ledger          *audit.Ledger
+	tokens          map[string]string // token -> session_id
+	snapshotLimits  sandbox.ArchiveLimits
+	egressAddr      string
+	egressTransport http.RoundTripper
+	egressAllowHTTP bool
+	mu              sync.Mutex
 }
 
 func newServer(cfg config, log *slog.Logger) (*server, error) {
@@ -293,6 +305,12 @@ func (s *server) Serve(ctx context.Context) error {
 		ln.Close()
 		return fmt.Errorf("chmod socket: %w", err)
 	}
+	stopEgress, err := s.startEgress(ctx)
+	if err != nil {
+		_ = ln.Close()
+		return err
+	}
+	defer stopEgress()
 	srv := &http.Server{
 		Handler:           s.routes(),
 		ReadHeaderTimeout: 10 * time.Second,
