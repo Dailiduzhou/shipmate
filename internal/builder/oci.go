@@ -1,9 +1,11 @@
 package builder
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -37,19 +39,138 @@ var (
 	}
 )
 
+type ociDescriptor struct {
+	MediaType string
+	Digest    string
+	Size      int64
+}
+
 type ociManifestDocument struct {
-	SchemaVersion int    `json:"schemaVersion"`
-	MediaType     string `json:"mediaType"`
-	Config        struct {
-		MediaType string `json:"mediaType"`
-		Digest    string `json:"digest"`
-		Size      int64  `json:"size"`
-	} `json:"config"`
-	Layers []struct {
-		MediaType string `json:"mediaType"`
-		Digest    string `json:"digest"`
-		Size      int64  `json:"size"`
-	} `json:"layers"`
+	SchemaVersion int
+	MediaType     string
+	Config        ociDescriptor
+	Layers        []ociDescriptor
+}
+
+func decodeExactObject(data []byte, allowed map[string]bool) (map[string]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	token, err := dec.Token()
+	if err != nil || token != json.Delim('{') {
+		return nil, fmt.Errorf("expected JSON object")
+	}
+	out := make(map[string]json.RawMessage)
+	for dec.More() {
+		keyToken, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		key, ok := keyToken.(string)
+		if !ok || !allowed[key] {
+			return nil, fmt.Errorf("unexpected JSON key %q", key)
+		}
+		if _, exists := out[key]; exists {
+			return nil, fmt.Errorf("duplicate JSON key %q", key)
+		}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return nil, err
+		}
+		out[key] = raw
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil, err
+	}
+	if err := dec.Decode(new(any)); err != io.EOF {
+		return nil, fmt.Errorf("trailing JSON content")
+	}
+	return out, nil
+}
+
+func requiredJSON(obj map[string]json.RawMessage, key string) (json.RawMessage, error) {
+	raw, ok := obj[key]
+	if !ok || len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return nil, fmt.Errorf("required JSON key %q is missing or null", key)
+	}
+	return raw, nil
+}
+
+func parseOCIDescriptor(data []byte) (ociDescriptor, error) {
+	var out ociDescriptor
+	obj, err := decodeExactObject(data, map[string]bool{"mediaType": true, "digest": true, "size": true})
+	if err != nil {
+		return out, err
+	}
+	for _, field := range []struct {
+		name   string
+		target *string
+	}{{"mediaType", &out.MediaType}, {"digest", &out.Digest}} {
+		raw, err := requiredJSON(obj, field.name)
+		if err != nil {
+			return out, err
+		}
+		if err := json.Unmarshal(raw, field.target); err != nil {
+			return out, fmt.Errorf("%s must be a string", field.name)
+		}
+	}
+	rawSize, err := requiredJSON(obj, "size")
+	if err != nil {
+		return out, err
+	}
+	if err := json.Unmarshal(rawSize, &out.Size); err != nil {
+		return out, fmt.Errorf("size must be an integer")
+	}
+	if out.Size < 0 {
+		return out, fmt.Errorf("size must be non-negative")
+	}
+	return out, nil
+}
+
+func parseOCIManifest(data []byte) (ociManifestDocument, error) {
+	var out ociManifestDocument
+	root, err := decodeExactObject(data, map[string]bool{
+		"schemaVersion": true, "mediaType": true, "config": true, "layers": true,
+	})
+	if err != nil {
+		return out, err
+	}
+	rawVersion, err := requiredJSON(root, "schemaVersion")
+	if err != nil {
+		return out, err
+	}
+	if err := json.Unmarshal(rawVersion, &out.SchemaVersion); err != nil {
+		return out, fmt.Errorf("schemaVersion must be an integer")
+	}
+	rawType, err := requiredJSON(root, "mediaType")
+	if err != nil {
+		return out, err
+	}
+	if err := json.Unmarshal(rawType, &out.MediaType); err != nil {
+		return out, fmt.Errorf("mediaType must be a string")
+	}
+	rawConfig, err := requiredJSON(root, "config")
+	if err != nil {
+		return out, err
+	}
+	out.Config, err = parseOCIDescriptor(rawConfig)
+	if err != nil {
+		return out, fmt.Errorf("invalid config descriptor: %w", err)
+	}
+	rawLayers, err := requiredJSON(root, "layers")
+	if err != nil {
+		return out, err
+	}
+	var layerData []json.RawMessage
+	if err := json.Unmarshal(rawLayers, &layerData); err != nil {
+		return out, fmt.Errorf("layers must be an array")
+	}
+	for _, rawLayer := range layerData {
+		descriptor, err := parseOCIDescriptor(rawLayer)
+		if err != nil {
+			return out, fmt.Errorf("invalid layer descriptor: %w", err)
+		}
+		out.Layers = append(out.Layers, descriptor)
+	}
+	return out, nil
 }
 
 // WriteOCIImageLayout 先下载并核验全部对象，再写入标准 OCI Image Layout。
@@ -73,9 +194,9 @@ func WriteOCIImageLayout(ctx context.Context, dir string, spec OCIImageSpec, pro
 		}
 		bodies[artifact.SHA256] = body
 	}
-	var manifest ociManifestDocument
-	if err := json.Unmarshal(bodies[spec.Manifest.SHA256], &manifest); err != nil {
-		return fmt.Errorf("oci manifest sha256:%s is invalid", spec.Manifest.SHA256)
+	manifest, err := parseOCIManifest(bodies[spec.Manifest.SHA256])
+	if err != nil {
+		return fmt.Errorf("oci manifest sha256:%s is invalid: %w", spec.Manifest.SHA256, err)
 	}
 	if manifest.SchemaVersion != 2 || !ociManifestMediaTypes[manifest.MediaType] {
 		return fmt.Errorf("oci manifest sha256:%s has unsupported schema or mediaType", spec.Manifest.SHA256)
