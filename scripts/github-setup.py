@@ -130,6 +130,7 @@ def build_ruleset_payload(status_checks: List[str], required_approvals: int) -> 
     - pull_request：禁直推（经 PR 才能合入）+ 新提交自动使旧 Review 失效 +
       CODEOWNERS 强制 + 最后推送者需他人批准（生产最小姿态）
     - required_status_checks（可选）：强制 PR 状态检查通过（strict：落后须更新）
+    字段名遵循 Repository Ruleset API，而非旧 Branch Protection API。
     """
     rules: List[Dict[str, Any]] = [
         {"type": "deletion"},
@@ -138,16 +139,20 @@ def build_ruleset_payload(status_checks: List[str], required_approvals: int) -> 
             "type": "pull_request",
             "parameters": {
                 "required_approving_review_count": required_approvals,
-                "dismiss_stale_reviews_on_new_push": True,
+                "dismiss_stale_reviews_on_push": True,
                 "require_code_owner_review": True,
                 "require_last_push_approval": True,
+                "required_review_thread_resolution": False,
             },
         },
     ]
     if status_checks:
         rules.append({
             "type": "required_status_checks",
-            "parameters": {"strict": True, "contexts": status_checks},
+            "parameters": {
+                "strict_required_status_checks_policy": True,
+                "required_status_checks": [{"context": check} for check in status_checks],
+            },
         })
     return {
         "name": RULESET_NAME,
@@ -158,7 +163,9 @@ def build_ruleset_payload(status_checks: List[str], required_approvals: int) -> 
     }
 
 
-def verify_ruleset_response(payload: Dict[str, Any], expect_checks: List[str]) -> List[str]:
+def verify_ruleset_response(
+    payload: Dict[str, Any], expect_checks: List[str], expect_approvals: int = 1
+) -> List[str]:
     """复核 GitHub 回传的 Ruleset；返回不一致清单（空即通过）。"""
     problems: List[str] = []
     if payload.get("enforcement") != "active":
@@ -172,14 +179,26 @@ def verify_ruleset_response(payload: Dict[str, Any], expect_checks: List[str]) -
         if r.get("type") != "pull_request":
             continue
         p = r.get("parameters") or {}
-        if p.get("dismiss_stale_reviews_on_new_push") is not True:
-            problems.append("dismiss_stale_reviews_on_new_push 未生效")
+        if p.get("dismiss_stale_reviews_on_push") is not True:
+            problems.append("dismiss_stale_reviews_on_push 未生效")
         if p.get("require_code_owner_review") is not True:
             problems.append("require_code_owner_review 未生效")
+        if p.get("require_last_push_approval") is not True:
+            problems.append("require_last_push_approval 未生效")
+        approvals = p.get("required_approving_review_count")
+        if type(approvals) is not int or approvals != expect_approvals:
+            problems.append(
+                f"required_approving_review_count={approvals!r}（应为 {expect_approvals}）")
+        if p.get("required_review_thread_resolution") is not False:
+            problems.append("required_review_thread_resolution 未保持 False")
     if expect_checks:
         for r in rules:
             if r.get("type") == "required_status_checks":
-                got = set((r.get("parameters") or {}).get("contexts") or [])
+                parameters = r.get("parameters") or {}
+                if parameters.get("strict_required_status_checks_policy") is not True:
+                    problems.append("strict_required_status_checks_policy 未生效")
+                got = {c.get("context") for c in
+                       parameters.get("required_status_checks") or []}
                 missing = set(expect_checks) - got
                 if missing:
                     problems.append(f"状态检查缺失: {sorted(missing)}")
@@ -193,7 +212,7 @@ def build_environment_payload(
     reviewers: List[Dict[str, Any]], wait_timer_s: int
 ) -> Dict[str, Any]:
     """production Environment：required reviewers（Users 或 Teams）+ prevent_self_review。"""
-    payload: Dict[str, Any] = {"prevent_self_review": True}
+    payload: Dict[str, Any] = {"prevent_self_review": True, "can_admins_bypass": False}
     if reviewers:
         payload["reviewers"] = [
             {"type": r["type"], "id": r["id"]} for r in reviewers
@@ -220,8 +239,13 @@ def verify_environment_response(
         problems.append(f"审批人未生效: 期望 {expect_ids} 实测 {sorted(got_ids)}")
     if expect_ids and not got_ids and expect_ids:
         problems.append("protection_rules 无任何 required_reviewer 条目")
-    if payload.get("prevent_self_review") is not True:
+    if reviewer_rules:
+        if any(r.get("prevent_self_review") is not True for r in reviewer_rules):
+            problems.append("prevent_self_review 未在 required_reviewers 规则中生效")
+    elif payload.get("prevent_self_review") is not True:
         problems.append("prevent_self_review 未生效（响应未回传 True）")
+    if payload.get("can_admins_bypass") is not False:
+        problems.append("can_admins_bypass 未禁用（管理员不得绕过 production 审批）")
     return problems
 
 
@@ -326,7 +350,7 @@ def configure_ruleset(
     else:
         resp = api.request("PUT", f"/repos/{full_name}/rulesets/{ruleset_id}", payload)
     rid = int(resp["id"])
-    problems = verify_ruleset_response(resp, status_checks)
+    problems = verify_ruleset_response(resp, status_checks, required_approvals)
     if problems:
         raise CapabilityError(f"{full_name} Ruleset 配置复核失败: {'; '.join(problems)}")
     print(f"OK[{full_name}]: Ruleset #{rid} 已配置并复核通过")
@@ -529,7 +553,10 @@ def self_test() -> int:
             types == ["deletion", "non_fast_forward", "pull_request", "required_status_checks"]
             and p["conditions"]["ref_name"]["include"] == ["refs/heads/main"]
             and p["enforcement"] == "active"
-            and p["rules"][2]["parameters"]["dismiss_stale_reviews_on_new_push"] is True
+            and p["rules"][2]["parameters"]["dismiss_stale_reviews_on_push"] is True
+            and p["rules"][2]["parameters"]["required_review_thread_resolution"] is False
+            and p["rules"][3]["parameters"]["strict_required_status_checks_policy"] is True
+            and p["rules"][3]["parameters"]["required_status_checks"] == [{"context": "ci-a"}]
         )
         return ok, json.dumps(p)
 
@@ -569,39 +596,74 @@ def self_test() -> int:
         p = build_ruleset_payload(["x", "y"], 1)
         for r in p["rules"]:
             if r["type"] == "required_status_checks":
-                r["parameters"]["contexts"] = ["x"]
+                r["parameters"]["required_status_checks"] = [{"context": "x"}]
         problems = verify_ruleset_response(p, ["x", "y"])
         return any("状态检查缺失" in x for x in problems), str(problems)
+
+    def verify_approval_count_drift():
+        for value in (None, 0, 2):
+            p = build_ruleset_payload([], 1)
+            p["rules"][2]["parameters"]["required_approving_review_count"] = value
+            if not any("required_approving_review_count" in x
+                       for x in verify_ruleset_response(p, [])):
+                return False, f"approval drift accepted: {value!r}"
+        return True, ""
+
+    def verify_strict_policy_drift():
+        for value in (False, None):
+            p = build_ruleset_payload(["x"], 1)
+            p["rules"][3]["parameters"]["strict_required_status_checks_policy"] = value
+            if not any("strict_required_status_checks_policy" in x
+                       for x in verify_ruleset_response(p, ["x"])):
+                return False, f"strict drift accepted: {value!r}"
+        return True, ""
+
+    def verify_thread_resolution_drift():
+        for value in (True, None):
+            p = build_ruleset_payload([], 1)
+            p["rules"][2]["parameters"]["required_review_thread_resolution"] = value
+            if not any("required_review_thread_resolution" in x
+                       for x in verify_ruleset_response(p, [])):
+                return False, f"thread resolution drift accepted: {value!r}"
+        return True, ""
 
     check("ruleset verify ok", verify_ok)
     check("ruleset verify missing rule", verify_missing_rules)
     check("ruleset verify enforcement", verify_enforcement_not_active)
     check("ruleset verify checks rule missing", verify_checks_rule_missing)
     check("ruleset verify checks context missing", verify_checks_context_missing)
+    check("ruleset verify approval count drift", verify_approval_count_drift)
+    check("ruleset verify strict policy drift", verify_strict_policy_drift)
+    check("ruleset verify thread resolution drift", verify_thread_resolution_drift)
 
     # 3) Environment 载荷与复核
     def env_payload():
         p = build_environment_payload([{"type": "User", "id": 7, "login": "a"},
                                        {"type": "Team", "id": 9, "slug": "t"}], 30)
         return (p["reviewers"] == [{"type": "User", "id": 7}, {"type": "Team", "id": 9}]
-                and p["prevent_self_review"] is True and p["wait_timer"] == 30), json.dumps(p)
+                and p["prevent_self_review"] is True and p["can_admins_bypass"] is False
+                and p["wait_timer"] == 30), json.dumps(p)
 
     def env_payload_no_timer():
         p = build_environment_payload([], 0)
-        return "wait_timer" not in p and "reviewers" not in p, json.dumps(p)
+        return ("wait_timer" not in p and "reviewers" not in p
+                and p["can_admins_bypass"] is False), json.dumps(p)
 
     def env_verify_ok():
-        resp = {"prevent_self_review": True,
+        resp = {"can_admins_bypass": False,
                 "protection_rules": [
-                    {"type": "required_reviewers",
+                    {"type": "required_reviewers", "prevent_self_review": True,
                      "reviewers": [{"type": "User", "reviewer": {"id": 7, "login": "a"}}]}]}
         return verify_environment_response(resp, expect_ids=[7]) == [], ""
 
     def env_verify_self_review_off():
-        resp = {"prevent_self_review": False, "protection_rules": []}
+        resp = {"prevent_self_review": True, "can_admins_bypass": True,
+                "protection_rules": [
+                    {"type": "required_reviewers", "prevent_self_review": False,
+                     "reviewers": [{"type": "User", "reviewer": {"id": 7, "login": "a"}}]}]}
         problems = verify_environment_response(resp, expect_ids=[7])
         return any("prevent_self_review" in x for x in problems) \
-            and any("审批人未生效" in x for x in problems), str(problems)
+            and any("can_admins_bypass" in x for x in problems), str(problems)
 
     check("env payload", env_payload)
     check("env payload no timer", env_payload_no_timer)

@@ -4,7 +4,7 @@
   "environment": "production",
   "app_repo_id": "1475104513",
   "ops_repo_id": "1475104729",
-  "release_workflow_id": "104211893",
+  "release_workflow_id": "433465012",
   "image_registry_prefixes": ["ghcr.io/shipmatedev/"],
   "allowed_config_revisions": ["prod-cfg-v1", "prod-cfg-v2"],
   "ops_scripts_sha256": {
