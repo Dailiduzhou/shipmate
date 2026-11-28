@@ -277,6 +277,7 @@ python3 -B tests/acceptance/run.py --suite deploy --case DEP06 --out evidence
 | 真实 F05 构建与 GHCR candidate | PASS，Trivy、无 checkout 发布与 digest 绑定 | `~/md/shipmate/github-acceptance/f05-main-success.json`、`candidate.json` |
 | 真实 SEC01–04、SEC08 | PASS，单 run 5/5、76/76 checks | `~/md/shipmate/github-acceptance/final/runs/20261128T083429Z-sec/summary.json` |
 | 真实 Broker JCS 与封包 | PASS，154 条链，零 failure/unverified | `~/md/shipmate/github-acceptance/final/packs/20261128T083736Z/summary.json` |
+| buildexecd 回环代理组件 | verifier PASS（`BUILDKIT-EGRESS-2312DB0` / verdict `8gtuhr9`）；HTTP/HTTPS、IPv6 zone、响应边界 | `cmd/buildexecd/egress*`、`internal/builder/{proxy,netpolicy}*` |
 
 证据封包修复了 `valid` 字段读取与 `audit.jsonl` 扫描范围；DEP06 已修复空 StartedAt 和 source_sha 弱断言；stage 会在 base/expand registry manifest 缺失时重新构建推送。DEP02 的完整事件流含 `ERR_CANDIDATE_ROLLED_BACK`，DEP05 三个崩溃窗口均有 atkill journal。DEP07 使用 stage-owned AgentKit HTTP 进程的 SIGSTOP/CONT 黑洞，探针为 200 -> null -> 200，且告警在阻断期间按本次 release 精确匹配；该证据不等同于真实防火墙或真实星源全部端点断网。
 
