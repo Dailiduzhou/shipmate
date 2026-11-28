@@ -60,6 +60,7 @@ func DenyDialControl(network, address string, _ syscall.RawConn) error {
 
 // DeniedIP 判定单个 IP 是否命中阻断网段（IPv4-mapped IPv6 归并为 IPv4）。
 func DeniedIP(ip netip.Addr) bool {
+	ip = ip.WithZone("")
 	if v4 := ip.Unmap(); v4.Is4() {
 		for _, p := range deniedV4Prefixes {
 			if p.Contains(v4) {
@@ -87,8 +88,9 @@ func RestrictedTransport() *http.Transport {
 			KeepAlive: 30 * time.Second,
 			Control:   DenyDialControl,
 		}).DialContext,
-		DisableCompression: true,
-		MaxIdleConns:       8,
+		DisableCompression:     true,
+		MaxIdleConns:           8,
+		MaxResponseHeaderBytes: 64 << 10,
 	}
 	t.DisableKeepAlives = false
 	return t
