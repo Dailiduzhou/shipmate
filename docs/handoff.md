@@ -281,6 +281,7 @@ python3 -B tests/acceptance/run.py --suite deploy --case DEP06 --out evidence
 | STORAGE 共享资料迁移 | verifier PASS（`STORAGE-CONSOLIDATE-5BD2515` / verdict `ksunfc5`）；513 文件及源空目录复核 | `/tmp/shipmate-shared/MANIFEST.json` |
 | 预下载与作业私有 content store | verifier PASS（`BUILDKIT-PREDOWNLOAD-5320D57` / verdict `yt6jyg4`）；启动与运行期 URL 秘密清洗 | `internal/builder/predownload*`、`cmd/buildexecd/egress*` |
 | 标准 OCI Image Layout | verifier PASS（`BUILDKIT-OCI-LAYOUT-8E73183` / verdict `5nztcl8`）；严格 descriptor 与零落盘 | `internal/builder/oci*` |
+| Executor OCI 配置与装配 | verifier PASS（`BUILDKIT-EXECUTOR-OCI-09C8CD3` / verdict `98nuajv`）；严格 JSON 配置与 rootlesskit 前时序 | `cmd/buildexecd/egress*`、`internal/builder/predownload*` |
 
 证据封包修复了 `valid` 字段读取与 `audit.jsonl` 扫描范围；DEP06 已修复空 StartedAt 和 source_sha 弱断言；stage 会在 base/expand registry manifest 缺失时重新构建推送。DEP02 的完整事件流含 `ERR_CANDIDATE_ROLLED_BACK`，DEP05 三个崩溃窗口均有 atkill journal。DEP07 使用 stage-owned AgentKit HTTP 进程的 SIGSTOP/CONT 黑洞，探针为 200 -> null -> 200，且告警在阻断期间按本次 release 精确匹配；该证据不等同于真实防火墙或真实星源全部端点断网。
 
