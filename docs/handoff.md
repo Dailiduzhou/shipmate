@@ -282,7 +282,7 @@ python3 -B tests/acceptance/run.py --suite deploy --case DEP06 --out evidence
 
 ### 12.3 当前边界与下一步
 
-本地可执行项、证据封包和真实 GitHub 指定外部链已经完成，**不能据此宣称整份 `verification-plan.md` 全部验收完成**。真实 F01 使用独立测试身份的机器审批，不等于独立真人审查；F05 已验证 GHCR 推送与 digest 绑定，但匿名读取返回 `unauthorized`，现有管理 PAT 认证读取 manifest 返回 `404`，尚无已验证的部署拉取凭据。真实 manifest 已签发，真实 Deployer 上线尚未执行。
+本地可执行项、证据封包和真实 GitHub 指定外部链已经完成，**不能据此宣称整份 `verification-plan.md` 全部验收完成**。真实 F01 使用独立测试身份的机器审批，不等于独立真人审查；F05 已验证 GHCR 推送与 digest 绑定，但匿名读取返回 `unauthorized`，现有管理 PAT 认证读取 manifest 返回 `404`；选择公开 Package 方案后复验匿名 token 仍为 `401`，公开状态尚待确认，当前没有已验证的部署拉取路径。真实 manifest 已签发，真实 Deployer 上线尚未执行。
 
 剩余工作：
 

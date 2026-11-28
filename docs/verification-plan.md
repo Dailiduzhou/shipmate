@@ -31,7 +31,7 @@
 ### 3. 已知前置阻断项与已解除项（执行全链路验证前必修/必配）
 
 1. **Harness 策略夹具（已修复：`ad1440f`）**：`tests/acceptance/harness/hostpolicy.py` 成为 `host-policy.json` 的唯一生成点（`stage.py:_write_policy()` 仅做转发），严格对齐 `internal/schema` 的 `schemaHostPolicy`（`additionalProperties: false`）：`environment: "production"`、`ops_scripts_sha256` 固化 `scripts/backup-db.sh` 实测哈希、`image_registry_prefixes` 以 `/` 结尾、id 为正整数。未配置真实 ID 时使用 stage-owned fixture ID（`12345678`/`424242`/`7`，与 `release_fixture.py` 一致）；生产仍由 `bootstrap.sh` 脚手架 + 管理员固化。回归用例：`tests/acceptance/test_host_policy_fixture.py`（键集对比 `student-ops/policies/host-policy.json`）。
-2. **构建代理与缓存预置未实现（阻断 `F04`、`SEC05–07`）**：`internal/builder/netpolicy.go` 仅含拨号阻断与 `Proxy: nil`；`buildkitd` 在 `rootlesskit --net=none` 下需受控正向代理或离线 content store 预置（见 `docs/handoff.md §六.3`）。
+2. **构建代理接线与缓存预置未完成（阻断 `F04`、`SEC05–07`）**：`internal/builder/proxy.go` 已实现精确域名白名单、GET/HEAD、HTTPS、禁重定向、响应上限及私网拨号阻断，并有本地正负回归；但尚未接入 `buildexecd` 预下载流程，`buildkitd` 在 `rootlesskit --net=none` 下仍需预置 content store（见 `docs/handoff.md §六.3`）。
 3. **KCI 与 AgentEngine 运行时未接线（阻断 `F03`、`F09` 完整联调）**：`cmd/buildexecd` 仅支持 `-sandbox-backend local`（`internal/sandbox/kci.go` 未装配）；`agent/` 为离线 Protocol 骨架，未接真实 `KSADK`/`LangGraph`。
 
 ---
@@ -182,7 +182,7 @@ DEP06 证据包含非空且一致的容器 StartedAt、活跃槽位和 source_sh
 | SEC01–SEC04、SEC08 | **单 run 5/5、76/76 checks、exit 0** | `~/md/shipmate/github-acceptance/final/runs/20261128T083429Z-sec/summary.json` |
 | Broker JCS 与封包 | 154 条链复算通过，封包 exit 0 | `~/md/shipmate/github-acceptance/final/packs/20261128T083736Z/summary.json` |
 
-上述审批使用独立测试身份的机器凭据，不证明独立真人已审查 diff 或发布内容。GHCR 推送和 digest 绑定已经验证，但匿名读取返回 `unauthorized`，现有管理 PAT 认证读取 manifest 返回 `404`，尚无已验证的部署拉取凭据。真实 manifest 已签发，真实 Deployer 上线尚未执行。
+上述审批使用独立测试身份的机器凭据，不证明独立真人已审查 diff 或发布内容。GHCR 推送和 digest 绑定已经验证，但匿名读取返回 `unauthorized`，现有管理 PAT 认证读取 manifest 返回 `404`；选择公开 Package 方案后复验匿名 token 仍为 `401`，公开状态尚待确认，当前没有已验证的部署拉取路径。真实 manifest 已签发，真实 Deployer 上线尚未执行。
 
 ### 当前仍未完成的外部验收
 
