@@ -31,7 +31,7 @@ func (c *responseCapture) WriteHeader(status int)      { c.status = status }
 func (c *responseCapture) Write(p []byte) (int, error) { return c.body.Write(p) }
 
 func (e *Executor) predownloadStage(j *job) error {
-	if len(e.cfg.Predownloads) == 0 {
+	if len(e.cfg.Predownloads) == 0 && len(e.cfg.OCIImages) == 0 {
 		return nil
 	}
 	root := filepath.Join(j.dir, "content")
@@ -48,6 +48,12 @@ func (e *Executor) predownloadStage(j *job) error {
 			return err
 		}
 		if err := writePreloadArtifact(target, body); err != nil {
+			return err
+		}
+	}
+	for _, image := range e.cfg.OCIImages {
+		dir := filepath.Join(j.dir, "oci-images", image.Manifest.SHA256)
+		if err := WriteOCIImageLayout(j.ctx, dir, image, e.cfg.EgressProxy); err != nil {
 			return err
 		}
 	}

@@ -62,6 +62,7 @@ type Config struct {
 	Prober Prober
 	// Predownloads 是构建前写入作业私有 content store 的受信对象。
 	Predownloads []PreloadArtifact
+	OCIImages    []OCIImageSpec
 	EgressProxy  *EgressProxy
 }
 
@@ -101,12 +102,21 @@ func (c Config) validate() error {
 			return fmt.Errorf("preset %q: %w", name, err)
 		}
 	}
-	if len(c.Predownloads) > 0 && c.EgressProxy == nil {
-		return fmt.Errorf("%w: EgressProxy is required with Predownloads", ErrInvalidSpec)
+	if (len(c.Predownloads) > 0 || len(c.OCIImages) > 0) && c.EgressProxy == nil {
+		return fmt.Errorf("%w: EgressProxy is required with Predownloads or OCIImages", ErrInvalidSpec)
 	}
 	for _, artifact := range c.Predownloads {
 		if err := validatePreloadArtifact(artifact); err != nil {
 			return err
+		}
+	}
+	for _, image := range c.OCIImages {
+		artifacts := []PreloadArtifact{image.Manifest, image.Config}
+		artifacts = append(artifacts, image.Layers...)
+		for _, artifact := range artifacts {
+			if err := validatePreloadArtifact(artifact); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

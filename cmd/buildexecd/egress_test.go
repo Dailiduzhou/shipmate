@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net"
@@ -12,8 +13,11 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Dailiduzhou/shipmate/internal/builder"
 )
 
 func TestLoadConfigEgressFlags(t *testing.T) {
@@ -28,6 +32,46 @@ func TestLoadConfigEgressFlags(t *testing.T) {
 	}
 	if cfg.egressListen != "127.0.0.1:0" || len(cfg.egressAllowedHosts) != 2 || cfg.egressMaxResponseBytes != 2048 {
 		t.Fatalf("egress flags not wired: %+v", cfg)
+	}
+}
+
+func TestLoadConfigOCIImageAndAssembly(t *testing.T) {
+	digest := strings.Repeat("a", 64)
+	spec := map[string]any{
+		"manifest": map[string]string{"url": "https://example.com/manifest", "sha256": digest},
+		"config":   map[string]string{"url": "https://example.com/config", "sha256": digest},
+		"layers":   []map[string]string{},
+	}
+	raw, _ := json.Marshal(spec)
+	path := filepath.Join(t.TempDir(), "image.json")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig([]string{
+		"-egress-listen", "127.0.0.1:0", "-egress-allow-host", "example.com",
+		"-oci-image", path,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.predownloads) != 0 || len(cfg.ociImages) != 1 {
+		t.Fatalf("OCI spec not loaded: %+v", cfg.ociImages)
+	}
+	if err := cfg.validateEgress(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.stateDir = t.TempDir()
+	cfg.preset.PostgresRef = "postgres:16@sha256:" + digest
+	cfg.preset.MigrationsSHA256 = digest
+	exCfg, err := builderExecutorConfig(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exCfg.EgressProxy == nil || len(exCfg.OCIImages) != 1 || exCfg.OCIImages[0].Manifest.SHA256 != digest {
+		t.Fatalf("OCI spec not assembled: %+v", exCfg)
+	}
+	if _, err := builder.NewExecutor(exCfg); err != nil {
+		t.Fatal(err)
 	}
 }
 

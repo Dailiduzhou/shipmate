@@ -55,6 +55,8 @@ type config struct {
 	egressAllowedHosts     hostListFlag
 	egressMaxResponseBytes int64
 	predownloads           predownloadFlag
+	ociImageFiles          hostListFlag
+	ociImages              []builder.OCIImageSpec
 }
 
 // fillDefaults 只补工程常量（二进制路径与超时），信任面字段一律不给默认值。
@@ -138,6 +140,7 @@ func loadConfig(args []string) (config, error) {
 	fs.Var(&cfg.egressAllowedHosts, "egress-allow-host", "allowed package source hostname (repeatable)")
 	fs.Int64Var(&cfg.egressMaxResponseBytes, "egress-max-response-bytes", 32<<20, "maximum proxied response size")
 	fs.Var(&cfg.predownloads, "predownload", "artifact URL@sha256:digest (repeatable)")
+	fs.Var(&cfg.ociImageFiles, "oci-image", "OCI image JSON spec path (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return config{}, errors.New("invalid command line arguments")
 	}
@@ -162,6 +165,13 @@ func loadConfig(args []string) (config, error) {
 	cfg.preset.VersionFields = []string{"app_id", "source_sha", "build_id"}
 	cfg.preset.ReadyTimeout = 90 * time.Second
 	cfg.preset.GracePeriod = 45 * time.Second
+	for _, path := range cfg.ociImageFiles {
+		spec, err := loadOCIImageSpec(path)
+		if err != nil {
+			return config{}, err
+		}
+		cfg.ociImages = append(cfg.ociImages, spec)
+	}
 	return cfg, nil
 }
 
@@ -245,27 +255,10 @@ func newServer(cfg config, log *slog.Logger) (*server, error) {
 	if err != nil {
 		return nil, err
 	}
-	exCfg := builder.DefaultConfig(filepath.Join(cfg.stateDir, "builder"))
-	exCfg.SnapshotStore = store
-	exCfg.Presets = map[string]builder.Preset{cfg.presetName: cfg.preset}
-	exCfg.JobDeadline = cfg.jobDeadline
-	exCfg.BuildkitBinary = cfg.buildkitBinary
-	exCfg.BuildctlBinary = cfg.buildctlBinary
-	exCfg.DockerBinary = cfg.dockerBinary
-	exCfg.Prober = builder.HTTPProber{}
-	if len(cfg.predownloads) > 0 {
-		proxy, err := builder.NewEgressProxy(builder.EgressProxyConfig{
-			AllowedHosts: cfg.egressAllowedHosts, MaxResponseBytes: cfg.egressMaxResponseBytes,
-		})
-		if err != nil {
-			ledger.Close()
-			return nil, err
-		}
-		exCfg.EgressProxy = proxy
-		exCfg.Predownloads = cfg.predownloads
-	}
-	exCfg.CandidateImage = func(snapshotID, jobID string) string {
-		return "shipmate-build/" + snapshotID[:12] + ":" + jobID[:12]
+	exCfg, err := builderExecutorConfig(cfg, store)
+	if err != nil {
+		ledger.Close()
+		return nil, err
 	}
 	ex, err := builder.NewExecutor(exCfg)
 	if err != nil {
