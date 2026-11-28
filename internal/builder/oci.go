@@ -52,7 +52,7 @@ type ociManifestDocument struct {
 	Layers        []ociDescriptor
 }
 
-func decodeExactObject(data []byte, allowed map[string]bool) (map[string]json.RawMessage, error) {
+func DecodeExactObject(data []byte, allowed map[string]bool) (map[string]json.RawMessage, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	token, err := dec.Token()
 	if err != nil || token != json.Delim('{') {
@@ -86,7 +86,7 @@ func decodeExactObject(data []byte, allowed map[string]bool) (map[string]json.Ra
 	return out, nil
 }
 
-func requiredJSON(obj map[string]json.RawMessage, key string) (json.RawMessage, error) {
+func RequiredJSON(obj map[string]json.RawMessage, key string) (json.RawMessage, error) {
 	raw, ok := obj[key]
 	if !ok || len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 		return nil, fmt.Errorf("required JSON key %q is missing or null", key)
@@ -96,7 +96,7 @@ func requiredJSON(obj map[string]json.RawMessage, key string) (json.RawMessage, 
 
 func parseOCIDescriptor(data []byte) (ociDescriptor, error) {
 	var out ociDescriptor
-	obj, err := decodeExactObject(data, map[string]bool{"mediaType": true, "digest": true, "size": true})
+	obj, err := DecodeExactObject(data, map[string]bool{"mediaType": true, "digest": true, "size": true})
 	if err != nil {
 		return out, err
 	}
@@ -104,7 +104,7 @@ func parseOCIDescriptor(data []byte) (ociDescriptor, error) {
 		name   string
 		target *string
 	}{{"mediaType", &out.MediaType}, {"digest", &out.Digest}} {
-		raw, err := requiredJSON(obj, field.name)
+		raw, err := RequiredJSON(obj, field.name)
 		if err != nil {
 			return out, err
 		}
@@ -112,7 +112,7 @@ func parseOCIDescriptor(data []byte) (ociDescriptor, error) {
 			return out, fmt.Errorf("%s must be a string", field.name)
 		}
 	}
-	rawSize, err := requiredJSON(obj, "size")
+	rawSize, err := RequiredJSON(obj, "size")
 	if err != nil {
 		return out, err
 	}
@@ -127,27 +127,27 @@ func parseOCIDescriptor(data []byte) (ociDescriptor, error) {
 
 func parseOCIManifest(data []byte) (ociManifestDocument, error) {
 	var out ociManifestDocument
-	root, err := decodeExactObject(data, map[string]bool{
+	root, err := DecodeExactObject(data, map[string]bool{
 		"schemaVersion": true, "mediaType": true, "config": true, "layers": true,
 	})
 	if err != nil {
 		return out, err
 	}
-	rawVersion, err := requiredJSON(root, "schemaVersion")
+	rawVersion, err := RequiredJSON(root, "schemaVersion")
 	if err != nil {
 		return out, err
 	}
 	if err := json.Unmarshal(rawVersion, &out.SchemaVersion); err != nil {
 		return out, fmt.Errorf("schemaVersion must be an integer")
 	}
-	rawType, err := requiredJSON(root, "mediaType")
+	rawType, err := RequiredJSON(root, "mediaType")
 	if err != nil {
 		return out, err
 	}
 	if err := json.Unmarshal(rawType, &out.MediaType); err != nil {
 		return out, fmt.Errorf("mediaType must be a string")
 	}
-	rawConfig, err := requiredJSON(root, "config")
+	rawConfig, err := RequiredJSON(root, "config")
 	if err != nil {
 		return out, err
 	}
@@ -155,7 +155,7 @@ func parseOCIManifest(data []byte) (ociManifestDocument, error) {
 	if err != nil {
 		return out, fmt.Errorf("invalid config descriptor: %w", err)
 	}
-	rawLayers, err := requiredJSON(root, "layers")
+	rawLayers, err := RequiredJSON(root, "layers")
 	if err != nil {
 		return out, err
 	}

@@ -95,14 +95,19 @@ func loadOCIImageSpec(path string) (builder.OCIImageSpec, error) {
 		return spec, fmt.Errorf("read OCI image spec %s: %w", path, err)
 	}
 	defer f.Close()
-	var input ociImageJSON
-	dec := json.NewDecoder(io.LimitReader(f, 1<<20))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&input); err != nil {
+	raw, err := io.ReadAll(io.LimitReader(f, (1<<20)+1))
+	if err != nil {
+		return spec, fmt.Errorf("read OCI image spec %s", path)
+	}
+	if len(raw) > 1<<20 {
+		return spec, fmt.Errorf("OCI image spec %s exceeds 1 MiB", path)
+	}
+	if err := validateOCIImageJSON(raw); err != nil {
 		return spec, fmt.Errorf("parse OCI image spec %s", path)
 	}
-	if err := dec.Decode(new(any)); err != io.EOF {
-		return spec, fmt.Errorf("parse OCI image spec %s: trailing content", path)
+	var input ociImageJSON
+	if err := json.Unmarshal(raw, &input); err != nil {
+		return spec, fmt.Errorf("parse OCI image spec %s", path)
 	}
 	convert := func(a ociArtifactJSON) builder.PreloadArtifact {
 		return builder.PreloadArtifact{URL: a.URL, SHA256: a.SHA256}
@@ -114,6 +119,47 @@ func loadOCIImageSpec(path string) (builder.OCIImageSpec, error) {
 		spec.Layers = append(spec.Layers, convert(layer))
 	}
 	return spec, nil
+}
+
+func validateOCIImageJSON(raw []byte) error {
+	root, err := builder.DecodeExactObject(raw, map[string]bool{
+		"manifest": true, "config": true, "layers": true, "reference": true,
+	})
+	if err != nil {
+		return err
+	}
+	for _, key := range []string{"manifest", "config"} {
+		descriptor, err := builder.RequiredJSON(root, key)
+		if err != nil {
+			return err
+		}
+		if _, err := builder.DecodeExactObject(descriptor, map[string]bool{"url": true, "sha256": true}); err != nil {
+			return err
+		}
+	}
+	rawLayers, err := builder.RequiredJSON(root, "layers")
+	if err != nil {
+		return err
+	}
+	var layers []json.RawMessage
+	if err := json.Unmarshal(rawLayers, &layers); err != nil {
+		return err
+	}
+	for _, layer := range layers {
+		if _, err := builder.DecodeExactObject(layer, map[string]bool{"url": true, "sha256": true}); err != nil {
+			return err
+		}
+	}
+	if reference, ok := root["reference"]; ok {
+		if _, err := builder.RequiredJSON(root, "reference"); err != nil {
+			return err
+		}
+		var value string
+		if err := json.Unmarshal(reference, &value); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func builderExecutorConfig(cfg config, store *sandbox.SnapshotStore) (builder.Config, error) {

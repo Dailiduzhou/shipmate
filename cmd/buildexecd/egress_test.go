@@ -38,9 +38,10 @@ func TestLoadConfigEgressFlags(t *testing.T) {
 func TestLoadConfigOCIImageAndAssembly(t *testing.T) {
 	digest := strings.Repeat("a", 64)
 	spec := map[string]any{
-		"manifest": map[string]string{"url": "https://example.com/manifest", "sha256": digest},
-		"config":   map[string]string{"url": "https://example.com/config", "sha256": digest},
-		"layers":   []map[string]string{},
+		"manifest":  map[string]string{"url": "https://example.com/manifest", "sha256": digest},
+		"config":    map[string]string{"url": "https://example.com/config", "sha256": digest},
+		"layers":    []map[string]string{{"url": "https://example.com/layer", "sha256": digest}},
+		"reference": "example",
 	}
 	raw, _ := json.Marshal(spec)
 	path := filepath.Join(t.TempDir(), "image.json")
@@ -70,8 +71,36 @@ func TestLoadConfigOCIImageAndAssembly(t *testing.T) {
 	if exCfg.EgressProxy == nil || len(exCfg.OCIImages) != 1 || exCfg.OCIImages[0].Manifest.SHA256 != digest {
 		t.Fatalf("OCI spec not assembled: %+v", exCfg)
 	}
+	if len(exCfg.OCIImages[0].Layers) != 1 || exCfg.OCIImages[0].Reference != "example" {
+		t.Fatalf("OCI layers/reference not assembled: %+v", exCfg.OCIImages[0])
+	}
 	if _, err := builder.NewExecutor(exCfg); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestLoadConfigOCIImageRejectsDuplicateAndOversize(t *testing.T) {
+	digest := strings.Repeat("a", 64)
+	valid := `{"manifest":{"url":"https://example.com/m","sha256":"` + digest + `"},"config":{"url":"https://example.com/c","sha256":"` + digest + `"},"layers":[{"url":"https://example.com/l","sha256":"` + digest + `"}]}`
+	cases := map[string]string{
+		"top duplicate":            strings.TrimSuffix(valid, "}") + `,"reference":"a","reference":"b"}`,
+		"array duplicate":          `{"manifest":{"url":"https://example.com/m","sha256":"` + digest + `"},"config":{"url":"https://example.com/c","sha256":"` + digest + `"},"layers":[{"url":"https://example.com/l","sha256":"` + digest + `","sha256":"` + digest + `"}]}`,
+		"oversize second document": valid + strings.Repeat(" ", 1<<20) + "{}",
+	}
+	for name, content := range cases {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "image.json")
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := loadConfig([]string{"-oci-image", path})
+			if err == nil {
+				t.Fatal("invalid OCI JSON was accepted")
+			}
+			if strings.Contains(err.Error(), "fixture-secret") {
+				t.Fatalf("error leaked fixture content: %v", err)
+			}
+		})
 	}
 }
 
