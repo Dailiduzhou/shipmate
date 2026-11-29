@@ -6,6 +6,8 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"hash"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -32,6 +34,47 @@ func newResponseCapture() *responseCapture {
 func (c *responseCapture) Header() http.Header         { return c.header }
 func (c *responseCapture) WriteHeader(status int)      { c.status = status }
 func (c *responseCapture) Write(p []byte) (int, error) { return c.body.Write(p) }
+
+// streamCapture 把代理响应流式写入 sink，不缓存完整 body。
+type streamCapture struct {
+	header http.Header
+	status int
+	sink   io.Writer
+}
+
+func newStreamCapture(sink io.Writer) *streamCapture {
+	return &streamCapture{header: make(http.Header), status: http.StatusOK, sink: sink}
+}
+func (c *streamCapture) Header() http.Header         { return c.header }
+func (c *streamCapture) WriteHeader(status int)      { c.status = status }
+func (c *streamCapture) Write(p []byte) (int, error) { return c.sink.Write(p) }
+
+// hashingSink 在流式写入的同时累积 sha256 与字节数；reset 丢弃 401
+// 挑战阶段已写入的内容后重新开始。
+type hashingSink struct {
+	w      io.Writer
+	hasher hash.Hash
+	size   int64
+}
+
+func newHashingSink(w io.Writer) *hashingSink {
+	return &hashingSink{w: w, hasher: sha256.New()}
+}
+func (s *hashingSink) Write(p []byte) (int, error) {
+	n, err := s.w.Write(p)
+	if err != nil {
+		return n, err
+	}
+	if _, err := s.hasher.Write(p); err != nil {
+		return n, err
+	}
+	s.size += int64(n)
+	return n, nil
+}
+func (s *hashingSink) reset() {
+	s.hasher = sha256.New()
+	s.size = 0
+}
 
 func (e *Executor) predownloadStage(j *job) error {
 	if len(e.cfg.Predownloads) == 0 && len(e.cfg.OCIImages) == 0 {
@@ -75,6 +118,88 @@ func doPreloadRequest(ctx context.Context, proxy *EgressProxy, artifact PreloadA
 	capture := newResponseCapture()
 	proxy.ServeHTTP(capture, req)
 	return capture, nil
+}
+
+// streamPreloadResponse 把代理响应体流式写入 sink，返回响应头与状态码。
+func streamPreloadResponse(ctx context.Context, proxy *EgressProxy, artifact PreloadArtifact, authorization string, sink io.Writer) (http.Header, int, error) {
+	if authorization != "" && !proxy.forwardAuth {
+		return nil, 0, fmt.Errorf("registry authorization is not enabled for sha256:%s", artifact.SHA256)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, artifact.URL, nil)
+	if err != nil {
+		return nil, 0, fmt.Errorf("predownload sha256:%s request creation failed", artifact.SHA256)
+	}
+	req.Header.Set("Authorization", authorization)
+	capture := newStreamCapture(sink)
+	proxy.ServeHTTP(capture, req)
+	return capture.header, capture.status, nil
+}
+
+// streamPreloadArtifactToFile 流式下载一个 Registry 对象，边写边校验
+// sha256 与期望 size，校验通过后以 0400 暂存到 dir 下临时文件并返回路径。
+// 401 挑战响应体在换取 token 前丢弃，避免污染落盘内容。
+func streamPreloadArtifactToFile(ctx context.Context, proxy *EgressProxy, artifact PreloadArtifact, expectedSize int64, dir string) (string, error) {
+	tmp, err := os.CreateTemp(dir, ".download-*")
+	if err != nil {
+		return "", err
+	}
+	name := tmp.Name()
+	kept := false
+	defer func() {
+		if !kept {
+			os.Remove(name)
+		}
+	}()
+	sink := newHashingSink(tmp)
+	header, status, err := streamPreloadResponse(ctx, proxy, artifact, "", sink)
+	if err != nil {
+		tmp.Close()
+		return "", err
+	}
+	if status == http.StatusUnauthorized {
+		challenge := header.Get("WWW-Authenticate")
+		token, err := fetchRegistryToken(ctx, proxy, challenge)
+		if err != nil {
+			tmp.Close()
+			return "", err
+		}
+		if err := tmp.Truncate(0); err != nil {
+			tmp.Close()
+			return "", err
+		}
+		if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+			tmp.Close()
+			return "", err
+		}
+		sink.reset()
+		_, status, err = streamPreloadResponse(ctx, proxy, artifact, "Bearer "+token, sink)
+		if err != nil {
+			tmp.Close()
+			return "", err
+		}
+	}
+	if status != http.StatusOK {
+		tmp.Close()
+		return "", fmt.Errorf("predownload sha256:%s returned HTTP %d", artifact.SHA256, status)
+	}
+	if sink.size != expectedSize {
+		tmp.Close()
+		return "", fmt.Errorf("predownload sha256:%s size mismatch: got %d want %d", artifact.SHA256, sink.size, expectedSize)
+	}
+	actual := fmt.Sprintf("%x", sink.hasher.Sum(nil))
+	if actual != artifact.SHA256 {
+		tmp.Close()
+		return "", fmt.Errorf("predownload digest mismatch for sha256:%s", artifact.SHA256)
+	}
+	if err := tmp.Chmod(0o400); err != nil {
+		tmp.Close()
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	kept = true
+	return name, nil
 }
 
 func fetchPreloadArtifact(ctx context.Context, proxy *EgressProxy, artifact PreloadArtifact) ([]byte, error) {

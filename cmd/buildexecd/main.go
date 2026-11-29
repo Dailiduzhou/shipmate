@@ -55,6 +55,7 @@ type config struct {
 	egressAllowedHosts     hostListFlag
 	egressMaxResponseBytes int64
 	predownloads           predownloadFlag
+	predownloadFiles       hostListFlag
 	ociImageFiles          hostListFlag
 	ociImages              []builder.OCIImageSpec
 }
@@ -84,7 +85,7 @@ func (c *config) fillDefaults() {
 	}
 	c.sandbox.fillDefaults()
 	if c.egressMaxResponseBytes <= 0 {
-		c.egressMaxResponseBytes = 32 << 20
+		c.egressMaxResponseBytes = 256 << 20
 	}
 }
 
@@ -138,8 +139,8 @@ func loadConfig(args []string) (config, error) {
 	fs.DurationVar(&cfg.sandbox.DefaultTTL, "sandbox-ttl", 4*time.Hour, "idle sandbox instance TTL")
 	fs.StringVar(&cfg.egressListen, "egress-listen", "", "loopback host:port for the restricted predownload proxy")
 	fs.Var(&cfg.egressAllowedHosts, "egress-allow-host", "allowed package source hostname (repeatable)")
-	fs.Int64Var(&cfg.egressMaxResponseBytes, "egress-max-response-bytes", 32<<20, "maximum proxied response size")
-	fs.Var(&cfg.predownloads, "predownload", "artifact URL@sha256:digest (repeatable)")
+	fs.Int64Var(&cfg.egressMaxResponseBytes, "egress-max-response-bytes", 256<<20, "maximum proxied response size")
+	fs.Var(&cfg.predownloadFiles, "predownload-file", "predownload JSON spec path (repeatable)")
 	fs.Var(&cfg.ociImageFiles, "oci-image", "OCI image JSON spec path (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return config{}, errors.New("invalid command line arguments")
@@ -171,6 +172,13 @@ func loadConfig(args []string) (config, error) {
 			return config{}, err
 		}
 		cfg.ociImages = append(cfg.ociImages, spec)
+	}
+	for _, path := range cfg.predownloadFiles {
+		artifacts, err := loadPredownloadFile(path)
+		if err != nil {
+			return config{}, err
+		}
+		cfg.predownloads = append(cfg.predownloads, artifacts...)
 	}
 	return cfg, nil
 }

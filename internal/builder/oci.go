@@ -173,8 +173,11 @@ func parseOCIManifest(data []byte) (ociManifestDocument, error) {
 	return out, nil
 }
 
-// WriteOCIImageLayout 先下载并核验全部对象，再写入标准 OCI Image Layout。
-// 该目录不是 BuildKit 的元数据数据库，后续导入必须显式执行。
+// WriteOCIImageLayout 下载并核验全部对象后写入标准 OCI Image Layout。
+// manifest 本体保留在内存做绑定校验；config 与 layers 流式落盘（边写边
+// 校验 sha256 与 manifest 声明的 size），全部通过后才原子写入布局目录，
+// 任何失败都不会留下半成品。该目录不是 BuildKit 的元数据数据库，后续
+// 导入必须显式执行。
 func WriteOCIImageLayout(ctx context.Context, dir string, spec OCIImageSpec, proxy *EgressProxy) error {
 	if proxy == nil {
 		return fmt.Errorf("%w: EgressProxy is required for OCI download", ErrInvalidSpec)
@@ -186,15 +189,11 @@ func WriteOCIImageLayout(ctx context.Context, dir string, spec OCIImageSpec, pro
 			return err
 		}
 	}
-	bodies := make(map[string][]byte, len(artifacts))
-	for _, artifact := range artifacts {
-		body, err := fetchRegistryArtifact(ctx, proxy, artifact)
-		if err != nil {
-			return err
-		}
-		bodies[artifact.SHA256] = body
+	manifestBody, err := fetchRegistryArtifact(ctx, proxy, spec.Manifest)
+	if err != nil {
+		return err
 	}
-	manifest, err := parseOCIManifest(bodies[spec.Manifest.SHA256])
+	manifest, err := parseOCIManifest(manifestBody)
 	if err != nil {
 		return fmt.Errorf("oci manifest sha256:%s is invalid: %w", spec.Manifest.SHA256, err)
 	}
@@ -212,17 +211,6 @@ func WriteOCIImageLayout(ctx context.Context, dir string, spec OCIImageSpec, pro
 			return fmt.Errorf("oci layer sha256:%s has unsupported mediaType", spec.Layers[i].SHA256)
 		}
 	}
-	if manifest.Config.Digest != "sha256:"+spec.Config.SHA256 ||
-		manifest.Config.Size != int64(len(bodies[spec.Config.SHA256])) {
-		return fmt.Errorf("oci config binding mismatch for sha256:%s", spec.Config.SHA256)
-	}
-	for i, layer := range manifest.Layers {
-		artifact := spec.Layers[i]
-		if layer.Digest != "sha256:"+artifact.SHA256 ||
-			layer.Size != int64(len(bodies[artifact.SHA256])) {
-			return fmt.Errorf("oci layer binding mismatch for sha256:%s", artifact.SHA256)
-		}
-	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
@@ -233,14 +221,50 @@ func WriteOCIImageLayout(ctx context.Context, dir string, spec OCIImageSpec, pro
 	if len(entries) != 0 {
 		return fmt.Errorf("%w: OCI layout directory must be empty", sandbox.ErrStateConflict)
 	}
-	for digest, body := range bodies {
-		blobDir := filepath.Join(dir, "blobs", "sha256")
-		if err := os.MkdirAll(blobDir, 0o700); err != nil {
+	blobs := []struct {
+		artifact PreloadArtifact
+		size     int64
+	}{
+		{spec.Config, manifest.Config.Size},
+	}
+	for i, layer := range manifest.Layers {
+		blobs = append(blobs, struct {
+			artifact PreloadArtifact
+			size     int64
+		}{spec.Layers[i], layer.Size})
+	}
+	staging, err := os.MkdirTemp("", "shipmate-oci-staging-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(staging)
+	staged := make([]string, 0, len(blobs))
+	for _, blob := range blobs {
+		path, err := streamPreloadArtifactToFile(ctx, proxy, blob.artifact, blob.size, staging)
+		if err != nil {
 			return err
 		}
-		if err := writePreloadArtifact(filepath.Join(blobDir, digest), body); err != nil {
+		staged = append(staged, path)
+	}
+	if manifest.Config.Digest != "sha256:"+spec.Config.SHA256 {
+		return fmt.Errorf("oci config binding mismatch for sha256:%s", spec.Config.SHA256)
+	}
+	for i, layer := range manifest.Layers {
+		if layer.Digest != "sha256:"+spec.Layers[i].SHA256 {
+			return fmt.Errorf("oci layer binding mismatch for sha256:%s", spec.Layers[i].SHA256)
+		}
+	}
+	blobDir := filepath.Join(dir, "blobs", "sha256")
+	if err := os.MkdirAll(blobDir, 0o700); err != nil {
+		return err
+	}
+	for i, blob := range blobs {
+		if err := os.Rename(staged[i], filepath.Join(blobDir, blob.artifact.SHA256)); err != nil {
 			return err
 		}
+	}
+	if err := writePreloadArtifact(filepath.Join(blobDir, spec.Manifest.SHA256), manifestBody); err != nil {
+		return err
 	}
 	if err := writePreloadArtifact(filepath.Join(dir, "oci-layout"),
 		[]byte("{\"imageLayoutVersion\":\"1.0.0\"}\n")); err != nil {
@@ -249,7 +273,7 @@ func WriteOCIImageLayout(ctx context.Context, dir string, spec OCIImageSpec, pro
 	manifestEntry := map[string]any{
 		"mediaType": manifest.MediaType,
 		"digest":    "sha256:" + spec.Manifest.SHA256,
-		"size":      len(bodies[spec.Manifest.SHA256]),
+		"size":      len(manifestBody),
 	}
 	if spec.Reference != "" {
 		manifestEntry["annotations"] = map[string]string{"org.opencontainers.image.ref.name": spec.Reference}
