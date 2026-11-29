@@ -175,9 +175,9 @@ func parseOCIManifest(data []byte) (ociManifestDocument, error) {
 
 // WriteOCIImageLayout 下载并核验全部对象后写入标准 OCI Image Layout。
 // manifest 本体保留在内存做绑定校验；config 与 layers 流式落盘（边写边
-// 校验 sha256 与 manifest 声明的 size），全部通过后才原子写入布局目录，
-// 任何失败都不会留下半成品。该目录不是 BuildKit 的元数据数据库，后续
-// 导入必须显式执行。
+// 校验 sha256 与 manifest 声明的 size），全部通过后才同设备 rename 写入
+// 布局目录。下载、校验或绑定失败时 staging 清理、布局目录零残留；该目录
+// 不是 BuildKit 的元数据数据库，后续导入必须显式执行。
 func WriteOCIImageLayout(ctx context.Context, dir string, spec OCIImageSpec, proxy *EgressProxy) error {
 	if proxy == nil {
 		return fmt.Errorf("%w: EgressProxy is required for OCI download", ErrInvalidSpec)
@@ -233,7 +233,7 @@ func WriteOCIImageLayout(ctx context.Context, dir string, spec OCIImageSpec, pro
 			size     int64
 		}{spec.Layers[i], layer.Size})
 	}
-	staging, err := os.MkdirTemp("", "shipmate-oci-staging-*")
+	staging, err := stagingDir(dir)
 	if err != nil {
 		return err
 	}
