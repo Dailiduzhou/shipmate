@@ -21,22 +21,6 @@ import (
 
 type predownloadFlag []builder.PreloadArtifact
 
-func (f *predownloadFlag) String() string { return fmt.Sprint(*f) }
-func (f *predownloadFlag) Set(value string) error {
-	const marker = "@sha256:"
-	idx := strings.LastIndex(value, marker)
-	if idx <= 0 || len(value[idx+len(marker):]) != 64 {
-		return errors.New("predownload must be URL@sha256:<64 hex>")
-	}
-	for _, c := range value[idx+len(marker):] {
-		if !strings.ContainsRune("0123456789abcdef", c) {
-			return errors.New("predownload digest must be lowercase hex")
-		}
-	}
-	*f = append(*f, builder.PreloadArtifact{URL: value[:idx], SHA256: value[idx+len(marker):]})
-	return nil
-}
-
 type hostListFlag []string
 
 func (f *hostListFlag) String() string { return strings.Join(*f, ",") }
@@ -86,6 +70,64 @@ type ociImageJSON struct {
 	Config    ociArtifactJSON   `json:"config"`
 	Layers    []ociArtifactJSON `json:"layers"`
 	Reference string            `json:"reference"`
+}
+
+// loadPredownloadFile 从 0600 JSON 文件读取预下载对象列表。URL 与摘要不
+// 经过 argv，避免 /proc/<pid>/cmdline 与 systemd unit 泄露临时凭据。
+func loadPredownloadFile(path string) ([]builder.PreloadArtifact, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("read predownload file %s: %w", path, err)
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, (1<<20)+1))
+	if err != nil {
+		return nil, fmt.Errorf("read predownload file %s", path)
+	}
+	if len(raw) > 1<<20 {
+		return nil, fmt.Errorf("predownload file %s exceeds 1 MiB", path)
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil, fmt.Errorf("parse predownload file %s", path)
+	}
+	var out []builder.PreloadArtifact
+	for _, item := range items {
+		obj, err := builder.DecodeExactObject(item, map[string]bool{"url": true, "sha256": true})
+		if err != nil {
+			return nil, fmt.Errorf("parse predownload file %s", path)
+		}
+		var artifact builder.PreloadArtifact
+		for _, field := range []struct {
+			name   string
+			target *string
+		}{{"url", &artifact.URL}, {"sha256", &artifact.SHA256}} {
+			rawField, err := builder.RequiredJSON(obj, field.name)
+			if err != nil {
+				return nil, fmt.Errorf("parse predownload file %s", path)
+			}
+			if err := json.Unmarshal(rawField, field.target); err != nil {
+				return nil, fmt.Errorf("parse predownload file %s", path)
+			}
+		}
+		if !isLowerHex64(artifact.SHA256) {
+			return nil, fmt.Errorf("predownload sha256 must be 64 lowercase hex")
+		}
+		out = append(out, artifact)
+	}
+	return out, nil
+}
+
+func isLowerHex64(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	for _, c := range value {
+		if !strings.ContainsRune("0123456789abcdef", c) {
+			return false
+		}
+	}
+	return true
 }
 
 func loadOCIImageSpec(path string) (builder.OCIImageSpec, error) {

@@ -84,7 +84,7 @@ func TestLoadConfigOCIImageAndAssembly(t *testing.T) {
 
 func TestLoadConfigOCIImageRejectsDuplicateAndOversize(t *testing.T) {
 	digest := strings.Repeat("a", 64)
-	valid := `{"manifest":{"url":"https://example.com/m","sha256":"` + digest + `"},"config":{"url":"https://example.com/c","sha256":"` + digest + `"},"layers":[{"url":"https://example.com/l","sha256":"` + digest + `"}]}`
+	valid := `{"manifest":{"url":"https://example.com/m?signature=fixture-secret","sha256":"` + digest + `"},"config":{"url":"https://example.com/c","sha256":"` + digest + `"},"layers":[{"url":"https://example.com/l","sha256":"` + digest + `"}]}`
 	cases := map[string]string{
 		"top duplicate":            strings.TrimSuffix(valid, "}") + `,"reference":"a","reference":"b"}`,
 		"array duplicate":          `{"manifest":{"url":"https://example.com/m","sha256":"` + digest + `"},"config":{"url":"https://example.com/c","sha256":"` + digest + `"},"layers":[{"url":"https://example.com/l","sha256":"` + digest + `","sha256":"` + digest + `"}]}`,
@@ -108,46 +108,55 @@ func TestLoadConfigOCIImageRejectsDuplicateAndOversize(t *testing.T) {
 }
 
 func TestLoadConfigPredownloadRejectsSecretWithoutLeak(t *testing.T) {
-	secret := "https://example.com/private/module?signature=fixture-secret@sha256:not-a-digest"
-	oldStderr := os.Stderr
-	r, w, err := os.Pipe()
-	if err != nil {
+	payload := []map[string]string{{
+		"url":    "https://example.com/private/module?signature=fixture-secret",
+		"sha256": strings.Repeat("x", 64),
+	}}
+	raw, _ := json.Marshal(payload)
+	path := filepath.Join(t.TempDir(), "predownload.json")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	os.Stderr = w
-	_, loadErr := loadConfig([]string{"-predownload", secret})
-	_ = w.Close()
-	os.Stderr = oldStderr
-	output, _ := io.ReadAll(r)
-	_ = r.Close()
+	_, loadErr := loadConfig([]string{"-predownload-file", path})
 	if loadErr == nil {
 		t.Fatal("invalid digest must fail config parsing")
 	}
-	if strings.Contains(loadErr.Error(), "fixture-secret") || strings.Contains(string(output), "fixture-secret") {
-		t.Fatalf("config error leaked secret: err=%q stderr=%q", loadErr, output)
-	}
-	if loadErr.Error() != "invalid command line arguments" {
-		t.Fatalf("unexpected sanitized error: %q", loadErr)
-	}
-	if len(output) != 0 {
-		t.Fatalf("flag package wrote usage or raw value: %q", output)
+	if strings.Contains(loadErr.Error(), "fixture-secret") {
+		t.Fatalf("config error leaked secret: %q", loadErr)
 	}
 }
 
 func TestLoadConfigPredownload(t *testing.T) {
 	digest := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	payload := []map[string]string{{
+		"url":    "https://example.com/mod",
+		"sha256": digest,
+	}}
+	raw, _ := json.Marshal(payload)
+	path := filepath.Join(t.TempDir(), "predownload.json")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	cfg, err := loadConfig([]string{
 		"-egress-listen", "127.0.0.1:0", "-egress-allow-host", "example.com",
-		"-predownload", "https://example.com/mod@sha256:" + digest,
+		"-predownload-file", path,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(cfg.predownloads) != 1 || cfg.predownloads[0].URL != "https://example.com/mod" || cfg.predownloads[0].SHA256 != digest {
-		t.Fatalf("predownload flag not wired: %+v", cfg.predownloads)
+		t.Fatalf("predownload file not wired: %+v", cfg.predownloads)
 	}
 	if err := cfg.validateEgress(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestLoadConfigRejectsPredownloadURLOnArgv(t *testing.T) {
+	digest := strings.Repeat("a", 64)
+	_, err := loadConfig([]string{"-predownload", "https://example.com/mod@sha256:" + digest})
+	if err == nil || err.Error() != "invalid command line arguments" {
+		t.Fatalf("URL predownload flag must not be accepted on argv: %v", err)
 	}
 }
 

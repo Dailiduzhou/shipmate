@@ -1,14 +1,13 @@
 package builder
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
-	"crypto/tls"
 	"encoding/json"
 	"fmt"
-	"net"
+	"io"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,6 +23,35 @@ type ociFixture struct {
 	baseURL   string
 }
 
+// stubRegistryResponse 以固定响应模拟上游 Registry，不监听任何端口。
+type stubRegistryResponse struct {
+	status int
+	body   []byte
+}
+
+type stubRegistryTransport struct {
+	responses map[string]stubRegistryResponse
+}
+
+func (s *stubRegistryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, ok := s.responses[req.URL.Path]
+	if !ok {
+		return &http.Response{
+			StatusCode: http.StatusNotFound,
+			Body:       io.NopCloser(bytes.NewReader(nil)),
+			Header:     make(http.Header),
+			Request:    req,
+		}, nil
+	}
+	return &http.Response{
+		StatusCode:    resp.status,
+		Body:          io.NopCloser(bytes.NewReader(resp.body)),
+		Header:        make(http.Header),
+		ContentLength: int64(len(resp.body)),
+		Request:       req,
+	}, nil
+}
+
 func newOCIFixture(t *testing.T) *ociFixture {
 	t.Helper()
 	contents := map[string][]byte{
@@ -37,38 +65,38 @@ func newOCIFixture(t *testing.T) *ociFixture {
 	f := &ociFixture{contents: contents, mediaType: "application/vnd.oci.image.manifest.v1+json"}
 	f.config = artifact("/config", contents["config"])
 	f.layers = []PreloadArtifact{artifact("/layer1", contents["layer1"]), artifact("/layer2", contents["layer2"])}
-	manifest := fmt.Sprintf(`{"schemaVersion":2,"mediaType":%q,"config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:%s","size":%d},"layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar","digest":"sha256:%s","size":%d},{"mediaType":"application/vnd.oci.image.layer.v1.tar","digest":"sha256:%s","size":%d}]}`,
-		f.mediaType, f.config.SHA256, len(contents["config"]), f.layers[0].SHA256, len(contents["layer1"]), f.layers[1].SHA256, len(contents["layer2"]))
-	f.manifest = artifact("/manifest", []byte(manifest))
-	f.contents["manifest"] = []byte(manifest)
+	f.renderManifest()
+	f.manifest = artifact("/manifest", contents["manifest"])
 	return f
 }
 
+// renderManifest 依据当前 contents 与 layers 重新生成 manifest 与摘要。
+func (f *ociFixture) renderManifest() {
+	manifest := fmt.Sprintf(`{"schemaVersion":2,"mediaType":%q,"config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:%s","size":%d},"layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar","digest":"sha256:%s","size":%d},{"mediaType":"application/vnd.oci.image.layer.v1.tar","digest":"sha256:%s","size":%d}]}`,
+		f.mediaType, f.config.SHA256, len(f.contents["config"]), f.layers[0].SHA256, len(f.contents["layer1"]), f.layers[1].SHA256, len(f.contents["layer2"]))
+	f.contents["manifest"] = []byte(manifest)
+	f.manifest.SHA256 = fmt.Sprintf("%x", sha256.Sum256(f.contents["manifest"]))
+}
+
 func (f *ociFixture) proxy(t *testing.T) *EgressProxy {
+	return f.proxyWithMax(t, 1<<20)
+}
+
+func (f *ociFixture) proxyWithMax(t *testing.T, max int64) *EgressProxy {
 	t.Helper()
-	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/private/fixture-secret" {
-			_, _ = w.Write(f.contents["layer2"])
-			return
-		}
-		for name, body := range f.contents {
-			if r.URL.Path == "/"+name {
-				_, _ = w.Write(body)
-				return
-			}
-		}
-		w.WriteHeader(http.StatusNotFound)
-	}))
-	t.Cleanup(upstream.Close)
-	transport := RestrictedTransport()
-	transport.DialContext = (&net.Dialer{}).DialContext
-	transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
-	f.baseURL = upstream.URL
-	f.manifest.URL = upstream.URL + "/manifest"
-	f.config.URL = upstream.URL + "/config"
-	f.layers[0].URL = upstream.URL + "/layer1"
-	f.layers[1].URL = upstream.URL + "/layer2"
-	p, err := NewEgressProxy(EgressProxyConfig{AllowedHosts: []string{"127.0.0.1"}, MaxResponseBytes: 1 << 20, Transport: transport})
+	transport := &stubRegistryTransport{responses: map[string]stubRegistryResponse{}}
+	for name, body := range f.contents {
+		transport.responses["/"+name] = stubRegistryResponse{status: http.StatusOK, body: body}
+	}
+	transport.responses["/private/fixture-secret"] = stubRegistryResponse{status: http.StatusOK, body: f.contents["layer2"]}
+	f.baseURL = "https://registry.example.com"
+	f.manifest.URL = f.baseURL + "/manifest"
+	f.config.URL = f.baseURL + "/config"
+	f.layers[0].URL = f.baseURL + "/layer1"
+	f.layers[1].URL = f.baseURL + "/layer2"
+	p, err := NewEgressProxy(EgressProxyConfig{
+		AllowedHosts: []string{"registry.example.com"}, MaxResponseBytes: max, Transport: transport,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,5 +247,52 @@ func TestWriteOCIImageLayoutRejectsManifestBinding(t *testing.T) {
 	entries, _ := os.ReadDir(dir)
 	if len(entries) != 0 {
 		t.Fatalf("invalid manifest produced layout files: %v", entries)
+	}
+}
+
+func TestWriteOCIImageLayoutStreamsLargeBlob(t *testing.T) {
+	f := newOCIFixture(t)
+	// 单层超过默认单响应上限 32MiB：流式落盘不应受全量内存缓存限制。
+	big := bytes.Repeat([]byte("a"), (33<<20)+1)
+	f.contents["layer1"] = big
+	f.layers[0].SHA256 = fmt.Sprintf("%x", sha256.Sum256(big))
+	f.renderManifest()
+	dir := t.TempDir()
+	if err := WriteOCIImageLayout(context.Background(), dir, OCIImageSpec{
+		Manifest: f.manifest, Config: f.config, Layers: f.layers, Reference: "example",
+	}, f.proxyWithMax(t, 64<<20)); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "blobs", "sha256", f.layers[0].SHA256)
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() != int64(len(big)) {
+		t.Fatalf("large blob size=%d want %d", info.Size(), len(big))
+	}
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprintf("%x", sha256.Sum256(body)) != f.layers[0].SHA256 {
+		t.Fatal("large blob has wrong digest")
+	}
+}
+
+func TestWriteOCIImageLayoutRejectsSizeMismatch(t *testing.T) {
+	f := newOCIFixture(t)
+	// manifest 声明的 layer1 size 大于实际内容：流式落盘必须拒绝并零残留。
+	marker := fmt.Sprintf(`"size":%d`, len(f.contents["layer1"]))
+	f.contents["manifest"] = []byte(strings.Replace(string(f.contents["manifest"]), marker, `"size":999999`, 1))
+	f.manifest.SHA256 = fmt.Sprintf("%x", sha256.Sum256(f.contents["manifest"]))
+	dir := t.TempDir()
+	err := WriteOCIImageLayout(context.Background(), dir, OCIImageSpec{Manifest: f.manifest, Config: f.config, Layers: f.layers}, f.proxy(t))
+	if err == nil || !strings.Contains(err.Error(), "size mismatch") {
+		t.Fatalf("size mismatch accepted: %v", err)
+	}
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != 0 {
+		t.Fatalf("size mismatch produced layout files: %v", entries)
 	}
 }
