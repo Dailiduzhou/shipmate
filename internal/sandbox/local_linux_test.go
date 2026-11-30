@@ -101,7 +101,7 @@ func TestPlatformIsolationAvailableNoPanic(t *testing.T) {
 	}()
 	// 单测进程为 test binary（无 __sbx-child 入口），probe 失败路径返回 error；
 	// 成功路径由真实 buildexecd 在验收环境覆盖。此处只断言不 panic。
-	_ = platformIsolationAvailable()
+	_ = platformIsolationAvailable("")
 }
 
 // sandboxEgressEnv 注入代理地址且回环保持直连（沙箱 netns 内无监听，外传仍失败）。

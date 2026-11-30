@@ -133,6 +133,16 @@ type BuildExecutor interface {
 - **部署前置**：宿主需对 `buildexecd` 二进制授予 `cap_net_admin` 文件能力
   （`setcap cap_net_admin=+ep`），否则配置受控出口后 exec 会 Fail-Closed 失败；
   veth 装配经 AF_NETLINK 原生消息完成，不依赖 iproute2 或新增运行时依赖。
+  沙箱/探测子进程 exec 的是守护端启动时写入 state 根的“无文件能力副本”
+  （`sbx-self`，新建文件无 security.capability xattr）：副本不含宿主作用域能力，
+  子进程能力仅来自 clone(CLONE_NEWUSER) 授予的自身 userns 能力（沙箱 netns 内
+  CAP_NET_ADMIN 仍持有）；守护进程另设 `PR_SET_NO_NEW_PRIVS`（fork 继承），阻止
+  沙箱经模板内 setuid/文件能力提权。
+  守护进程启动后需 `PR_SET_DUMPABLE=1` 复位 dumpable：exec 带文件能力二进制会把
+  进程标记为 SUID_DUMP_DISABLE，此时 Go 父进程 open 子进程 `/proc/<pid>/uid_map`
+  写映射会因 procfs dumpability 检查 EACCES（表现为 fork/exec permission denied），
+  复位后 userns 单映射 spawn 可用；core dump 受宿主 core_pattern 与专用非特权
+  账号约束。
 
 ---
 

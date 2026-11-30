@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -47,6 +48,52 @@ type childCfg struct {
 	EgressGateway   string     `json:"egress_gateway,omitempty"`
 }
 
+// noNewPrivsAttr 为 PR_SET_NO_NEW_PRIVS（linux 稳定 ABI，Go syscall 未导出）。
+const (
+	noNewPrivsAttr  = 38
+	prSetDumpable   = 4
+	dumpableDefault = 0
+	dumpableEnabled = 1
+)
+
+var (
+	noNewPrivsOnce sync.Once
+	noNewPrivsErr  error
+	dumpableOnce   sync.Once
+	dumpableErr    error
+)
+
+// ensureNoNewPrivs 在父进程侧设置 no_new_privs：fork 出的沙箱/探测子进程继承该
+// 属性，exec 模板内的 setuid/文件能力二进制时不会提权（沙箱内零特权增益）；
+// 子进程能力仅来自 clone(CLONE_NEWUSER) 授予的自身 userns 能力（沙箱 netns 内
+// 地址/路由配置所需 CAP_NET_ADMIN 仍持有，作用域仅限沙箱）。
+func ensureNoNewPrivs() error {
+	noNewPrivsOnce.Do(func() {
+		_, _, errno := syscall.RawSyscall6(syscall.SYS_PRCTL, noNewPrivsAttr, 1, 0, 0, 0, 0)
+		if errno != 0 {
+			noNewPrivsErr = errno
+		}
+	})
+	return noNewPrivsErr
+}
+
+// ensureDumpable 恢复进程 dumpable 状态（PR_SET_DUMPABLE=1）：exec 带文件能力
+// （cap_net_admin=ep）的二进制会把进程标记为 SUID_DUMP_DISABLE（同 setuid 二进制），
+// 此时 Go 的 forkAndExecInChild 由父进程 open 子进程 /proc/<pid>/uid_map 写映射，
+// procfs 的 ptrace/dumpability 检查直接 EACCES（表现为 "fork/exec ...: permission
+// denied"）；复位后父进程可正常写 uid_map/gid_map。进程级属性、一次性设置。
+// 权衡说明：daemon 因此允许 core dump（受宿主 core_pattern 与专用非特权账号约束），
+// 换取 userns 单映射 spawn 可用；沙箱子进程的能力仍仅来自自身 userns。
+func ensureDumpable() error {
+	dumpableOnce.Do(func() {
+		_, _, errno := syscall.RawSyscall6(syscall.SYS_PRCTL, prSetDumpable, dumpableEnabled, 0, 0, 0, 0)
+		if errno != 0 {
+			dumpableErr = errno
+		}
+	})
+	return dumpableErr
+}
+
 // ---- 内核能力探测 ----
 
 var isolationProbeOnce atomic.Value
@@ -54,7 +101,7 @@ var isolationProbeOnce atomic.Value
 // platformIsolationAvailable 实测本机内核是否支持受控隔离原语
 // （非特权 user namespace + uid_map + tmpfs + chroot）。结论进程内缓存；
 // 不支持即 ErrUnsupportedPlatform（Fail-Closed，绝不降级明跑）。
-func platformIsolationAvailable() error {
+func platformIsolationAvailable(childBin string) error {
 	if runtime.GOOS != "linux" {
 		return fmt.Errorf("%w: local backend requires linux", ErrUnsupportedPlatform)
 	}
@@ -64,7 +111,7 @@ func platformIsolationAvailable() error {
 		}
 		return nil
 	}
-	err := probeIsolationKernel()
+	err := probeIsolationKernel(childBin)
 	if err != nil {
 		isolationProbeOnce.Store(err)
 	} else {
@@ -74,10 +121,14 @@ func platformIsolationAvailable() error {
 	return err
 }
 
-func probeIsolationKernel() error {
-	self, err := os.Executable()
-	if err != nil {
-		return fmt.Errorf("resolve executable: %w", err)
+func probeIsolationKernel(childBin string) error {
+	self := childBin
+	if self == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			return fmt.Errorf("resolve executable: %w", err)
+		}
+		self = exe
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -97,6 +148,12 @@ func probeIsolationKernel() error {
 		GidMappings:                []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}},
 		GidMappingsEnableSetgroups: false,
 	}
+	if err := ensureNoNewPrivs(); err != nil {
+		return fmt.Errorf("%w: probe no_new_privs: %v", ErrUnsupportedPlatform, err)
+	}
+	if err := ensureDumpable(); err != nil {
+		return fmt.Errorf("%w: probe dumpable: %v", ErrUnsupportedPlatform, err)
+	}
 	res, err := RunCaptured(ctx, cmd, ExecBudget{WallClock: 10 * time.Second, OutputCapBytes: 16 * 1024})
 	if err != nil {
 		return fmt.Errorf("%w: probe exec: %v", ErrUnsupportedPlatform, err)
@@ -114,9 +171,13 @@ func runSandboxChild(ctx context.Context, in *localInstance, argv []string, budg
 	if budget.WallClock <= 0 {
 		budget = DefaultExecBudget()
 	}
-	self, err := os.Executable()
-	if err != nil {
-		return ExecResult{}, err
+	self := in.prov.cfg.ChildBinary
+	if self == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			return ExecResult{}, err
+		}
+		self = exe
 	}
 	env, err := BuildSandboxEnv("/tmp", in.env)
 	if err != nil {
@@ -167,6 +228,12 @@ func runSandboxChild(ctx context.Context, in *localInstance, argv []string, budg
 		UidMappings:                []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
 		GidMappings:                []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}},
 		GidMappingsEnableSetgroups: false,
+	}
+	if err := ensureNoNewPrivs(); err != nil {
+		return ExecResult{}, fmt.Errorf("sandbox no_new_privs: %w", err)
+	}
+	if err := ensureDumpable(); err != nil {
+		return ExecResult{}, fmt.Errorf("sandbox dumpable: %w", err)
 	}
 
 	// egress 同步管道：父进程把 peer 移入子 netns 后写 1 字节，子进程读到才
@@ -482,9 +549,10 @@ func childSetupFail(err error, code int) int {
 	return code
 }
 
-// RunChildMode 为 `buildexecd __sbx-child <cfg|__probe__>` 的进程体：
-// 锁定 OS 线程 → unshare(NEWUSER|NEWNS|NEWNET|NEWIPC|NEWUTS) → uid/gid 映射 →
-// 挂载装配 → chroot → rlimits → execve(目标)。
+// RunChildMode 为 `buildexecd __sbx-child <cfg|__probe__>` 的进程体：命名空间与
+// uid/gid 映射由父进程 clone(Cloneflags+UidMappings) 建立，本进程锁定 OS 线程后
+// 只做挂载装配（含受控出口配置）→ chroot → rlimits → execve(目标)，不再二次
+// unshare（子进程内 unshare 在多线程 Go runtime 下恒 EINVAL）。
 // 任一环节失败向 stderr 打 SBXSETUPFAIL 并以 66..70 退出码返回。
 func RunChildMode(cfgPath string) int {
 	if cfgPath == "__probe__" {

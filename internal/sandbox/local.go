@@ -34,6 +34,13 @@ const (
 type LocalProviderConfig struct {
 	RootDir   string
 	Templates map[string][]string // 模板名 → 只读系统挂载源列表（宿主内必须存在）
+	// ChildBinary 为隔离/探测子进程实际 exec 的二进制路径：必须是守护端自身
+	// 的“无文件能力副本”（部署端写入 state 目录）。带宿主文件能力
+	// （cap_net_admin=ep）且属主为宿主 root 的原二进制，在子 userns 内 exec
+	// 会因 get_vfs_caps_from_disk 属主校验直接 EPERM；副本不含
+	// security.capability xattr，子进程能力仅来自 clone(CLONE_NEWUSER) 授予的
+	// 自身 userns 能力。为空时回退 os.Executable()（无文件能力的部署形态）。
+	ChildBinary string
 	// EgressHandler 非 nil 时，每次 exec 为隔离进程建立到受控出口的单点 veth
 	// 链路（宿主侧 egress 网关 + 白名单代理），并注入 HTTP_PROXY/HTTPS_PROXY/
 	// ALL_PROXY；nil 时保持纯空 netns（默认全断，Fail-Closed）。注入变量由守护
@@ -176,7 +183,7 @@ func (p *LocalProvider) Create(ctx context.Context, spec SandboxSpec) (Instance,
 	if _, err := BuildSandboxEnv("/tmp", spec.Env); err != nil {
 		return nil, err
 	}
-	if err := platformIsolationAvailable(); err != nil {
+	if err := platformIsolationAvailable(p.cfg.ChildBinary); err != nil {
 		return nil, err
 	}
 
