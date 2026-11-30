@@ -115,6 +115,25 @@ type BuildExecutor interface {
 - **受信预设**：镜像摘要、迁移树哈希/目标版本、容器参数与配置模板全部由启动参数给定；模型与请求体无法覆盖。
 - **沙箱配置参数**：`-sandbox-backend`（本构建仅允许 `local`）、`-sandbox-root`（必填，实例与工作区根）、`-sandbox-template name=src1,src2`（可重复，只读系统挂载白名单）、`-sandbox-max-instances`、`-sandbox-ttl`；模板源必须为宿主绝对路径且存在，缺项即启动失败。
 
+### 沙箱执行期受控出口（SEC05/SEC07 白名单正向对照）
+
+- **默认全断**：未配置 `-egress-allow-host` 时，沙箱 exec 为纯空网络命名空间
+  （仅 lo），任何出站/私网/元数据访问一律不可达（Fail-Closed）。
+- **配置受控出口后**：每次 exec 由宿主侧建立一对 veth（宿主端 `10.77.x.1/30`
+  承载 egress 网关与白名单代理监听，peer 移入子网络命名空间配 `10.77.x.2/30`），
+  沙箱内 `lo` up、默认路由唯一下一跳即宿主 egress 网关，并对
+  `169.254.0.0/16`、`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、
+  `100.64.0.0/10` 加黑洞路由（绕过代理也无法到达）；沙箱无 DNS/公网路由，
+  仅能经代理访问白名单源。exec 环境注入 `HTTP_PROXY/HTTPS_PROXY/ALL_PROXY`
+  （指向宿主 egress 网关）与 `NO_PROXY=localhost,127.0.0.1`；注入变量由守护端
+  控制面生成、不经请求体，请求携带的代理键仍被 envpolicy 拒绝。
+- **代理边界**：复用 `internal/builder.EgressProxy`（白名单 GET/HEAD +
+  CONNECT 隧道，拨号层 `DenyDialControl` 阻断私网/回环/链路本地/云元数据，
+  防 DNS 重绑定）；veth 与代理随 exec 创建、随 exec 结束删除，销毁沙箱不残留。
+- **部署前置**：宿主需对 `buildexecd` 二进制授予 `cap_net_admin` 文件能力
+  （`setcap cap_net_admin=+ep`），否则配置受控出口后 exec 会 Fail-Closed 失败；
+  veth 装配经 AF_NETLINK 原生消息完成，不依赖 iproute2 或新增运行时依赖。
+
 ---
 
 ## 六、模块必测验收项

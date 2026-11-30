@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,12 +32,18 @@ const (
 //	  sandboxes/<inst-id>/run-<pid>.run    在跑 exec 心跳（崩溃遗留进程核杀依据）
 //	  snapshots/                           SnapshotStore（由构造方注入）
 type LocalProviderConfig struct {
-	RootDir           string
-	Templates         map[string][]string // 模板名 → 只读系统挂载源列表（宿主内必须存在）
-	MaxInstances      int                 // 并行实例上限，超出立即拒绝
-	MaxFileWriteBytes int64               // WriteFile 单次上限
-	MaxFileReadBytes  int64               // ReadFile 单次上限
-	DefaultTTL        time.Duration       // 实例空闲回收窗口
+	RootDir   string
+	Templates map[string][]string // 模板名 → 只读系统挂载源列表（宿主内必须存在）
+	// EgressHandler 非 nil 时，每次 exec 为隔离进程建立到受控出口的单点 veth
+	// 链路（宿主侧 egress 网关 + 白名单代理），并注入 HTTP_PROXY/HTTPS_PROXY/
+	// ALL_PROXY；nil 时保持纯空 netns（默认全断，Fail-Closed）。注入变量由守护
+	// 端控制面生成，不经请求体，不受 envpolicy 请求键白名单约束（请求携带的
+	// 代理键仍一律拒绝）。
+	EgressHandler     http.Handler
+	MaxInstances      int           // 并行实例上限，超出立即拒绝
+	MaxFileWriteBytes int64         // WriteFile 单次上限
+	MaxFileReadBytes  int64         // ReadFile 单次上限
+	DefaultTTL        time.Duration // 实例空闲回收窗口
 	SnapshotLimits    ArchiveLimits
 }
 

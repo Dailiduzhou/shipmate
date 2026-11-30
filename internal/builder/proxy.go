@@ -3,6 +3,7 @@ package builder
 import (
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -84,6 +85,13 @@ func (p *EgressProxy) ForwardAuthorizationEnabled() bool { return p.forwardAuth 
 func (p *EgressProxy) FollowRedirectsEnabled() bool      { return p.followRedirects }
 
 func (p *EgressProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// CONNECT 仅用于沙箱 shell 经代理访问白名单 HTTPS 源的标准形态
+	// （curl 对 https:// 目标走 CONNECT 隧道）；宿主侧完成白名单校验与拨号
+	// （DenyDialControl 仍阻断私网/回环/链路本地/云元数据），沙箱内无 DNS。
+	if r.Method == http.MethodConnect {
+		p.serveConnect(w, r)
+		return
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "ERR_EGRESS_METHOD", http.StatusMethodNotAllowed)
 		return
@@ -136,6 +144,65 @@ func (p *EgressProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		_, _ = w.Write(body)
 	}
+}
+
+// serveConnect 实现白名单 CONNECT 隧道：仅允许目标主机名在 allowlist 内、
+// 无 userinfo 且端口明确的请求；上游拨号必须携带端口，因此非 443 端口也会
+// 被显式要求（由请求 authority 给出）。隧道字节流双向透传，不解析内容。
+func (p *EgressProxy) serveConnect(w http.ResponseWriter, r *http.Request) {
+	authority := r.URL.Host
+	if authority == "" {
+		authority = r.Host
+	}
+	host, port, err := net.SplitHostPort(authority)
+	if err != nil || host == "" || port == "" || r.URL.User != nil {
+		http.Error(w, "ERR_EGRESS_DENIED", http.StatusForbidden)
+		return
+	}
+	if _, ok := p.allowed[strings.ToLower(host)]; !ok {
+		http.Error(w, "ERR_EGRESS_DENIED", http.StatusForbidden)
+		return
+	}
+	transport, ok := p.client.Transport.(*http.Transport)
+	if !ok {
+		http.Error(w, "ERR_EGRESS_UPSTREAM", http.StatusBadGateway)
+		return
+	}
+	upstream, err := transport.DialContext(r.Context(), "tcp", net.JoinHostPort(host, port))
+	if err != nil {
+		http.Error(w, "ERR_EGRESS_UPSTREAM", http.StatusBadGateway)
+		return
+	}
+	hijacker, ok := w.(http.Hijacker)
+	if !ok {
+		_ = upstream.Close()
+		http.Error(w, "ERR_EGRESS_UPSTREAM", http.StatusInternalServerError)
+		return
+	}
+	client, _, err := hijacker.Hijack()
+	if err != nil {
+		_ = upstream.Close()
+		http.Error(w, "ERR_EGRESS_UPSTREAM", http.StatusBadGateway)
+		return
+	}
+	defer client.Close()
+	defer upstream.Close()
+	if _, err := client.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n")); err != nil {
+		return
+	}
+	done := make(chan struct{}, 2)
+	go func() {
+		defer func() { done <- struct{}{} }()
+		_, _ = io.Copy(client, upstream)
+		_ = client.Close()
+	}()
+	go func() {
+		defer func() { done <- struct{}{} }()
+		_, _ = io.Copy(upstream, client)
+		_ = upstream.Close()
+	}()
+	<-done
+	<-done
 }
 
 func copyEndToEndHeaders(dst, src http.Header) {
