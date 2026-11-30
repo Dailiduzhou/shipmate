@@ -80,6 +80,13 @@ func loadPredownloadFile(path string) ([]builder.PreloadArtifact, error) {
 		return nil, fmt.Errorf("read predownload file %s: %w", path, err)
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat predownload file %s: %w", path, err)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("predownload file %s must be 0600 (actual mode %04o)", path, info.Mode().Perm())
+	}
 	raw, err := io.ReadAll(io.LimitReader(f, (1<<20)+1))
 	if err != nil {
 		return nil, fmt.Errorf("read predownload file %s", path)

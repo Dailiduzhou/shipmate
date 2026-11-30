@@ -139,7 +139,8 @@ func loadConfig(args []string) (config, error) {
 	fs.DurationVar(&cfg.sandbox.DefaultTTL, "sandbox-ttl", 4*time.Hour, "idle sandbox instance TTL")
 	fs.StringVar(&cfg.egressListen, "egress-listen", "", "loopback host:port for the restricted predownload proxy")
 	fs.Var(&cfg.egressAllowedHosts, "egress-allow-host", "allowed package source hostname (repeatable)")
-	fs.Int64Var(&cfg.egressMaxResponseBytes, "egress-max-response-bytes", 256<<20, "maximum proxied response size")
+	// 宿主内存仅 ~1.9G，256MiB 单响应风险过大；64MiB 为受限内存宿主默认。
+	fs.Int64Var(&cfg.egressMaxResponseBytes, "egress-max-response-bytes", 64<<20, "maximum proxied response size")
 	fs.Var(&cfg.predownloadFiles, "predownload-file", "predownload JSON spec path (repeatable)")
 	fs.Var(&cfg.ociImageFiles, "oci-image", "OCI image JSON spec path (repeatable)")
 	if err := fs.Parse(args); err != nil {
