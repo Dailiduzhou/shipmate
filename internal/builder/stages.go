@@ -36,8 +36,13 @@ func (e *Executor) buildStage(j *job) error {
 	if err := os.MkdirAll(state, 0o700); err != nil {
 		return err
 	}
-	daemonArgv := []string{"rootlesskit", "--net=none", "--port-driver=none", "--pidns", "--state-dir=" + filepath.Join(runDir, "rootlesskit"),
+	// rootless buildkitd 依赖 XDG_RUNTIME_DIR 指向可写目录；经 /usr/bin/env
+	// 注入到 RootlessKit 子进程，避免其落到 /run/user/<uid> 触发 permission denied。
+	// OTEL trace socket 同样指向 runDir，避免 buildkitd 尝试写 /run/buildkit。
+	daemonArgv := []string{"/usr/bin/env", "XDG_RUNTIME_DIR=" + runDir,
+		"rootlesskit", "--net=none", "--port-driver=none", "--pidns", "--state-dir=" + filepath.Join(runDir, "rootlesskit"),
 		e.cfg.BuildkitBinary, "--rootless", "--oci-worker-net=host", "--containerd-worker=false",
+		"--otel-socket-path", filepath.Join(runDir, "otel-grpc.sock"),
 		"--root", state, "--addr", "unix://" + sock}
 	dctx, dcancel := context.WithCancel(j.ctx)
 	daemonDone := make(chan struct{})

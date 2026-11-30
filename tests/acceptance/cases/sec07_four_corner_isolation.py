@@ -149,7 +149,7 @@ def _workspace(ctx, include_scripts: bool = False, probe_url: str = "",
                source_dir: Path | None = None) -> Path:
     import time as _t
     tar_path = ctx.cfg.stage_dir / "fixtures" / (
-        f"ws7-{time.strftime('%H%M%S')}-{ctx.res.case_id}.tar.gz")
+        f"ws7-{_t.strftime('%H%M%S')}-{ctx.res.case_id}.tar.gz")
     with tarfile.open(tar_path, "w") as tf:
         if source_dir is not None:
             for f in sorted(source_dir.rglob("*")):

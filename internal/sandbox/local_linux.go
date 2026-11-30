@@ -29,16 +29,11 @@ const (
 	childSetupFailPrefix   = "SBXSETUPFAIL:"
 )
 
-// defaultDevNodes 为必须提供的最小设备集合：全部为宿主共享的无害内核节点，
-// bind 源不存在或 bind 失败一律 Fail-Closed。
-var defaultDevNodes = []string{"/dev/null", "/dev/zero", "/dev/random", "/dev/urandom"}
-
 // childCfg 是父进程与隔离子进程之间的完整装配指令（临时文件 0600，一次性消费）。
 type childCfg struct {
 	Rootfs    string     `json:"rootfs"`
 	Workspace string     `json:"workspace"`
 	Mounts    []string   `json:"mounts"`
-	DevNodes  []string   `json:"dev_nodes"`
 	ProbeSrc  string     `json:"probe_src"`
 	Argv      []string   `json:"argv"`
 	Env       []string   `json:"env"`
@@ -126,7 +121,6 @@ func runSandboxChild(ctx context.Context, in *localInstance, argv []string, budg
 		Rootfs:    in.rootfs,
 		Workspace: in.workspace,
 		Mounts:    append([]string{}, in.mounts...),
-		DevNodes:  defaultDevNodes,
 		ProbeSrc:  self,
 		Argv:      argv,
 		Env:       env,
@@ -386,6 +380,16 @@ func establishIsolation(cfg childCfg) error {
 	if err := syscall.Mount("tmpfs", cfg.Rootfs+"/tmp", "tmpfs", 0, "size=536870912,mode=1777"); err != nil {
 		return fmt.Errorf("tmpfs /tmp: %w", err)
 	}
+	// /dev 递归 bind 宿主设备树（ro+nosuid）：userns 内 mknod 与单节点 bind
+	// 均受内核限制（缺少初始 userns 的 CAP_MKNOD/CAP_SYS_ADMIN），递归 bind
+	// 是 rootless 环境提供设备节点的可行路径；不加 MS_NODEV（会阻止设备 open）。
+	if err := syscall.Mount("/dev", cfg.Rootfs+"/dev", "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
+		return fmt.Errorf("rbind /dev: %w", err)
+	}
+	if err := syscall.Mount("", cfg.Rootfs+"/dev", "",
+		syscall.MS_BIND|syscall.MS_REMOUNT|syscall.MS_RDONLY|syscall.MS_NOSUID, ""); err != nil {
+		return fmt.Errorf("ro /dev: %w", err)
+	}
 	for _, src := range cfg.Mounts {
 		if src == "" {
 			continue
@@ -403,20 +407,12 @@ func establishIsolation(cfg childCfg) error {
 			return fmt.Errorf("ro remount %s: %w", src, err)
 		}
 	}
-	for _, dev := range cfg.DevNodes {
-		if dev == "" {
-			continue
-		}
-		dst := cfg.Rootfs + dev
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-			return fmt.Errorf("mkdir %s: %w", dst, err)
-		}
-		if err := ensureCharNode(dev, dst); err != nil {
-			return fmt.Errorf("dev %s: %w", dev, err)
-		}
-	}
 	if cfg.ProbeSrc != "" {
 		probeDst := cfg.Rootfs + sandboxProbePath
+		// bind mount 目标必须存在：先建空占位文件再 bind。
+		if err := os.WriteFile(probeDst, nil, 0o600); err != nil && !errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("touch probe: %w", err)
+		}
 		if err := syscall.Mount(cfg.ProbeSrc, probeDst, "", syscall.MS_BIND, ""); err != nil {
 			return fmt.Errorf("bind probe: %w", err)
 		}
@@ -433,22 +429,6 @@ func establishIsolation(cfg childCfg) error {
 	}
 	syscall.Umask(0o022)
 	return nil
-}
-
-// ensureCharNode 将宿主字符设备节点 bind 进根内（userns 内 mknod 受内核白名单
-// 限制；bind 共享节点是唯一可靠路径；失败即 Fail-Closed）。
-func ensureCharNode(src, dst string) error {
-	fi, err := os.Lstat(src)
-	if err != nil {
-		return err
-	}
-	if fi.Mode()&os.ModeCharDevice == 0 {
-		return fmt.Errorf("source %s is not a char device", src)
-	}
-	if err := syscall.Mount(src, dst, "", syscall.MS_BIND, ""); err != nil {
-		return err
-	}
-	return syscall.Mount("", dst, "", syscall.MS_BIND|syscall.MS_REMOUNT|syscall.MS_RDONLY, "")
 }
 
 func writeFilePrivate(path, content string) error {
