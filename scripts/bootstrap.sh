@@ -69,6 +69,10 @@ DB_VOLUME=${DB_VOLUME:-student-app-dbdata}
 DB_NAME=${DB_NAME:-student_app}
 PG_IMAGE_DEFAULT='docker.io/library/postgres:16@sha256:07abc3f43c9395b0bdbbab36bc25ddb0e8d83cd4fcafb5fb7d6abe14ff156dd8'
 PG_IMAGE=${PG_IMAGE:-$PG_IMAGE_DEFAULT}
+# 出网代理（宿主无法直连 GitHub 时设置；写入 deployer 环境，自动附加 NO_PROXY）
+EGRESS_PROXY=${SHIPMATE_EGRESS_PROXY:-}
+# 备份异地目标（rclone 远端或本地绝对路径）；为空时备份 Fail-Closed 告警
+BACKUP_REMOTE=${SHIPMATE_BACKUP_REMOTE:-}
 DOCKER_MIRRORS=${DOCKER_MIRRORS:-"https://docker.m.daocloud.io https://docker.1ms.run"}
 
 CHANGES=0        # 正式执行时的真实变更数（幂等收敛时为 0）
@@ -533,6 +537,126 @@ EOF
       chmod 0644 "$ETC_DIR/backup.env"
       mark_change "写入 $ETC_DIR/backup.env 脚手架"
       sm_warn "backup.env 未配置：定时备份将在管理员填充前显式失败并告警（Fail-Closed）"
+    fi
+  fi
+
+  # backup.env 自动补全：给定 BACKUP_REMOTE 且本机有 age-keygen 时生成收件密钥，
+  # 避免"脚手架留空 → 备份永远 Fail-Closed"需要人工逐项填充。
+  if [[ -f $ETC_DIR/backup.env ]]; then
+    if [[ -n $BACKUP_REMOTE ]] && ! grep -q "^BACKUP_REMOTE=..*" "$ETC_DIR/backup.env"; then
+      if [[ $DRY_RUN == 1 ]]; then
+        plan "备份远端写入 $ETC_DIR/backup.env：BACKUP_REMOTE=$BACKUP_REMOTE"
+      else
+        sed -i "s|^BACKUP_REMOTE=.*|BACKUP_REMOTE=$BACKUP_REMOTE|" "$ETC_DIR/backup.env"
+        mark_change "backup.env 设置 BACKUP_REMOTE"
+      fi
+    fi
+    if ! grep -q "^BACKUP_AGE_RECIPIENT=age1" "$ETC_DIR/backup.env" 2>/dev/null; then
+      if command -v age-keygen >/dev/null 2>&1; then
+        if [[ $DRY_RUN == 1 ]]; then
+          plan "生成 age 备份密钥对并写入 BACKUP_AGE_RECIPIENT"
+        else
+          local agekey=$SECRETS_DIR/backup_age.key
+          if [[ ! -s $agekey ]]; then
+            age-keygen -o "$agekey" >/dev/null 2>&1 || sm_fatal 1 "age-keygen 生成失败"
+            chmod 0400 "$agekey"; chown root:root "$agekey"
+            mark_change "生成 age 备份密钥 $agekey"
+          fi
+          local recip
+          recip=$(age-keygen -y "$agekey" 2>/dev/null)
+          if [[ $recip == age1* ]]; then
+            sed -i "s|^BACKUP_AGE_RECIPIENT=.*|BACKUP_AGE_RECIPIENT=$recip|" "$ETC_DIR/backup.env"
+            mark_change "backup.env 设置 BACKUP_AGE_RECIPIENT"
+          else
+            sm_warn "age 公钥解析失败，BACKUP_AGE_RECIPIENT 保持未配置"
+          fi
+        fi
+      else
+        sm_warn "未安装 age-keygen：BACKUP_AGE_RECIPIENT 需人工配置（apt install age）"
+      fi
+    fi
+  fi
+
+  # Deployer 环境文件：把宿主路径与可选出网代理固化下来，避免逐机手工 export。
+  if [[ ! -f $ETC_DIR/deployer.env ]]; then
+    if [[ $DRY_RUN == 1 ]]; then
+      plan "写入 $ETC_DIR/deployer.env（宿主路径 + 可选 EGRESS_PROXY）"
+    else
+      {
+        printf 'STUDENT_DEPLOYER_STATE_DIR=%s\n' "$STATE_DIR"
+        printf 'STUDENT_DEPLOYER_LOCK_FILE=%s/deployer.lock\n' "$STATE_DIR"
+        printf 'STUDENT_DEPLOYER_HOST_POLICY=%s/host-policy.json\n' "$ETC_DIR"
+        printf 'STUDENT_DEPLOYER_PROFILE_CONF=%s/profile.conf\n' "$ETC_DIR"
+        printf 'STUDENT_DEPLOYER_CONFIG_DIR=%s/config\n' "$ETC_DIR"
+        printf 'STUDENT_DEPLOYER_CADDYFILE=%s/config/Caddyfile\n' "$ETC_DIR"
+        printf 'STUDENT_DEPLOYER_TEMPLATE_DIR=%s/templates\n' "$OPT_DIR"
+        printf 'STUDENT_DEPLOYER_CADDY_BIN=/usr/bin/caddy\n'
+        printf 'STUDENT_DEPLOYER_DOCKER_BIN=/usr/bin/docker\n'
+        printf 'STUDENT_DEPLOYER_BACKUP_SCRIPT=%s/backup-db.sh\n' "$SCRIPTS_INSTALL_DIR"
+        if [[ -n $EGRESS_PROXY ]]; then
+          printf 'HTTP_PROXY=%s\nHTTPS_PROXY=%s\n' "$EGRESS_PROXY" "$EGRESS_PROXY"
+          printf 'NO_PROXY=127.0.0.1,localhost,::1\n'
+        fi
+      } > "$ETC_DIR/deployer.env"
+      chmod 0600 "$ETC_DIR/deployer.env"
+      mark_change "写入 $ETC_DIR/deployer.env"
+    fi
+  else
+    # 已存在时只补齐代理项，保持既有的 token 等敏感行不动
+    if [[ -n $EGRESS_PROXY ]] && ! grep -q '^HTTPS_PROXY=' "$ETC_DIR/deployer.env"; then
+      if [[ $DRY_RUN == 1 ]]; then
+        plan "deployer.env 追加 EGRESS_PROXY 与 NO_PROXY"
+      else
+        {
+          printf 'HTTP_PROXY=%s\nHTTPS_PROXY=%s\n' "$EGRESS_PROXY" "$EGRESS_PROXY"
+          printf 'NO_PROXY=127.0.0.1,localhost,::1\n'
+        } >> "$ETC_DIR/deployer.env"
+        mark_change "deployer.env 追加代理配置"
+      fi
+    fi
+  fi
+
+  # 配置修订模板：内容固定为非敏感 DB 连接字段；各 config_revision 由管理员复制为
+  # <revision>.yaml 并 0444（容器以 10001 运行，0400 root 会读不到）。
+  if [[ ! -f $ETC_DIR/config/config-revision.example.yaml ]]; then
+    if [[ $DRY_RUN == 1 ]]; then
+      plan "写入 $ETC_DIR/config/config-revision.example.yaml"
+    else
+      cat > "$ETC_DIR/config/config-revision.example.yaml" <<'YAML'
+# student-app 非敏感配置模板（严格解析：未知字段立即失败）
+# 用法：为每个 host-policy.allowed_config_revisions 条目复制本文件为 <revision>.yaml
+#       chmod 0444 <revision>.yaml（容器以 uid 10001 只读挂载，权限过严将无法读取）
+db:
+  host: student-app-postgres
+  port: 5432
+  name: student_app
+  sslmode: disable
+  serve_user: app_rw
+  migrate_user: app_migrator
+YAML
+      chmod 0444 "$ETC_DIR/config/config-revision.example.yaml"
+      mark_change "写入 $ETC_DIR/config/config-revision.example.yaml"
+    fi
+  fi
+
+  # notifier 最小配置：未配置通道时告警落盘兜底，但不因缺少配置文件而装载失败。
+  if [[ ! -f $ETC_DIR/notifier.json ]]; then
+    if [[ $DRY_RUN == 1 ]]; then
+      plan "写入 $ETC_DIR/notifier.json（channels 空，最小可用）"
+    else
+      cat > "$ETC_DIR/notifier.json" <<'JSON'
+{
+  "state_dir": "/var/lib/student-notifier",
+  "delivery": {"attempts": 2, "timeout_seconds": 5, "backoff_seconds": [1]},
+  "channels": {},
+  "probe": {"app_id": "student-app", "environment": "production",
+            "disk_threshold_pct": 95, "inode_threshold_pct": 95,
+            "tls_endpoints": [], "tls_cert_min_days": 14}
+}
+JSON
+      chmod 0600 "$ETC_DIR/notifier.json"
+      mark_change "写入 $ETC_DIR/notifier.json"
+      sm_warn "notifier.json 通道为空：告警将落盘至 alerts-undelivered（不静默丢失），按需补渠道配置"
     fi
   fi
 
