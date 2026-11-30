@@ -152,6 +152,26 @@ func TestLoadConfigPredownload(t *testing.T) {
 	}
 }
 
+func TestLoadConfigPredownloadRejectsNon0600(t *testing.T) {
+	digest := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	payload := []map[string]string{{"url": "https://example.com/mod", "sha256": digest}}
+	raw, _ := json.Marshal(payload)
+	path := filepath.Join(t.TempDir(), "predownload.json")
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := loadConfig([]string{
+		"-egress-listen", "127.0.0.1:0", "-egress-allow-host", "example.com",
+		"-predownload-file", path,
+	})
+	if err == nil {
+		t.Fatal("predownload file with group/other bits must be rejected")
+	}
+	if !strings.Contains(err.Error(), "must be 0600") {
+		t.Fatalf("unexpected error: %q", err)
+	}
+}
+
 func TestLoadConfigRejectsPredownloadURLOnArgv(t *testing.T) {
 	digest := strings.Repeat("a", 64)
 	_, err := loadConfig([]string{"-predownload", "https://example.com/mod@sha256:" + digest})
