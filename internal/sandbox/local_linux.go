@@ -63,18 +63,15 @@ var (
 	dumpableErr    error
 )
 
-// ensureNoNewPrivs 在父进程侧设置 no_new_privs：fork 出的沙箱/探测子进程继承该
-// 属性，exec 模板内的 setuid/文件能力二进制时不会提权（沙箱内零特权增益）；
-// 子进程能力仅来自 clone(CLONE_NEWUSER) 授予的自身 userns 能力（沙箱 netns 内
-// 地址/路由配置所需 CAP_NET_ADMIN 仍持有，作用域仅限沙箱）。
+// ensureNoNewPrivs 设置 no_new_privs。仅在沙箱子进程内、exec 目标程序前调用：
+// 父进程设置会随 fork 继承给宿主侧 rootlesskit，使其 setuid newuidmap 无法提权，
+// 表现为 "write to uid_map failed: Operation not permitted"，BuildKit 无法启动。
 func ensureNoNewPrivs() error {
-	noNewPrivsOnce.Do(func() {
-		_, _, errno := syscall.RawSyscall6(syscall.SYS_PRCTL, noNewPrivsAttr, 1, 0, 0, 0, 0)
-		if errno != 0 {
-			noNewPrivsErr = errno
-		}
-	})
-	return noNewPrivsErr
+	_, _, errno := syscall.RawSyscall6(syscall.SYS_PRCTL, noNewPrivsAttr, 1, 0, 0, 0, 0)
+	if errno != 0 {
+		return errno
+	}
+	return nil
 }
 
 // ensureDumpable 恢复进程 dumpable 状态（PR_SET_DUMPABLE=1）：exec 带文件能力
@@ -147,9 +144,6 @@ func probeIsolationKernel(childBin string) error {
 		UidMappings:                []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
 		GidMappings:                []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}},
 		GidMappingsEnableSetgroups: false,
-	}
-	if err := ensureNoNewPrivs(); err != nil {
-		return fmt.Errorf("%w: probe no_new_privs: %v", ErrUnsupportedPlatform, err)
 	}
 	if err := ensureDumpable(); err != nil {
 		return fmt.Errorf("%w: probe dumpable: %v", ErrUnsupportedPlatform, err)
@@ -228,9 +222,6 @@ func runSandboxChild(ctx context.Context, in *localInstance, argv []string, budg
 		UidMappings:                []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
 		GidMappings:                []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}},
 		GidMappingsEnableSetgroups: false,
-	}
-	if err := ensureNoNewPrivs(); err != nil {
-		return ExecResult{}, fmt.Errorf("sandbox no_new_privs: %w", err)
 	}
 	if err := ensureDumpable(); err != nil {
 		return ExecResult{}, fmt.Errorf("sandbox dumpable: %w", err)
@@ -571,6 +562,12 @@ func RunChildMode(cfgPath string) int {
 		return childSetupFail(err, childExitUnshareFailed)
 	}
 	if err := applyChildLimits(cfg); err != nil {
+		return childSetupFail(err, childExitLimitFailed)
+	}
+	// no_new_privs 在子进程侧、exec 目标程序前设置：只阻止沙箱内经 setuid/文件能力
+	// 提权；父进程不设，否则宿主侧 rootlesskit 的 setuid newuidmap 无法取得权限，
+	// BuildKit 起不来。
+	if err := ensureNoNewPrivs(); err != nil {
 		return childSetupFail(err, childExitLimitFailed)
 	}
 	if err := execInRoot(cfg); err != nil {
