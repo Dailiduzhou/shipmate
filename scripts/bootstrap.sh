@@ -415,11 +415,12 @@ install_component() { # install_component <pkg-label> <check-cmd...>
       ;;
     docker-ce)
       install -d -m 0755 /etc/apt/keyrings
-      curl -fsSL --max-time "$PROBE_TIMEOUT_S" https://download.docker.com/linux/ubuntu/gpg \
+      # ks 实测 download.docker.com TLS 抖动（偶发 reset）；aliyun docker-ce 镜像源稳定
+      curl -fsSL --max-time "$PROBE_TIMEOUT_S" https://mirrors.aliyun.com/docker-ce/linux/ubuntu/gpg \
         -o /etc/apt/keyrings/docker.asc || sm_fatal 2 "下载 Docker 官方 GPG 密钥失败"
       chmod a+r /etc/apt/keyrings/docker.asc
       printf '%s\n' \
-        "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" \
+        "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://mirrors.aliyun.com/docker-ce/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" \
         > /etc/apt/sources.list.d/docker.list
       mark_change "添加 docker-ce apt 源"
       apt-get update -qq
@@ -430,8 +431,9 @@ install_component() { # install_component <pkg-label> <check-cmd...>
       install -d -m 0755 /etc/apt/keyrings
       curl -fsSL --max-time "$PROBE_TIMEOUT_S" https://dl.cloudsmith.io/public/caddy/stable/gpg.key \
         -o /etc/apt/keyrings/caddy.asc || sm_fatal 2 "下载 Caddy 仓库密钥失败"
+      # cloudsmith apt 源须含 /deb/debian 段（否则 Release 404，apt update 失败）
       printf '%s\n' \
-        "deb [signed-by=/etc/apt/keyrings/caddy.asc] https://dl.cloudsmith.io/public/caddy/stable any-version main" \
+        "deb [signed-by=/etc/apt/keyrings/caddy.asc] https://dl.cloudsmith.io/public/caddy/stable/deb/debian any-version main" \
         > /etc/apt/sources.list.d/caddy-stable.list
       mark_change "添加 Caddy apt 源"
       apt-get update -qq
@@ -447,13 +449,15 @@ install_component() { # install_component <pkg-label> <check-cmd...>
 docker_version_ok() {
   command -v docker >/dev/null 2>&1 || return 1
   docker info >/dev/null 2>&1 || return 1
-  docker compose version 2>/dev/null | grep -q 'v2\.' || return 1
+  # compose 版本号已演进（v2/v3/v4/v5...），仅校验 v<数字>. 形态
+  docker compose version 2>/dev/null | grep -qE 'v[0-9]+\.' || return 1
 }
 
 caddy_version_ok() {
   local ver major minor
   ver=$(caddy version 2>/dev/null | head -1) || return 1
   ver=${ver%% *}
+  ver=${ver#v}                      # caddy version 输出带 v 前缀（如 v2.11.9）
   major=${ver%%.*}; minor=${ver#*.}; minor=${minor%%.*}
   [[ $major =~ ^[0-9]+$ && $minor =~ ^[0-9]+$ ]] || return 1
   (( major > 2 || (major == 2 && minor >= 8) ))
@@ -644,8 +648,14 @@ step_database() {
   bak_sq=$(sm_sql_literal "$bak_pw")
   admin_sq=$(sm_sql_literal "$admin_pw")
 
-  docker exec -i "$DB_CONTAINER" psql -U postgres -d "$DB_NAME" -X -v ON_ERROR_STOP=1 >/dev/null <<SQL \
-    || sm_fatal 1 "三权分立账号 SQL 执行失败"
+  # 口令收敛幂等：secrets 四口令 sha256 指纹一致即视为已收敛，跳过 ALTER（避免重复变更）
+  local fp_file="$ETC_DIR/config/.pg-roles-fingerprint" fp_new
+  fp_new=$(printf '%s' "${rw_pw}${mig_pw}${bak_pw}${admin_pw}" | sha256sum | awk '{print $1}')
+  if [[ -s $fp_file ]] && [[ $(cat "$fp_file") == "$fp_new" ]]; then
+    printf 'DB: ok    三权账号口令已与 secrets 收敛（指纹一致，跳过 ALTER）\n'
+  else
+    docker exec -i "$DB_CONTAINER" psql -U postgres -d "$DB_NAME" -X -v ON_ERROR_STOP=1 >/dev/null <<SQL \
+      || sm_fatal 1 "三权分立账号 SQL 执行失败"
 -- 幂等创建 + 口令收敛（口令经 stdin 注入；ALTER ROLE 始终重申，保证与 secrets 目录一致）
 DO \$do\$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_rw') THEN
@@ -682,7 +692,11 @@ ALTER DEFAULT PRIVILEGES FOR ROLE app_migrator IN SCHEMA public
 -- app_backup：一致性只读备份基线
 GRANT pg_read_all_data TO app_backup;
 SQL
-  mark_change "三权分立账号已收敛（app_rw / app_migrator / app_backup）"
+    printf '%s\n' "$fp_new" > "$fp_file.tmp.$$"
+    chmod 0600 "$fp_file.tmp.$$"
+    mv -f "$fp_file.tmp.$$" "$fp_file"
+    mark_change "三权分立账号已收敛（app_rw / app_migrator / app_backup）"
+  fi
 }
 
 docker_ps_exists() {
@@ -820,9 +834,15 @@ EOF
   fi
 
   [[ $changed_any == 1 ]] && { systemctl daemon-reload; mark_change "systemctl daemon-reload"; }
-  systemctl enable --now student-deployer.timer student-backup.timer student-alerts.timer \
-    || { rm -rf "$tmpd"; sm_fatal 1 "systemd timer 启用失败"; }
-  mark_change "启用 student-deployer.timer、student-backup.timer 与 student-alerts.timer"
+  if systemctl is-enabled --quiet student-deployer.timer \
+     && systemctl is-enabled --quiet student-backup.timer \
+     && systemctl is-enabled --quiet student-alerts.timer; then
+    : # 三个 timer 均已启用，零变更
+  else
+    systemctl enable --now student-deployer.timer student-backup.timer student-alerts.timer \
+      || { rm -rf "$tmpd"; sm_fatal 1 "systemd timer 启用失败"; }
+    mark_change "启用 student-deployer.timer、student-backup.timer 与 student-alerts.timer"
+  fi
   rm -rf "$tmpd"
 
   [[ -x $DEPLOYER_BIN ]] || sm_warn "Deployer 二进制缺失：${DEPLOYER_BIN}（管理员安装后无须重跑 bootstrap）"
@@ -851,7 +871,7 @@ step_firewall() {
   fi
 
   local violations
-  violations=$(audit_public_listeners)
+  violations=$(audit_public_listeners | grep -F 'PORT-SCAN: FAIL' || true)
   if [[ -n $violations ]]; then
     printf '%s\n' "$violations"
     sm_fatal 1 "存在超额公网监听端口（仅允许 80/443/${ADMIN_SSH_PORTS}）"
@@ -870,16 +890,16 @@ ensure_ufw_rules() {
   local p
   IFS=',' read -ra ADMIN_PORTS_A <<< "$ADMIN_SSH_PORTS"
   for p in "${ADMIN_PORTS_A[@]}"; do
-    if ! ufw status | grep -Eq "^${p}[[:space:]]+/tcp.*LIMIT"; then
+    if ! ufw status | grep -Eq "^${p}/tcp.*LIMIT"; then
       ufw limit "$p/tcp" >/dev/null || sm_fatal 1 "ufw limit ${p}/tcp 失败"
       mark_change "ufw limit $p/tcp（受限管理 SSH）"
     fi
   done
-  if ! ufw status | grep -Eq '^80[[:space:]]+/tcp'; then
+  if ! ufw status | grep -Eq '^80/tcp'; then
     ufw allow 80/tcp >/dev/null || sm_fatal 1 "ufw allow 80/tcp 失败"
     mark_change "ufw allow 80/tcp"
   fi
-  if ! ufw status | grep -Eq '^443[[:space:]]+/tcp'; then
+  if ! ufw status | grep -Eq '^443/tcp'; then
     ufw allow 443/tcp >/dev/null || sm_fatal 1 "ufw allow 443/tcp 失败"
     mark_change "ufw allow 443/tcp"
   fi
@@ -909,8 +929,9 @@ audit_public_listeners() { # 审计非环回监听端口：白名单 80/443/受�
   raw=$(ss -H -lnt 2>/dev/null | awk '{print $4}')
   while IFS= read -r line; do
     [[ -n $line ]] || continue
-    case "$line" in
-      127.0.0.1:*|\[::1\]:*|::1:*|localhost:*) continue ;;   # 环回监听（含槽位 127.0.0.1:18080/18081）
+    ip_only=${line%%:*}
+    case "$ip_only" in
+      127.*|\[::1\]|::1|localhost) continue ;;   # 环回监听（127.0.0.0/8 全段，含 systemd-resolved stub 与槽位 127.0.0.1:18080/18081）
     esac
     port=${line##*:}
     port=${port%%[!0-9]*}
