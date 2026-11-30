@@ -189,7 +189,12 @@ def summary_report(surfaces: list[dict]) -> dict:
             continue
         path = s.get("path")
         text = s.get("text")
-        hits = scan_text(text) if text is not None else scan_path(Path(path)) if path else []
+        if text is not None:
+            hits = scan_text(text) if isinstance(text, str) else scan_bytes(text)
+        elif path:
+            hits = scan_path(Path(path))
+        else:
+            hits = []
         rec = {"surface": s.get("surface", "?"),
                "case_id": s.get("case_id"),
                "path": str(path) if path else None,

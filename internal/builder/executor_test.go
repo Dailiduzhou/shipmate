@@ -18,6 +18,16 @@ import (
 
 // ---- 假件：Runner / Prober ----
 
+// containsRootlesskit 判断 argv 是否在 env 前缀之后调用 rootlesskit。
+func containsRootlesskit(argv []string) bool {
+	for _, a := range argv {
+		if filepath.Base(a) == "rootlesskit" {
+			return true
+		}
+	}
+	return false
+}
+
 type fakeRunner struct {
 	mu    sync.Mutex
 	calls [][]string
@@ -38,9 +48,7 @@ func (f *fakeRunner) Run(ctx context.Context, argv []string, _ sandbox.ExecBudge
 	f.calls = append(f.calls, append([]string(nil), argv...))
 	f.mu.Unlock()
 
-	base := filepath.Base(argv[0])
-	switch base {
-	case "rootlesskit":
+	if containsRootlesskit(argv) {
 		if f.onRootlesskit != nil {
 			f.onRootlesskit()
 		}
@@ -53,6 +61,8 @@ func (f *fakeRunner) Run(ctx context.Context, argv []string, _ sandbox.ExecBudge
 		}
 		<-ctx.Done()
 		return sandbox.ExecResult{ExitCode: 0}, nil
+	}
+	switch filepath.Base(argv[0]) {
 	case "buildctl":
 		if f.onBuildctl != nil {
 			f.onBuildctl()
@@ -259,7 +269,7 @@ func TestSubmitRunsContractChecksWithHardenedFlags(t *testing.T) {
 			t.Fatalf("forbidden flag/socket in argv: %v", argv)
 		}
 		switch {
-		case filepath.Base(argv[0]) == "rootlesskit":
+		case containsRootlesskit(argv):
 			daemon = argv
 		case filepath.Base(argv[0]) == "buildctl":
 			buildctl = argv
@@ -275,6 +285,16 @@ func TestSubmitRunsContractChecksWithHardenedFlags(t *testing.T) {
 	}
 	if daemon == nil || !contains(daemon, "--net=none") || !contains(daemon, "--pidns") || !contains(daemon, "buildkitd") || contains(daemon, "--network=none") {
 		t.Fatalf("buildkitd must run under RootlessKit with no network in a PID namespace: %v", daemon)
+	}
+	envIndex := -1
+	for i, a := range daemon {
+		if strings.HasPrefix(a, "XDG_RUNTIME_DIR=") {
+			envIndex = i
+			break
+		}
+	}
+	if envIndex < 1 || filepath.Base(daemon[envIndex-1]) != "env" {
+		t.Fatalf("buildkitd daemon argv must inject XDG_RUNTIME_DIR via env: %v", daemon)
 	}
 	for i, a := range daemon {
 		if a == "--addr" && len(strings.TrimPrefix(daemon[i+1], "unix://")) >= 108 {

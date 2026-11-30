@@ -104,7 +104,7 @@ func TestPredownloadDigestMismatchStopsBeforeBuildkit(t *testing.T) {
 		}
 	}
 	for _, argv := range runner.argv() {
-		if filepath.Base(argv[0]) == "rootlesskit" {
+		if containsRootlesskit(argv) {
 			t.Fatalf("buildkitd started despite digest mismatch: %v", argv)
 		}
 	}
