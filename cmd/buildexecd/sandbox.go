@@ -18,6 +18,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -151,10 +152,15 @@ func newSandboxPlane(cfg sandboxConfig, store *sandbox.SnapshotStore,
 	if err := os.MkdirAll(cfg.RootDir, 0o700); err != nil {
 		return nil, err
 	}
+	childBin, err := prepareChildBinary(cfg.RootDir)
+	if err != nil {
+		return nil, err
+	}
 	provCfg := sandbox.DefaultLocalProviderConfig(cfg.RootDir)
 	provCfg.Templates = map[string][]string(cfg.Templates)
 	provCfg.MaxInstances = cfg.MaxInstances
 	provCfg.DefaultTTL = cfg.DefaultTTL
+	provCfg.ChildBinary = childBin
 	if len(cfg.EgressAllowHosts) > 0 {
 		egressHandler, err := builder.NewEgressProxy(builder.EgressProxyConfig{
 			AllowedHosts:     cfg.EgressAllowHosts,
@@ -173,6 +179,39 @@ func newSandboxPlane(cfg sandboxConfig, store *sandbox.SnapshotStore,
 		cfg: cfg, prov: prov, limits: provCfg.SnapshotLimits,
 		ledger: ledger, tokens: tokens, owner: map[string]string{},
 	}, nil
+}
+
+// prepareChildBinary 在 state 根目录落一份不含文件能力 xattr 的自身副本，供
+// 隔离/探测子进程 exec：带宿主文件能力（cap_net_admin=ep）且属主为宿主 root
+// 的原二进制，在子 userns 内 exec 会因 get_vfs_caps_from_disk 属主校验 EPERM；
+// 副本为新建普通文件，无 security.capability，子进程能力仅来自
+// clone(CLONE_NEWUSER) 授予的自身 userns 能力。
+func prepareChildBinary(rootDir string) (string, error) {
+	self, err := os.Executable()
+	if err != nil {
+		return "", fmt.Errorf("resolve executable: %w", err)
+	}
+	src, err := os.Open(self)
+	if err != nil {
+		return "", err
+	}
+	defer src.Close()
+	dst := filepath.Join(rootDir, "sbx-self")
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
+	if err != nil {
+		return "", err
+	}
+	defer out.Close()
+	if _, err := io.Copy(out, src); err != nil {
+		return "", err
+	}
+	if err := out.Chmod(0o755); err != nil {
+		return "", err
+	}
+	if err := out.Sync(); err != nil {
+		return "", err
+	}
+	return dst, nil
 }
 
 func (p *sandboxPlane) routes(mux *http.ServeMux) {
