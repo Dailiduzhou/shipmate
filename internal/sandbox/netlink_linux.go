@@ -25,6 +25,7 @@ import (
 const (
 	rtnlRoute      = 0
 	nlmRequest     = 0x1
+	nlmAck         = 0x4
 	nlmCreate      = 0x400
 	nlmExcl        = 0x200
 	rtmNewLink     = 16
@@ -256,7 +257,9 @@ func netlinkExec(typ uint16, flags uint16, body []byte) error {
 		return err
 	}
 	seq := nextNLSeq()
-	msg := nlMsg(typ, flags, seq, body)
+	// 恒置 NLM_F_ACK：请求执行后内核必回 NLMSG_ERROR(0)，否则 Recvfrom 会永久
+	// 阻塞（2026-11-30 round3 实测：无 ACK 时 veth 装配不返回，exec 全部超时）。
+	msg := nlMsg(typ, flags|nlmAck, seq, body)
 	if err := syscall.Sendto(fd, msg, 0, &syscall.SockaddrNetlink{Family: syscall.AF_NETLINK}); err != nil {
 		return err
 	}
