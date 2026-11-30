@@ -103,3 +103,39 @@ func TestPlatformIsolationAvailableNoPanic(t *testing.T) {
 	// 成功路径由真实 buildexecd 在验收环境覆盖。此处只断言不 panic。
 	_ = platformIsolationAvailable()
 }
+
+// sandboxEgressEnv 注入代理地址且回环保持直连（沙箱 netns 内无监听，外传仍失败）。
+func TestSandboxEgressEnv(t *testing.T) {
+	env := sandboxEgressEnv("<internal-ip>:<proxy-port>")
+	joined := strings.Join(env, "\n")
+	for _, want := range []string{
+		"HTTP_PROXY=http://<internal-ip>:<proxy-port>",
+		"HTTPS_PROXY=http://<internal-ip>:<proxy-port>",
+		"ALL_PROXY=http://<internal-ip>:<proxy-port>",
+		"NO_PROXY=localhost,127.0.0.1",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("egress env missing %q: %q", want, joined)
+		}
+	}
+	if strings.Contains(joined, "NO_PROXY=10.77") {
+		t.Fatalf("egress proxy address must not be bypassed: %q", joined)
+	}
+}
+
+// 受控出口装配的 egressLink 字段透传（childCfg 装配指令）。
+func TestEgressLinkConfigMapping(t *testing.T) {
+	link := &egressLink{
+		peerIface:   "sbxE0001-1",
+		sandboxCIDR: "10.77.1.2/30",
+		gateway:     "10.77.1.1",
+		proxyAddr:   "<internal-ip>:<proxy-port>",
+	}
+	if egressPeerOf(link) != "sbxE0001-1" || egressIPOf(link) != "10.77.1.2/30" ||
+		egressGatewayOf(link) != "10.77.1.1" || egressProxyAddrOf(link) != "<internal-ip>:<proxy-port>" {
+		t.Fatalf("egressLink mapping mismatch: %+v", link)
+	}
+	if egressPeerOf(nil) != "" || egressProxyAddrOf(nil) != "" {
+		t.Fatal("nil egressLink must map to empty config")
+	}
+}

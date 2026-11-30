@@ -146,6 +146,10 @@ func loadConfig(args []string) (config, error) {
 	if err := fs.Parse(args); err != nil {
 		return config{}, errors.New("invalid command line arguments")
 	}
+	if len(cfg.egressAllowedHosts) > 0 {
+		cfg.sandbox.EgressAllowHosts = append([]string(nil), cfg.egressAllowedHosts...)
+		cfg.sandbox.EgressMaxResponseBytes = cfg.egressMaxResponseBytes
+	}
 	cfg.preset.Name = cfg.presetName
 	cfg.preset.Platform = "linux/amd64"
 	cfg.preset.ServeArgs = []string{"/app/app", "serve"}

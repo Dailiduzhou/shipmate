@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/Dailiduzhou/shipmate/internal/audit"
+	"github.com/Dailiduzhou/shipmate/internal/builder"
 	"github.com/Dailiduzhou/shipmate/internal/sandbox"
 	"github.com/Dailiduzhou/shipmate/internal/schema"
 )
@@ -75,12 +76,14 @@ func (f sandboxTemplateFlag) Set(value string) error {
 
 // sandboxConfig 为隔离工作区控制面配置（信任面字段无默认值）。
 type sandboxConfig struct {
-	Backend      string
-	RootDir      string
-	Templates    sandboxTemplateFlag
-	MaxInstances int
-	DefaultTTL   time.Duration
-	Budget       sandbox.ExecBudget
+	Backend                string
+	RootDir                string
+	Templates              sandboxTemplateFlag
+	MaxInstances           int
+	DefaultTTL             time.Duration
+	Budget                 sandbox.ExecBudget
+	EgressAllowHosts       []string
+	EgressMaxResponseBytes int64
 }
 
 // fillDefaults 只补工程常量；模板与根目录由部署方显式给出。
@@ -152,6 +155,16 @@ func newSandboxPlane(cfg sandboxConfig, store *sandbox.SnapshotStore,
 	provCfg.Templates = map[string][]string(cfg.Templates)
 	provCfg.MaxInstances = cfg.MaxInstances
 	provCfg.DefaultTTL = cfg.DefaultTTL
+	if len(cfg.EgressAllowHosts) > 0 {
+		egressHandler, err := builder.NewEgressProxy(builder.EgressProxyConfig{
+			AllowedHosts:     cfg.EgressAllowHosts,
+			MaxResponseBytes: cfg.EgressMaxResponseBytes,
+		})
+		if err != nil {
+			return nil, err
+		}
+		provCfg.EgressHandler = egressHandler
+	}
 	prov, err := sandbox.NewLocalProvider(provCfg, store)
 	if err != nil {
 		return nil, err

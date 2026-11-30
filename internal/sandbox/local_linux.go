@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,15 +32,19 @@ const (
 
 // childCfg 是父进程与隔离子进程之间的完整装配指令（临时文件 0600，一次性消费）。
 type childCfg struct {
-	Rootfs    string     `json:"rootfs"`
-	Workspace string     `json:"workspace"`
-	Mounts    []string   `json:"mounts"`
-	ProbeSrc  string     `json:"probe_src"`
-	Argv      []string   `json:"argv"`
-	Env       []string   `json:"env"`
-	UID       int        `json:"uid"`
-	GID       int        `json:"gid"`
-	Limits    ExecBudget `json:"limits"`
+	Rootfs          string     `json:"rootfs"`
+	Workspace       string     `json:"workspace"`
+	Mounts          []string   `json:"mounts"`
+	ProbeSrc        string     `json:"probe_src"`
+	Argv            []string   `json:"argv"`
+	Env             []string   `json:"env"`
+	UID             int        `json:"uid"`
+	GID             int        `json:"gid"`
+	Limits          ExecBudget `json:"limits"`
+	EgressProxyAddr string     `json:"egress_proxy_addr,omitempty"`
+	EgressPeer      string     `json:"egress_peer,omitempty"`
+	EgressIP        string     `json:"egress_ip,omitempty"`
+	EgressGateway   string     `json:"egress_gateway,omitempty"`
 }
 
 // ---- 内核能力探测 ----
@@ -117,16 +122,33 @@ func runSandboxChild(ctx context.Context, in *localInstance, argv []string, budg
 	if err != nil {
 		return ExecResult{}, err
 	}
+	// 受控出口：宿主侧建立 veth 单点链路 + 白名单 egress 代理（EgressHandler），
+	// 并把代理地址注入隔离进程环境。代理变量由守护端控制面生成（不经请求体），
+	// envpolicy 对请求键的代理拒绝仍然有效。
+	var egress *egressLink
+	var egressStop func()
+	if in.prov.cfg.EgressHandler != nil {
+		egress, egressStop, err = setupEgressLink(ctx, in.prov.cfg.EgressHandler)
+		if err != nil {
+			return ExecResult{}, fmt.Errorf("sandbox egress setup: %w", err)
+		}
+		defer egressStop()
+		env = append(env, sandboxEgressEnv(egress.proxyAddr)...)
+	}
 	cfg := childCfg{
-		Rootfs:    in.rootfs,
-		Workspace: in.workspace,
-		Mounts:    append([]string{}, in.mounts...),
-		ProbeSrc:  self,
-		Argv:      argv,
-		Env:       env,
-		UID:       sandboxUID,
-		GID:       sandboxGID,
-		Limits:    budget,
+		Rootfs:          in.rootfs,
+		Workspace:       in.workspace,
+		Mounts:          append([]string{}, in.mounts...),
+		ProbeSrc:        self,
+		Argv:            argv,
+		Env:             env,
+		UID:             sandboxUID,
+		GID:             sandboxGID,
+		Limits:          budget,
+		EgressProxyAddr: egressProxyAddrOf(egress),
+		EgressPeer:      egressPeerOf(egress),
+		EgressIP:        egressIPOf(egress),
+		EgressGateway:   egressGatewayOf(egress),
 	}
 	raw, err := encodeJSON(cfg)
 	if err != nil {
@@ -147,6 +169,20 @@ func runSandboxChild(ctx context.Context, in *localInstance, argv []string, budg
 		GidMappingsEnableSetgroups: false,
 	}
 
+	// egress 同步管道：父进程把 peer 移入子 netns 后写 1 字节，子进程读到才
+	// 配置地址/路由（避免父进程移动尚未完成时子进程抢先配置的竞态）。
+	var syncWriter *os.File
+	if egress != nil {
+		var syncReader *os.File
+		syncReader, syncWriter, err = os.Pipe()
+		if err != nil {
+			return ExecResult{}, fmt.Errorf("egress sync pipe: %w", err)
+		}
+		defer syncReader.Close()
+		defer syncWriter.Close()
+		cmd.ExtraFiles = []*os.File{syncWriter} // 子进程 fd 3
+	}
+
 	var hookErr error
 	var livePid int
 	res, rerr := RunCapturedWithStartHook(ctx, cmd, budget, func(pid int) {
@@ -156,6 +192,16 @@ func runSandboxChild(ctx context.Context, in *localInstance, argv []string, budg
 		in.liveMu.Unlock()
 		if werr := writeRunFile(in.dir, pid, argv[0]); werr != nil {
 			hookErr = werr
+		}
+		if egress != nil {
+			if werr := nlLinkSetNs(egress.peerIface, pid); werr != nil {
+				hookErr = fmt.Errorf("move egress peer into sandbox netns: %w", werr)
+				_ = syncWriter.Close()
+				return
+			}
+			if _, werr := syncWriter.Write([]byte{1}); werr != nil {
+				hookErr = fmt.Errorf("egress sync signal: %w", werr)
+			}
 		}
 	})
 	if livePid != 0 {
@@ -177,6 +223,115 @@ func runSandboxChild(ctx context.Context, in *localInstance, argv []string, budg
 		return res, err
 	}
 	return res, nil
+}
+
+// ---- 沙箱执行期受控出口（veth 单点链路 + 宿主侧白名单代理）----
+
+// egressLink 是单次 exec 的受控出口装配：宿主端 veth 承载 10.77.x.1/30
+// （egress 网关与代理监听地址），peer 移入子网络命名空间承载 10.77.x.2/30，
+// 默认路由唯一下一跳即宿主端（沙箱内无公网/私网直连路径）。
+type egressLink struct {
+	hostIface   string
+	peerIface   string
+	sandboxCIDR string // 10.77.x.2/30
+	gateway     string // 10.77.x.1
+	proxyAddr   string // 10.77.x.1:port
+	server      *http.Server
+}
+
+// egressSeq 为 veth 命名与 10.77.0.0/16 内网段分配序号（宿主侧需 CAP_NET_ADMIN）。
+var egressSeq atomic.Uint32
+
+// setupEgressLink 在宿主网络命名空间建立 veth 对，为宿主端配置网关地址并启动
+// 白名单代理监听（端口由内核分配），返回装配与清理函数。任何一步失败立即
+// 清理已创建资源（Fail-Closed，绝不遗留半装配链路）。
+func setupEgressLink(ctx context.Context, handler http.Handler) (*egressLink, func(), error) {
+	seq := egressSeq.Add(1)
+	suffix := fmt.Sprintf("%04x", seq&0xffff)
+	host := "sbxE" + suffix + "-0"
+	peer := "sbxE" + suffix + "-1"
+	ipn := int(seq%253) + 1
+	hostIP := fmt.Sprintf("10.77.%d.1", ipn)
+	sandboxCIDR := fmt.Sprintf("10.77.%d.2/30", ipn)
+
+	cleanup := func() { _ = nlLinkDel(host) }
+	if err := nlLinkAddVeth(host, peer); err != nil {
+		return nil, nil, fmt.Errorf("create veth %s<->%s: %w", host, peer, err)
+	}
+	if err := nlAddrAdd(host, hostIP+"/30"); err != nil {
+		cleanup()
+		return nil, nil, fmt.Errorf("egress gateway addr %s: %w", hostIP, err)
+	}
+	if err := nlLinkSetUp(host); err != nil {
+		cleanup()
+		return nil, nil, fmt.Errorf("egress gateway up %s: %w", host, err)
+	}
+	ln, err := net.Listen("tcp", net.JoinHostPort(hostIP, "0"))
+	if err != nil {
+		cleanup()
+		return nil, nil, fmt.Errorf("egress proxy listen: %w", err)
+	}
+	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	stop := func() {
+		_ = srv.Close()
+		_ = ln.Close()
+		cleanup()
+	}
+	return &egressLink{
+		hostIface:   host,
+		peerIface:   peer,
+		sandboxCIDR: sandboxCIDR,
+		gateway:     hostIP,
+		proxyAddr:   ln.Addr().String(),
+		server:      srv,
+	}, stop, nil
+}
+
+// sandboxEgressEnv 注入受控出口代理环境：沙箱内无 DNS/公网路由，curl/wget 等
+// 仅能经该代理访问白名单源；回环保持直连（沙箱 netns 内无监听，外传仍失败）。
+func sandboxEgressEnv(proxyAddr string) []string {
+	return []string{
+		"HTTP_PROXY=http://" + proxyAddr,
+		"HTTPS_PROXY=http://" + proxyAddr,
+		"ALL_PROXY=http://" + proxyAddr,
+		"NO_PROXY=localhost,127.0.0.1",
+	}
+}
+
+// sandboxBlackholeRoutes 在沙箱 netns 内直接黑洞私网/链路本地/云元数据/CGNAT 段：
+// 即使绕过代理（如清空代理变量）也无法产生对外报文，比默认路由到网关更严格。
+var sandboxBlackholeRoutes = []string{
+	"169.254.0.0/16", "10.0.0.0/8", "172.16.0.0/12",
+	"192.168.0.0/16", "100.64.0.0/10",
+}
+
+func egressProxyAddrOf(e *egressLink) string {
+	if e == nil {
+		return ""
+	}
+	return e.proxyAddr
+}
+
+func egressPeerOf(e *egressLink) string {
+	if e == nil {
+		return ""
+	}
+	return e.peerIface
+}
+
+func egressIPOf(e *egressLink) string {
+	if e == nil {
+		return ""
+	}
+	return e.sandboxCIDR
+}
+
+func egressGatewayOf(e *egressLink) string {
+	if e == nil {
+		return ""
+	}
+	return e.gateway
 }
 
 // childSetupFailure 把隔离子进程的装配失败翻译为 ErrIsolationSetup：
@@ -357,8 +512,9 @@ func RunChildMode(cfgPath string) int {
 }
 
 // establishIsolation 完成隔离区文件系统装配：命名空间（含 uid/gid 10001 映射与
-// 空网络命名空间）由父进程 clone(Cloneflags+UidMappings) 建立，本函数只负责
-// 挂载装配、chroot 与设备集（宿主 /proc 不可见：chroot 后无 /proc 挂载点）。
+// 网络命名空间；默认空 netns，配置受控出口时含 veth peer 与黑洞路由）由父进程
+// clone(Cloneflags+UidMappings) 建立，本函数只负责挂载装配、chroot 与设备集
+// （宿主 /proc 不可见：chroot 后无 /proc 挂载点）。
 func establishIsolation(cfg childCfg) error {
 	if err := syscall.Mount("", "/", "", syscall.MS_REC|syscall.MS_PRIVATE, ""); err != nil {
 		return fmt.Errorf("mount private: %w", err)
@@ -421,6 +577,11 @@ func establishIsolation(cfg childCfg) error {
 			return fmt.Errorf("ro probe: %w", err)
 		}
 	}
+	if cfg.EgressPeer != "" {
+		if err := setupChildEgress(cfg); err != nil {
+			return err
+		}
+	}
 	if err := syscall.Chroot(cfg.Rootfs); err != nil {
 		return fmt.Errorf("chroot: %w", err)
 	}
@@ -429,6 +590,56 @@ func establishIsolation(cfg childCfg) error {
 	}
 	syscall.Umask(0o022)
 	return nil
+}
+
+// setupChildEgress 在子网络命名空间内完成受控出口装配：等待父进程把 veth peer
+// 移入本命名空间（fd 3 同步字节），随后 lo up、peer 地址 10.77.x.2/30、默认路由
+// 仅指向宿主 egress 网关，并对私网/链路本地/云元数据段加黑洞路由。全部经
+// netlink 原语完成（userns 虚拟 root 持有本命名空间 CAP_NET_ADMIN）。
+func setupChildEgress(cfg childCfg) error {
+	syncFile := os.NewFile(3, "egress-sync")
+	if syncFile == nil {
+		return fmt.Errorf("egress sync fd missing")
+	}
+	defer syncFile.Close()
+	ok, err := waitEgressSync(syncFile, 10*time.Second)
+	if err != nil {
+		return fmt.Errorf("egress sync: %w", err)
+	}
+	if !ok {
+		return fmt.Errorf("egress sync: parent did not signal peer move")
+	}
+	if err := nlLinkSetUp("lo"); err != nil {
+		return fmt.Errorf("egress lo up: %w", err)
+	}
+	if err := nlAddrAdd(cfg.EgressPeer, cfg.EgressIP); err != nil {
+		return fmt.Errorf("egress peer addr: %w", err)
+	}
+	if err := nlLinkSetUp(cfg.EgressPeer); err != nil {
+		return fmt.Errorf("egress peer up: %w", err)
+	}
+	if err := nlRouteAddDefault(cfg.EgressGateway, cfg.EgressPeer); err != nil {
+		return fmt.Errorf("egress default route: %w", err)
+	}
+	for _, cidr := range sandboxBlackholeRoutes {
+		if err := nlRouteAddBlackhole(cidr); err != nil {
+			return fmt.Errorf("egress blackhole %s: %w", cidr, err)
+		}
+	}
+	return nil
+}
+
+// waitEgressSync 读取父进程经 fd 3 写入的同步字节（管道可设置读截止时间）。
+func waitEgressSync(f *os.File, timeout time.Duration) (bool, error) {
+	if err := f.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+		return false, err
+	}
+	buf := make([]byte, 1)
+	n, err := f.Read(buf)
+	if err != nil {
+		return false, err
+	}
+	return n == 1 && buf[0] == 1, nil
 }
 
 func writeFilePrivate(path, content string) error {

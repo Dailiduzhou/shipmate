@@ -1,6 +1,9 @@
 package builder
 
 import (
+	"bufio"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -130,6 +133,99 @@ func TestEgressProxyHeadPreservesContentLength(t *testing.T) {
 	if rec.Code != 200 || rec.Header().Get("Content-Length") != "5" || rec.Body.Len() != 0 {
 		t.Fatalf("HEAD metadata mismatch: code=%d length=%q body=%q",
 			rec.Code, rec.Header().Get("Content-Length"), rec.Body.String())
+	}
+}
+
+// TestEgressProxyConnectTunnelsAllowlisted：curl 经代理访问 https 白名单源的
+// 标准形态（CONNECT 隧道），隧道建立后双向透传并拿到上游 200 正文。
+func TestEgressProxyConnectTunnelsAllowlisted(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer upstream.Close()
+	p := testProxy(t, 1024)
+	proxy := httptest.NewServer(p)
+	defer proxy.Close()
+
+	conn, err := net.Dial("tcp", strings.TrimPrefix(proxy.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	target := strings.TrimPrefix(upstream.URL, "http://")
+	_, _ = fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target)
+	br := bufio.NewReader(conn)
+	status, err := br.ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(status, "200") {
+		t.Fatalf("CONNECT status = %q, want 200", status)
+	}
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		if line == "\r\n" {
+			break
+		}
+	}
+	_, _ = conn.Write([]byte("GET /t HTTP/1.0\r\n\r\n"))
+	body, err := io.ReadAll(br)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), "ok") {
+		t.Fatalf("tunneled GET body = %q, want ok", body)
+	}
+}
+
+// TestEgressProxyConnectRejectsNonAllowlisted：非白名单主机的 CONNECT 在拨号前
+// 即被拒（403），隧道未建立。
+func TestEgressProxyConnectRejectsNonAllowlisted(t *testing.T) {
+	p := testProxy(t, 1024)
+	proxy := httptest.NewServer(p)
+	defer proxy.Close()
+	conn, err := net.Dial("tcp", strings.TrimPrefix(proxy.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_, _ = conn.Write([]byte("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"))
+	body, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), "403") || !strings.Contains(string(body), "ERR_EGRESS_DENIED") {
+		t.Fatalf("non-allowlisted CONNECT response = %q, want 403 ERR_EGRESS_DENIED", body)
+	}
+}
+
+// TestEgressProxyConnectBlocksPrivateDial：白名单主机解析/直连到私网或链路本地
+// 时由受控 Transport 的拨号层拦截（云元数据/私网拒绝，防 DNS 重绑定）。
+func TestEgressProxyConnectBlocksPrivateDial(t *testing.T) {
+	transport := RestrictedTransport()
+	p, err := NewEgressProxy(EgressProxyConfig{
+		AllowedHosts: []string{"169.254.169.254"}, MaxResponseBytes: 1024, Transport: transport,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httptest.NewServer(p)
+	defer proxy.Close()
+	conn, err := net.Dial("tcp", strings.TrimPrefix(proxy.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_, _ = conn.Write([]byte("CONNECT 169.254.169.254:443 HTTP/1.1\r\nHost: 169.254.169.254:443\r\n\r\n"))
+	body, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), "502") || !strings.Contains(string(body), "ERR_EGRESS_UPSTREAM") {
+		t.Fatalf("private-dial CONNECT response = %q, want 502 ERR_EGRESS_UPSTREAM", body)
 	}
 }
 
