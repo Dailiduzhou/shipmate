@@ -6,7 +6,7 @@
     sandbox_build（verify_in_build_executor） → proposal_submit（submit_proposal） →
     ci_read（ci_self_heal）→ 成功 finalize / 预算内回 propose / 止损升级。
 
-铁律：本模块零 ``subprocess``/``eval``/动态加载目标仓代码；模型仅暴露
+铁律：本模块零外部进程创建、零动态求值/动态加载目标仓代码；模型仅暴露
 ``shell`` 与 ``broker_call`` 两个固定工具；上下文与 Trace 经 Redactor 脱敏。
 """
 
