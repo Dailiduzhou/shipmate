@@ -4,7 +4,10 @@ package sandbox
 
 import (
 	"errors"
+	"os"
+	"os/exec"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -53,4 +56,50 @@ func TestExecCandidates(t *testing.T) {
 	if got := execCandidates("", pathList); got != nil {
 		t.Fatalf("empty argv0 candidates = %q, want nil", got)
 	}
+}
+
+// probe 成功路径：clone(Cloneflags+UidMappings) 建立隔离后，子进程必须报告
+// 映射生效（uid==0，userns 虚拟 root）、tmpfs 可挂、空 netns 仅 lo（probeModeBody 的三项判据；
+// 注意 probeIsolationKernel 在单测中 exec 的是 test binary 而非 buildexecd，
+// 故直接以 /bin/sh 在相同 Cloneflags 下验证隔离建立机制）。
+func TestProbeIsolationPrereqsSucceed(t *testing.T) {
+	cmd := exec.Command("/bin/sh", "-c",
+		"id -u; mount -t tmpfs tmpfs /tmp && echo mounted; "+
+			"grep -c lo /proc/net/dev; grep -c '^ *eth\\|^ *enp\\|^ *wl' /proc/net/dev || true")
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Cloneflags:                 syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS | syscall.CLONE_NEWNET | syscall.CLONE_NEWIPC | syscall.CLONE_NEWUTS,
+		UidMappings:                []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
+		GidMappings:                []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}},
+		GidMappingsEnableSetgroups: false,
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("clone-isolated shell failed: %v\n%s", err, out)
+	}
+	lines := strings.Fields(strings.TrimSpace(string(out)))
+	if len(lines) < 3 || lines[0] != "0" {
+		t.Fatalf("uid mapping not applied: %q", string(out))
+	}
+	if lines[1] != "mounted" {
+		t.Fatalf("tmpfs mount failed: %q", string(out))
+	}
+	if lines[2] != "1" {
+		t.Fatalf("netns must contain lo exactly: %q", string(out))
+	}
+	if lines[3] != "0" {
+		t.Fatalf("netns must not contain host ethernet devices: %q", string(out))
+	}
+}
+
+// platformIsolationAvailable 在 probe 成功（err=nil）与失败路径都必须返回而非
+// panic：atomic.Value 禁存 nil，成功路径以非 error 哨兵缓存（曾因 Store(nil) panic）。
+func TestPlatformIsolationAvailableNoPanic(t *testing.T) {
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("platformIsolationAvailable panicked: %v", r)
+		}
+	}()
+	// 单测进程为 test binary（无 __sbx-child 入口），probe 失败路径返回 error；
+	// 成功路径由真实 buildexecd 在验收环境覆盖。此处只断言不 panic。
+	_ = platformIsolationAvailable()
 }

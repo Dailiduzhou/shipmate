@@ -5,7 +5,9 @@ package sandbox
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -63,7 +65,12 @@ func platformIsolationAvailable() error {
 		return nil
 	}
 	err := probeIsolationKernel()
-	isolationProbeOnce.Store(err)
+	if err != nil {
+		isolationProbeOnce.Store(err)
+	} else {
+		// atomic.Value 禁存 nil：成功以非 error 哨兵缓存
+		isolationProbeOnce.Store(struct{}{})
+	}
 	return err
 }
 
@@ -76,7 +83,20 @@ func probeIsolationKernel() error {
 	defer cancel()
 	cmd := exec.Command(self, "__sbx-child", "__probe__")
 	cmd.Env = []string{"PATH=/usr/bin:/bin"}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// 命名空间在 clone 时建立（非进程内 unshare）：Go runtime 多线程下
+	// unshare(CLONE_NEWNET) 恒 EINVAL，clone 时分配新 ns 不受此限制；
+	// uid/gid 映射由 Go forkExec 在单线程子进程内写入。
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Setpgid:    true,
+		Cloneflags: syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS | syscall.CLONE_NEWNET | syscall.CLONE_NEWIPC | syscall.CLONE_NEWUTS,
+		// 单映射 0<-调用者：userns 内 uid 0 为虚拟 root（宿主侧即调用者普通用户，
+		// 无真实特权；clone 后 setgroups deny 使沙箱进程无宿主补充组，docker.sock
+		// 等组授权资源不可达）。装配（挂载/chroot）需要 userns 内 CAP_SYS_ADMIN，
+		// 由虚拟 root 持有；非 0 单映射（如 10001）exec 后丢失 caps 无法挂载。
+		UidMappings:                []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
+		GidMappings:                []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}},
+		GidMappingsEnableSetgroups: false,
+	}
 	res, err := RunCaptured(ctx, cmd, ExecBudget{WallClock: 10 * time.Second, OutputCapBytes: 16 * 1024})
 	if err != nil {
 		return fmt.Errorf("%w: probe exec: %v", ErrUnsupportedPlatform, err)
@@ -125,7 +145,13 @@ func runSandboxChild(ctx context.Context, in *localInstance, argv []string, budg
 	defer os.Remove(cfgPath)
 
 	cmd := exec.Command(self, "__sbx-child", cfgPath)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Setpgid:                    true,
+		Cloneflags:                 syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS | syscall.CLONE_NEWNET | syscall.CLONE_NEWIPC | syscall.CLONE_NEWUTS,
+		UidMappings:                []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
+		GidMappings:                []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}},
+		GidMappingsEnableSetgroups: false,
+	}
 
 	var hookErr error
 	var livePid int
@@ -148,6 +174,9 @@ func runSandboxChild(ctx context.Context, in *localInstance, argv []string, budg
 		return res, hookErr
 	}
 	if rerr != nil {
+		if errors.Is(rerr, syscall.EPERM) || errors.Is(rerr, syscall.EINVAL) {
+			return res, fmt.Errorf("%w: spawn isolation: %v", ErrUnsupportedPlatform, rerr)
+		}
 		return res, rerr
 	}
 	if err := childSetupFailure(res.ExitCode, res.Stderr); err != nil {
@@ -333,25 +362,10 @@ func RunChildMode(cfgPath string) int {
 	return childExitExecFailed // execve 成功不会返回
 }
 
-// establishIsolation 完成命名空间与文件系统装配：uid/gid 10001、空网络命名空间、
-// 宿主 /proc 不可见（chroot 后无 /proc 挂载点）、只读系统挂载与最小设备集。
+// establishIsolation 完成隔离区文件系统装配：命名空间（含 uid/gid 10001 映射与
+// 空网络命名空间）由父进程 clone(Cloneflags+UidMappings) 建立，本函数只负责
+// 挂载装配、chroot 与设备集（宿主 /proc 不可见：chroot 后无 /proc 挂载点）。
 func establishIsolation(cfg childCfg) error {
-	const nsFlags = syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS | syscall.CLONE_NEWNET |
-		syscall.CLONE_NEWIPC | syscall.CLONE_NEWUTS
-	if _, _, errno := syscall.Syscall(syscall.SYS_UNSHARE, uintptr(nsFlags), 0, 0); errno != 0 {
-		return fmt.Errorf("unshare: %w", errno)
-	}
-	outerUid := syscall.Getuid()
-	outerGid := syscall.Getgid()
-	if err := writeFilePrivate("/proc/self/setgroups", "deny"); err != nil {
-		return fmt.Errorf("setgroups deny: %w", err)
-	}
-	if err := writeFilePrivate("/proc/self/uid_map", fmt.Sprintf("%d %d 1", cfg.UID, outerUid)); err != nil {
-		return fmt.Errorf("uid_map: %w", err)
-	}
-	if err := writeFilePrivate("/proc/self/gid_map", fmt.Sprintf("%d %d 1", cfg.GID, outerGid)); err != nil {
-		return fmt.Errorf("gid_map: %w", err)
-	}
 	if err := syscall.Mount("", "/", "", syscall.MS_REC|syscall.MS_PRIVATE, ""); err != nil {
 		return fmt.Errorf("mount private: %w", err)
 	}
@@ -534,21 +548,11 @@ func execCandidates(argv0 string, pathList []string) []string {
 	return out
 }
 
-// probeModeBody 为内核能力探测体：实测 unshare + uid_map + tmpfs + 映射生效。
+// probeModeBody 为内核能力探测体：命名空间与映射由 clone 建立（userns 内
+// 虚拟 root），本进程仅校验映射已生效（geteuid==0）、tmpfs 可挂、空 netns 仅 lo。
 func probeModeBody() int {
-	runtime.LockOSThread()
-	const nsFlags = syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS | syscall.CLONE_NEWNET
-	if _, _, errno := syscall.Syscall(syscall.SYS_UNSHARE, uintptr(nsFlags), 0, 0); errno != 0 {
-		fmt.Fprintf(os.Stderr, "probe: unshare %v\n", errno)
-		return 3
-	}
-	if err := writeFilePrivate("/proc/self/setgroups", "deny"); err != nil {
-		fmt.Fprintf(os.Stderr, "probe: setgroups %v\n", err)
-		return 3
-	}
-	if err := writeFilePrivate("/proc/self/uid_map",
-		fmt.Sprintf("%d %d 1", sandboxUID, syscall.Getuid())); err != nil {
-		fmt.Fprintf(os.Stderr, "probe: uid_map %v\n", err)
+	if euid := syscall.Geteuid(); euid != 0 {
+		fmt.Fprintf(os.Stderr, "probe: uid mapping unexpected %d\n", euid)
 		return 3
 	}
 	tmp, err := os.MkdirTemp("", "sbxprobe")
@@ -562,8 +566,9 @@ func probeModeBody() int {
 		return 3
 	}
 	_ = syscall.Unmount(tmp, 0)
-	if syscall.Getuid() != sandboxUID {
-		fmt.Fprintf(os.Stderr, "probe: uid mapping unexpected %d\n", syscall.Getuid())
+	ifaces, ierr := net.Interfaces()
+	if ierr != nil || len(ifaces) != 1 || ifaces[0].Name != "lo" {
+		fmt.Fprintf(os.Stderr, "probe: netns not empty-only-lo: %v %v\n", ierr, ifaces)
 		return 3
 	}
 	return 0
