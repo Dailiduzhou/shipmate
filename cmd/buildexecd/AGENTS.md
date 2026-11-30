@@ -142,7 +142,10 @@ type BuildExecutor interface {
   进程标记为 SUID_DUMP_DISABLE，此时 Go 父进程 open 子进程 `/proc/<pid>/uid_map`
   写映射会因 procfs dumpability 检查 EACCES（表现为 fork/exec permission denied），
   复位后 userns 单映射 spawn 可用；core dump 受宿主 core_pattern 与专用非特权
-  账号约束。
+  账号约束。宿主防火墙（如 ufw）须放行 `10.77.0.0/16` 入站（沙箱 veth 网段到
+  egress 代理监听端口），否则 TCP SYN 被默认拒绝策略丢弃、正向对照超时；沙箱
+  模板需含宿主 CA 目录（`/etc/ssl/certs`），否则沙箱内 curl 无法校验证书
+  （exit 77）。
 
 ---
 

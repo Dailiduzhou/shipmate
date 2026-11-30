@@ -238,7 +238,9 @@ func runSandboxChild(ctx context.Context, in *localInstance, argv []string, budg
 		}
 		defer syncReader.Close()
 		defer syncWriter.Close()
-		cmd.ExtraFiles = []*os.File{syncWriter} // 子进程 fd 3
+		// 子进程拿到管道读端（fd 3）等待父进程移动 peer 后的同步字节；
+		// 写端留在父进程侧（hook 中写入）。
+		cmd.ExtraFiles = []*os.File{syncReader}
 	}
 
 	var hookErr error
@@ -694,17 +696,30 @@ func setupChildEgress(cfg childCfg) error {
 	return nil
 }
 
-// waitEgressSync 读取父进程经 fd 3 写入的同步字节（管道可设置读截止时间）。
+// waitEgressSync 读取父进程经 fd 3 写入的同步字节。exec 跨进程传递的管道 fd 经
+// os.NewFile 包装后 SetReadDeadline 不支持（"file type does not support deadline"，
+// 2026-11-30 实测），故以 goroutine + 超时 select 实现；超时后子进程随即以装配
+// 失败退出，残留 goroutine 随 fd 关闭自然结束。
 func waitEgressSync(f *os.File, timeout time.Duration) (bool, error) {
-	if err := f.SetReadDeadline(time.Now().Add(timeout)); err != nil {
-		return false, err
+	type result struct {
+		n   int
+		err error
 	}
-	buf := make([]byte, 1)
-	n, err := f.Read(buf)
-	if err != nil {
-		return false, err
+	ch := make(chan result, 1)
+	go func() {
+		buf := make([]byte, 1)
+		n, err := f.Read(buf)
+		ch <- result{n: n, err: err}
+	}()
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			return false, r.err
+		}
+		return r.n == 1, nil
+	case <-time.After(timeout):
+		return false, errors.New("timeout waiting for egress peer move")
 	}
-	return n == 1 && buf[0] == 1, nil
 }
 
 func writeFilePrivate(path, content string) error {

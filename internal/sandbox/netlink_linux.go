@@ -21,7 +21,11 @@ import (
 	"unsafe"
 )
 
-// rtnetlink / 路由 ABI 常量（网络字节序字段按 BigEndian，原生 u32 按 LittleEndian）。
+// rtnetlink / 路由 ABI 常量。rtnetlink 消息（nlmsghdr、rtattr、ifinfomsg、
+// ifaddrmsg、rtmsg）一律为**主机字节序**（与内核 struct 定义一致，x86/amd64 即
+// LittleEndian）；仅 IFA_LOCAL/IFA_ADDRESS/RTA_DST/RTA_GATEWAY 的 IPv4 载荷为
+// 网络字节序（BigEndian）。曾误用 BigEndian 写 nlmsg/rtattr 头导致内核按未知
+// 消息类型静默丢弃、无 ACK、Recvfrom 永久阻塞（2026-11-30 round4 实测）。
 const (
 	rtnlRoute      = 0
 	nlmRequest     = 0x1
@@ -64,13 +68,13 @@ func nextNLSeq() uint32 {
 	return nlseqCounter + uint32(os.Getpid())
 }
 
-// nlAttr 编码一个 rtattr（长度原生序、类型网络序、载荷 4 字节对齐）。
+// nlAttr 编码一个 rtattr（rta_len/rta_type 均主机序、载荷 4 字节对齐）。
 func nlAttr(typ uint16, payload []byte) []byte {
 	rawLen := 4 + len(payload)
 	aligned := (rawLen + nlaAlign - 1) &^ (nlaAlign - 1)
 	buf := make([]byte, aligned)
 	binary.LittleEndian.PutUint16(buf[0:2], uint16(rawLen))
-	binary.BigEndian.PutUint16(buf[2:4], typ)
+	binary.LittleEndian.PutUint16(buf[2:4], typ)
 	copy(buf[4:], payload)
 	return buf
 }
@@ -80,36 +84,36 @@ func nlAttrStr(typ uint16, value string) []byte {
 	return nlAttr(typ, append([]byte(value), 0))
 }
 
-// nlMsg 编码一个 nlmsghdr + body。
+// nlMsg 编码一个 nlmsghdr + body（len/type/flags/seq 均主机序）。
 func nlMsg(typ uint16, flags uint16, seq uint32, body []byte) []byte {
 	buf := make([]byte, 16+len(body))
 	binary.LittleEndian.PutUint32(buf[0:4], uint32(len(buf)))
-	binary.BigEndian.PutUint16(buf[4:6], typ)
-	binary.BigEndian.PutUint16(buf[6:8], flags)
-	binary.BigEndian.PutUint32(buf[8:12], seq)
+	binary.LittleEndian.PutUint16(buf[4:6], typ)
+	binary.LittleEndian.PutUint16(buf[6:8], flags)
+	binary.LittleEndian.PutUint32(buf[8:12], seq)
 	copy(buf[16:], body)
 	return buf
 }
 
-// ifInfMsg 编码 struct ifinfomsg（16 字节，字段按 ABI 布局手写，避免结构体对齐依赖）。
+// ifInfMsg 编码 struct ifinfomsg（16 字节，多字节字段主机序）。
 func ifInfMsg(family uint8, index int32, flags, change uint32) []byte {
 	buf := make([]byte, 16)
 	buf[0] = family
-	binary.BigEndian.PutUint16(buf[2:4], 0)
-	binary.BigEndian.PutUint32(buf[4:8], uint32(index))
-	binary.BigEndian.PutUint32(buf[8:12], flags)
-	binary.BigEndian.PutUint32(buf[12:16], change)
+	binary.LittleEndian.PutUint16(buf[2:4], 0)
+	binary.LittleEndian.PutUint32(buf[4:8], uint32(index))
+	binary.LittleEndian.PutUint32(buf[8:12], flags)
+	binary.LittleEndian.PutUint32(buf[12:16], change)
 	return buf
 }
 
-// ifAddrMsg 编码 struct ifaddrmsg（8 字节）。
+// ifAddrMsg 编码 struct ifaddrmsg（8 字节，index 主机序）。
 func ifAddrMsg(family, prefixlen, flags, scope uint8, index uint32) []byte {
 	buf := make([]byte, 8)
 	buf[0] = family
 	buf[1] = prefixlen
 	buf[2] = flags
 	buf[3] = scope
-	binary.BigEndian.PutUint32(buf[4:8], index)
+	binary.LittleEndian.PutUint32(buf[4:8], index)
 	return buf
 }
 
@@ -275,15 +279,15 @@ func netlinkExec(typ uint16, flags uint16, body []byte) error {
 		if n < 16 {
 			continue
 		}
-		if binary.BigEndian.Uint32(buf[8:12]) != seq {
+		if binary.LittleEndian.Uint32(buf[8:12]) != seq {
 			continue
 		}
-		switch binary.BigEndian.Uint16(buf[4:6]) {
+		switch binary.LittleEndian.Uint16(buf[4:6]) {
 		case nlmsgErrorType:
+			code := int32(binary.LittleEndian.Uint32(buf[16:20]))
 			if n < 20 {
 				return errors.New("netlink: short NLMSG_ERROR")
 			}
-			code := int32(binary.LittleEndian.Uint32(buf[16:20]))
 			if code == 0 {
 				return nil
 			}
