@@ -73,15 +73,19 @@ student-deployer reconcile                  # 期望 journal converged
 Go 版本过低，按官方二进制安装：
 
 ```bash
-curl -fsSL https://go.dev/dl/go1.23.4.linux-amd64.tar.gz -o /tmp/go.tgz
-tar -C /usr/local -xzf /tmp/go.tgz && rm -f /tmp/go.tgz
-export PATH=/usr/local/go/bin:$PATH
+# go.dev 在国内常不可达；用阿里云镜像（同一官方 tarball）
+curl -fsSL https://mirrors.aliyun.com/golang/go1.23.4.linux-amd64.tar.gz -o /tmp/go.tgz
+tar -C /usr/local -xzf /tmp/go.tgz && rm -f /tmp/go.tgz && export PATH=/usr/local/go/bin:$PATH
 ```
 
 拉取源码并构建四个二进制：
 
 ```bash
-git clone https://github.com/Dailiduzhou/shipmate.git /opt/shipmate-src
+# github.com 直连 TLS 不稳时用镜像 tarball（与 git clone 等价）
+mkdir -p /opt/shipmate-src
+curl -fsSL "https://ghfast.top/https://github.com/Dailiduzhou/shipmate/archive/refs/heads/main.tar.gz" \
+  | tar -C /opt/shipmate-src --strip-components=1 -xz
+# 或直连：git clone https://github.com/Dailiduzhou/shipmate.git /opt/shipmate-src
 cd /opt/shipmate-src
 for c in broker buildexecd deployer notifier; do
   go build -trimpath -o /usr/local/bin/student-$c ./cmd/$c
