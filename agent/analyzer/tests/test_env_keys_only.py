@@ -64,8 +64,8 @@ class EnvKeysOnlyTest(unittest.TestCase):
                 self.assertRegex(key, r"^[A-Za-z_][A-Za-z0-9_]*$", f"{name}: malformed key {key}")
 
     def test_envkeys_module_has_no_process_environ_reference(self):
-        with open(__import__("agent.analyzer.envkeys", fromlist=[""]).__file__, "r",
-                  encoding="utf-8") as fh:
+        from agent.analyzer import envkeys
+        with open(envkeys.__file__, "r", encoding="utf-8") as fh:
             module_source = fh.read()
         self.assertNotIn("os.environ", module_source,
                          "envkeys 模块严禁引用进程环境变量")
