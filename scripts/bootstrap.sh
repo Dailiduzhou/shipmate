@@ -270,9 +270,11 @@ enable_ntp_sync() {
   sm_fatal 1 "无法启用任何 NTP 服务"
 }
 
-wait_dpkg_lock() { # wait_dpkg_lock：等待 apt/dpkg/unattended-upgrades 释放锁，超时 120s 即中止
+wait_dpkg_lock() { # wait_dpkg_lock：等待 apt-get/dpkg 进程退出后放行，超时 120s 即中止
+  # 只匹配 apt-get/dpkg：常驻的 unattended-upgrade-shutdown（--wait-for-signal）
+  # 不持有 dpkg 锁，不能纳入等待条件；其真正升级时会派生 apt-get/dpkg 子进程。
   local i=0
-  while pgrep -f 'apt-get|dpkg|unattended-upgr' >/dev/null 2>&1; do
+  while pgrep -f 'apt-get|dpkg' >/dev/null 2>&1; do
     i=$((i + 1))
     [[ $i -ge 120 ]] && sm_fatal 1 "dpkg/apt 锁等待超时（120s）：仍有 apt/dpkg 进程持有锁"
     sleep 1
