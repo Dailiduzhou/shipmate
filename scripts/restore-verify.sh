@@ -43,6 +43,7 @@ set -euo pipefail
 DB_NAME="${STUDENT_DB_NAME:-student}"
 PG_IMAGE="${STUDENT_PG_IMAGE:-postgres:16}"
 IDENTITY_FILE="${AGE_IDENTITY_FILE:-}"
+SECRETS_DIR="${SECRETS_DIR:-/etc/student-app/secrets}"
 BACKUP_PATH="${RESTORE_BACKUP_PATH:-}"
 DOWNLOAD_CMD="${RESTORE_DOWNLOAD_CMD:-}"
 APP_IMAGE="${RESTORE_APP_IMAGE:-}"
@@ -218,6 +219,33 @@ main() {
   # --- 恢复进全新实例 -------------------------------------------------------------
   docker cp "$WORK_DIR/restore.dump" "${PG_NAME}:/tmp/restore.dump"
   docker exec "$PG_NAME" createdb -U postgres "$DB_NAME" >/dev/null
+
+  # 三权分立账号是集群级对象，不在单库 dump 内；空白实例恢复必须先按宿主
+  # secrets 建角色，否则 pg_restore 后的应用以 app_rw/app_migrator 连接会
+  # 报 "role does not exist"。口令来源与 bootstrap.sh 一致（secrets 目录）。
+  if [[ -s $SECRETS_DIR/db_app_password && -s $SECRETS_DIR/db_migrator_password \
+        && -s $SECRETS_DIR/db_backup_password ]] && command -v sha256sum >/dev/null 2>&1; then
+    rw_pw=$(cat "$SECRETS_DIR/db_app_password")
+    mig_pw=$(cat "$SECRETS_DIR/db_migrator_password")
+    bak_pw=$(cat "$SECRETS_DIR/db_backup_password")
+    docker exec -i "$PG_NAME" psql -U postgres -d postgres -X -v ON_ERROR_STOP=1 >/dev/null <<SQL || { err "恢复实例创建三权账号失败"; fail_json "role-bootstrap"; exit 1; }
+DO \$do\$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_rw') THEN
+    CREATE ROLE app_rw LOGIN PASSWORD '${rw_pw//\'/\'\'}';
+  ELSE ALTER ROLE app_rw LOGIN PASSWORD '${rw_pw//\'/\'\'}'; END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_migrator') THEN
+    CREATE ROLE app_migrator LOGIN PASSWORD '${mig_pw//\'/\'\'}';
+  ELSE ALTER ROLE app_migrator LOGIN PASSWORD '${mig_pw//\'/\'\'}'; END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_backup') THEN
+    CREATE ROLE app_backup LOGIN PASSWORD '${bak_pw//\'/\'\'}';
+  ELSE ALTER ROLE app_backup LOGIN PASSWORD '${bak_pw//\'/\'\'}'; END IF;
+END \$do\$;
+GRANT pg_read_all_data TO app_backup;
+SQL
+    info "三权账号已按 secrets 在恢复实例创建（app_rw / app_migrator / app_backup）"
+  else
+    warn "跳过三权账号创建：secrets 不完整，应用 Smoke 可能因 role 缺失失败"
+  fi
   t0="$(date +%s)"
   if ! docker exec "$PG_NAME" pg_restore -U postgres \
         --dbname "$DB_NAME" --no-owner --no-acl --exit-on-error \
