@@ -132,3 +132,10 @@ RESTORE_APP_CONFIG=/etc/student-app/config/prod-cfg-v1.yaml \
 该地址投递（载荷含 `err_code` 与 `runbook_path`）；未配置通道时告警落盘到
 `/var/lib/student-deployer/alerts-undelivered/`，不会静默丢失。
 severity 取值固定为 `P0_CRITICAL` / `P1_HIGH` / `P2_WARN`。
+
+## 10. 端口占用（务必避让）
+
+蓝绿双槽固定占用宿主回环 `18080` 与 `18081`，Caddy 只反代当前活跃槽位。
+任何运维侧的本地监听（告警接收端、调试代理、隧道）都不要使用这两个端口，
+否则下一次发布启动候选槽位会因端口占用失败。本清单示例统一使用 `19081`
+作为告警接收端。
