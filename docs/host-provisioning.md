@@ -157,3 +157,33 @@ severity 取值固定为 `P0_CRITICAL` / `P1_HIGH` / `P2_WARN`。
     --app-id student-app --environment production --summary "..." \
     >> /var/log/student-notifier-alerts.log 2>&1
   ```
+
+## 12. acceptance 套件的宿主前提（实测记录）
+
+harness 只跑用例，不负责起 SUT 与工具链。跑 SEC/DEP/DATA/OPS 前宿主需要：
+
+| 组件 | 用途 | 获取 |
+| --- | --- | --- |
+| `uidmap`（`newuidmap`/`newgidmap`，需 setuid） | rootless BuildKit 的 UID 映射 | `apt install uidmap` |
+| `runc` | BuildKit OCI worker 运行时 | `apt install runc` |
+| `buildkitd` / `buildctl` | 构建执行 | 官方 release 解包到 `/usr/local/bin`（受限网络可走镜像） |
+| `gitleaks` | SEC05 秘密扫描门禁 | 官方 release 解包到 `/usr/local/bin` |
+| `buildexecd` 专用账号 + subuid | 沙箱与 rootless 构建 | `useradd --system buildexecd`；`usermod --add-subuids 100000-165535 --add-subgids 100000-165535 buildexecd` |
+| `cap_net_admin` 文件能力 | 宿主侧 veth 装配 | `setcap cap_net_admin=+ep <bin>/buildexecd` |
+| ufw 放行 `sbxE+` | 沙箱到宿主代理的回环流量 | 由 `bootstrap.sh` 写入 `before.rules` |
+
+套件运行必须显式声明契约模式并隔离宿主路径：
+
+```bash
+export SHIPMATE_STAGE_DIR=/opt/acc-stage
+export SHIPMATE_HOST_CONF_DIR=$SHIPMATE_STAGE_DIR/conf
+export SHIPMATE_DEPLOYER_STATE_DIR=$SHIPMATE_STAGE_DIR/deployer
+export SHIPMATE_DEPLOYER_LOCK=$SHIPMATE_STAGE_DIR/deployer/deployer.lock
+export SHIPMATE_BIN_DIR=$SHIPMATE_STAGE_DIR/bin
+export SHIPMATE_SKIP_BUILD=1
+export SHIPMATE_RELEASE_MODE=fixture
+export SHIPMATE_ALLOWLIST_HOST=goproxy.cn
+export SHIPMATE_BUILDEXECD_TEMPLATE_SRC=/bin
+```
+
+`stage` 阶段构建应用镜像需要可达的 Go 模块源：`SHIPMATE_APP_BUILD_GOPROXY=https://goproxy.cn,direct`。
