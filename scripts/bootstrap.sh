@@ -1026,6 +1026,23 @@ step_firewall() {
     return 0
   fi
 
+  # 沙箱受控出口链路：buildexecd 在宿主侧建 veth（sbxE*），沙箱经该链路访问
+  # 宿主侧白名单代理。ufw 默认 deny incoming 会丢弃这类回环流量，表现为沙箱内
+  # 访问白名单源超时（SEC05/SEC07 正向对照失败）。规则加在 ufw 前置链，先于
+  # 默认拒绝生效；重复执行幂等。
+  if command -v ufw >/dev/null 2>&1 && [[ -f /etc/ufw/before.rules ]]; then
+    if ! grep -q 'sbxE+' /etc/ufw/before.rules 2>/dev/null; then
+      if [[ $DRY_RUN == 1 ]]; then
+        plan "ufw 放行沙箱受控出口接口 sbxE+（before.rules 前置链）"
+      else
+        cp -n /etc/ufw/before.rules /etc/ufw/before.rules.shipmate.bak 2>/dev/null || true
+        sed -i '/^# End required lines/i # 沙箱受控出口链路（buildexecd veth）：允许沙箱到宿主白名单代理的回环流量\n-A ufw-before-input -i sbxE+ -j ACCEPT' /etc/ufw/before.rules
+        ufw reload >/dev/null 2>&1 || true
+        mark_change "ufw 放行 sbxE+ 接口"
+      fi
+    fi
+  fi
+
   local violations
   violations=$(audit_public_listeners | grep -F 'PORT-SCAN: FAIL' || true)
   if [[ -n $violations ]]; then
