@@ -1,4 +1,4 @@
-"""agent.skills 只读 Skill 注册表离线单元测试（注册即校验、写入型拒绝、确定性）。"""
+"""agent.skillruntime 只读 Skill 注册表离线单元测试（注册即校验、写入型拒绝、确定性）。"""
 
 from __future__ import annotations
 
@@ -6,14 +6,14 @@ import itertools
 import json
 import unittest
 
-from agent.skills import (
+from agent.skillruntime import (
     Skill,
     SkillRegistry,
     SkillSecurityError,
     build_default_registry,
     builtin_skills,
 )
-from agent.skills.registry import validate_skill, validate_skill_parameters
+from agent.skillruntime.registry import validate_skill, validate_skill_parameters
 
 SCHEMA = {
     "type": "object",
