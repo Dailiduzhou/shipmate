@@ -23,6 +23,11 @@ import (
 
 // 隔离链建立失败的显式退出码（父进程据此翻译为 ErrIsolationSetup）。
 const (
+	hostCABundle  = "/etc/ssl/certs/ca-certificates.crt"
+	sandboxCAPath = "/run/ca-certificates.crt"
+)
+
+const (
 	childExitUnshareFailed = 66
 	childExitMapFailed     = 67
 	childExitMountFailed   = 68
@@ -356,6 +361,10 @@ func sandboxEgressEnv(proxyAddr string) []string {
 		"HTTPS_PROXY=http://" + proxyAddr,
 		"ALL_PROXY=http://" + proxyAddr,
 		"NO_PROXY=localhost,127.0.0.1",
+		// 沙箱内无 /etc：用只读 bind 的 CA 束做 TLS 校验
+		"SSL_CERT_FILE=" + sandboxCAPath,
+		"CURL_CA_BUNDLE=" + sandboxCAPath,
+		"REQUESTS_CA_BUNDLE=" + sandboxCAPath,
 	}
 }
 
@@ -628,6 +637,20 @@ func establishIsolation(cfg childCfg) error {
 		if err := syscall.Mount("", dst, "",
 			syscall.MS_BIND|syscall.MS_REMOUNT|syscall.MS_RDONLY|syscall.MS_NOSUID|syscall.MS_NODEV, ""); err != nil {
 			return fmt.Errorf("ro remount %s: %w", src, err)
+		}
+	}
+	// 宿主 CA 束只读 bind 到固定路径：沙箱模板不含 /etc，curl 等工具无法校验证书。
+	// 只挂单个文件、不挂 /etc，保持 SEC07「/etc 不可见」的判据。
+	if st, err := os.Stat(hostCABundle); err == nil && st.Mode().IsRegular() {
+		caDst := cfg.Rootfs + sandboxCAPath
+		if err := os.MkdirAll(cfg.Rootfs+"/run", 0o755); err == nil {
+			if f, err := os.OpenFile(caDst, os.O_CREATE|os.O_WRONLY, 0o444); err == nil {
+				_ = f.Close()
+			}
+			if err := syscall.Mount(hostCABundle, caDst, "", syscall.MS_BIND, ""); err == nil {
+				_ = syscall.Mount("", caDst, "",
+					syscall.MS_BIND|syscall.MS_REMOUNT|syscall.MS_RDONLY|syscall.MS_NOSUID, "")
+			}
 		}
 	}
 	if cfg.ProbeSrc != "" {
