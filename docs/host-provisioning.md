@@ -240,6 +240,51 @@ export SHIPMATE_BUILDEXECD_TEMPLATE_SRC=/bin
 
 `stage` 阶段构建应用镜像需要可达的 Go 模块源：`SHIPMATE_APP_BUILD_GOPROXY=https://goproxy.cn,direct`。
 
+### buildexecd 守护进程（SEC05/06/07 前置）
+
+跑 `sec05`/`sec06`/`sec07` 前必须已有以 `buildexecd` 身份运行的 buildexecd
+守护进程（harness 不启动 SUT）。模板只挂 `/bin` 会因缺
+`/lib64/ld-linux-x86-64.so.2` 与 `/usr/lib` 导致沙箱内 `exec` 返回
+`code=70`（`sandbox: isolation setup failed: no such file or directory`），
+suite 首跑即 exit 77 / ERROR。
+
+实际启动参数：
+
+```bash
+setsid nohup sudo -u buildexecd /opt/acc-stage/bin/buildexecd \
+  -socket /opt/acc-stage/buildexecd/buildexecd.sock \
+  -sessions /opt/acc-stage/buildexecd/sessions.json \
+  -state /opt/acc-stage/buildexecd/state \
+  -audit /opt/acc-stage/buildexecd/audit \
+  -preset student-app \
+  -postgres-ref docker.io/library/postgres:16@sha256:07abc3f43c9395b0bdbbab36bc25ddb0e8d83cd4fcafb5fb7d6abe14ff156dd8 \
+  -migrations-sha256 d6f656780f8af6ed651d22c4b882e3674986ff6983d9c20c016129c721d30950 \
+  -migrations-target 2 \
+  -sandbox-backend local \
+  -sandbox-root /opt/acc-stage/buildexecd/sandboxes \
+  -sandbox-template default=/bin,/usr/bin,/lib,/lib64,/usr/lib \
+  -egress-listen 127.0.0.1:0 \
+  -egress-allow-host goproxy.cn \
+  >> /opt/acc-stage/logs/buildexecd.log 2>&1 < /dev/null &
+```
+
+要点：
+- `-sandbox-template` 逗号分隔多源；仅 `/bin` 不够（动态链接二进制需要
+  `/lib64/ld-linux-x86-64.so.2` 与 `/usr/lib`）。
+- `-egress-listen 127.0.0.1:0` 与 `-egress-allow-host goproxy.cn` 必须成对；
+  否则沙箱内 `curl` 报 `Could not resolve host: goproxy.cn`，正向对照失败。
+- `-postgres-ref` 必须 digest-pinned（`@sha256:`）；`-migrations-sha256` /
+  `-migrations-target` 取 `stage.json` 的 `app_image` 值。
+- `/opt/acc-stage/bin/buildexecd` 需 `setcap cap_net_admin=+ep`；
+  `/opt/acc-stage/buildexecd/{state,audit,sandboxes}` 与 `sessions.json`
+  （`{"acceptance": "<>=16 字符 token>"}`）须属 `buildexecd`。
+- 守护进程是 `setsid` 一次性启动；进程消失后 socket 文件会残留，重跑前先
+  `rm -f /opt/acc-stage/buildexecd/buildexecd.sock`，否则客户端连到无人监听的
+  inode，表现为 `ERR_BUILDEXECD_UNAVAILABLE`。
+
+回滚：`pgrep -af buildexecd` 确认 PID 后 `kill <pid>`；`pkill -f` 的匹配串会
+命中执行该命令的 shell 本身，需避免。
+
 ## 13. 系统包与密钥的操作红线
 
 以下四条针对干净镜像与生产宿主，反例均对应已发生过的实际故障：
@@ -271,3 +316,7 @@ export SHIPMATE_BUILDEXECD_TEMPLATE_SRC=/bin
      那等于主动放弃这条通道。
    - **远端常驻 tmux 会话**：先建一个已通过认证、且已是 root 的会话，出事后
      可以直接 attach 回来，不依赖重新认证。
+
+## 15. 已知问题
+
+- `deployer rollback` 成功后只翻转 active/previous，不回退 `last_successful_generation`；随后 apply 同一 generation 的 release 会被 `generation replay rejected (new <= last_successful_generation)` 拦截，需等新 generation 或人工同步该字段。
