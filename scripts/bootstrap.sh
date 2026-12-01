@@ -128,6 +128,19 @@ report() { # report <name> <status:ok|FAIL|note> <detail>：预检/审计机器�
 # ---------------------------------------------------------------------------
 PREFLIGHT_FAILS=0
 
+step_preflight_net() { # 前置网络前提探测：真实执行路径调用 scripts/preflight.sh
+  if [[ $DRY_RUN == 1 ]]; then
+    plan "运行 scripts/preflight.sh 探测 5 条网络前提（dry-run 零副作用，跳过探测）"
+    return 0
+  fi
+  if [[ ${SHIPMATE_SKIP_PREFLIGHT:-0} == 1 ]]; then
+    sm_info "SHIPMATE_SKIP_PREFLIGHT=1：跳过网络前提探测"
+    return 0
+  fi
+  [[ -f $SELF_DIR/preflight.sh ]] || sm_fatal 1 "scripts/preflight.sh 缺失"
+  bash "$SELF_DIR/preflight.sh" || sm_fatal 1 "网络前提探测未通过（详见上方 NET-PREFLIGHT 表）"
+}
+
 step_preflight() {
   sm_step "1/7 系统预检"
 
@@ -246,13 +259,24 @@ enable_ntp_sync() {
     mark_change "启用 chrony"
     return 0
   fi
-  apt-get update -qq >/dev/null 2>&1 || true
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq || sm_fatal 1 "apt-get update 失败（无法安装 systemd-timesyncd）"
+  wait_dpkg_lock
   if apt-get install -y -qq systemd-timesyncd >/dev/null 2>&1 \
      && systemctl enable --now systemd-timesyncd >/dev/null 2>&1; then
     mark_change "安装并启用 systemd-timesyncd"
     return 0
   fi
   sm_fatal 1 "无法启用任何 NTP 服务"
+}
+
+wait_dpkg_lock() { # wait_dpkg_lock：等待 apt/dpkg/unattended-upgrades 释放锁，超时 120s 即中止
+  local i=0
+  while pgrep -f 'apt-get|dpkg|unattended-upgr' >/dev/null 2>&1; do
+    i=$((i + 1))
+    [[ $i -ge 120 ]] && sm_fatal 1 "dpkg/apt 锁等待超时（120s）：仍有 apt/dpkg 进程持有锁"
+    sleep 1
+  done
 }
 
 probe_clock_drift() { # 与权威 HTTP 时钟实测偏差（秒）；不可达返回非零
@@ -412,8 +436,10 @@ install_component() { # install_component <pkg-label> <check-cmd...>
     return 0
   fi
   sm_info "安装组件：$label"
+  export DEBIAN_FRONTEND=noninteractive
   case "$label" in
     python3|age|rclone)
+      wait_dpkg_lock
       apt-get update -qq
       apt-get install -y -qq "$label" || sm_fatal 1 "组件 $label 安装失败"
       ;;
@@ -427,6 +453,7 @@ install_component() { # install_component <pkg-label> <check-cmd...>
         "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://mirrors.aliyun.com/docker-ce/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" \
         > /etc/apt/sources.list.d/docker.list
       mark_change "添加 docker-ce apt 源"
+      wait_dpkg_lock
       apt-get update -qq
       apt-get install -y -qq docker-ce || sm_fatal 1 "docker-ce 安装失败"
       systemctl enable --now docker || sm_fatal 1 "docker 服务启动失败"
@@ -440,6 +467,7 @@ install_component() { # install_component <pkg-label> <check-cmd...>
         "deb [signed-by=/etc/apt/keyrings/caddy.asc] https://dl.cloudsmith.io/public/caddy/stable/deb/debian any-version main" \
         > /etc/apt/sources.list.d/caddy-stable.list
       mark_change "添加 Caddy apt 源"
+      wait_dpkg_lock
       apt-get update -qq
       apt-get install -y -qq caddy || sm_fatal 1 "Caddy 安装失败"
       ;;
@@ -1037,7 +1065,9 @@ step_firewall() {
       else
         cp -n /etc/ufw/before.rules /etc/ufw/before.rules.shipmate.bak 2>/dev/null || true
         sed -i '/^# End required lines/i # 沙箱受控出口链路（buildexecd veth）：允许沙箱到宿主白名单代理的回环流量\n-A ufw-before-input -i sbxE+ -j ACCEPT' /etc/ufw/before.rules
-        ufw reload >/dev/null 2>&1 || true
+        grep -q 'sbxE+' /etc/ufw/before.rules \
+          || sm_fatal 1 "before.rules 插入 sbxE+ 规则失败（写入后复核未命中）"
+        ufw reload || sm_fatal 1 "ufw reload 失败（before.rules 语法或加载错误）"
         mark_change "ufw 放行 sbxE+ 接口"
       fi
     fi
@@ -1145,6 +1175,7 @@ main() {
     sm_info "bootstrap 正式执行 @ $(sm_iso_now)"
   fi
 
+  step_preflight_net
   step_preflight
   step_network
   step_components
