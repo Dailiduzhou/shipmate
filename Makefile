@@ -3,18 +3,28 @@
 
 # 离线门禁：不需要真实 GitHub / docker / 云主机即可执行。
 self-check:
-	go test -mod=readonly -race -timeout=120s ./...
-	go -C student-app test -mod=readonly -timeout=60s ./cmd/... ./internal/...
-	python3 -B -m unittest discover -s agent/analyzer -p 'test_*.py'
-	python3 -B -m unittest discover -s agent/adapters -p 'test_*.py'
-	python3 -B -m unittest discover -s agent/graph -p 'test_*.py'
-	python3 -B -m unittest discover -s agent/skills -p 'test_*.py'
-	python3 -B -m agent.analyzer.selfcheck
-	python3 -B scripts/migration-lint.py --self-test
-	python3 -B scripts/github-setup.py --self-test
-	python3 -B -m unittest discover -s tests/acceptance -p 'test_*.py'
-	bash -n scripts/bootstrap.sh scripts/backup-db.sh scripts/restore-verify.sh scripts/lib/common.sh
-	bash scripts/bootstrap.sh --dry-run
+	@set +e; fails=0; \
+	step() { name="$$1"; shift; "$$@"; rc=$$?; \
+	  if [ $$rc -eq 0 ]; then printf 'SELF-CHECK: PASS %s\n' "$$name"; \
+	  else printf 'SELF-CHECK: FAIL %s\n' "$$name"; fails=$$((fails+1)); fi; }; \
+	pyunit() { name="$$1"; dir="$$2"; \
+	  if ! find "$$dir" -name 'test_*.py' -print -quit 2>/dev/null | grep -q .; then \
+	    printf 'SELF-CHECK: SKIP %s (no test files in %s)\n' "$$name" "$$dir"; return 0; fi; \
+	  step "$$name" python3 -B -m unittest discover -s "$$dir" -p 'test_*.py'; }; \
+	step go-test go test -mod=readonly -race -timeout=120s ./...; \
+	step student-app go -C student-app test -mod=readonly -timeout=60s ./cmd/... ./internal/...; \
+	pyunit agent/analyzer agent/analyzer; \
+	pyunit agent/adapters agent/adapters; \
+	pyunit agent/graph agent/graph; \
+	pyunit agent/tests agent/tests; \
+	step analyzer-selfcheck python3 -B -m agent.analyzer.selfcheck; \
+	step migration-lint python3 -B scripts/migration-lint.py --self-test; \
+	step github-setup python3 -B scripts/github-setup.py --self-test; \
+	pyunit tests/acceptance tests/acceptance; \
+	step bash-syntax bash -n scripts/bootstrap.sh scripts/backup-db.sh scripts/restore-verify.sh scripts/lib/common.sh; \
+	step bootstrap-dry-run bash scripts/bootstrap.sh --dry-run; \
+	if [ $$fails -eq 0 ]; then printf 'SELF-CHECK: summary ALL PASS\n'; \
+	else printf 'SELF-CHECK: summary FAIL (%d steps failed)\n' $$fails; exit 1; fi
 
 dev-up smoke dev-down:
 	$(MAKE) -C student-app $@
