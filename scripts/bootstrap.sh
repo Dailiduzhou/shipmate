@@ -595,7 +595,7 @@ EOF
         printf 'STUDENT_DEPLOYER_BACKUP_SCRIPT=%s/backup-db.sh\n' "$SCRIPTS_INSTALL_DIR"
         if [[ -n $EGRESS_PROXY ]]; then
           printf 'HTTP_PROXY=%s\nHTTPS_PROXY=%s\n' "$EGRESS_PROXY" "$EGRESS_PROXY"
-          printf 'NO_PROXY=127.0.0.1,localhost,::1\n'
+          printf 'NO_PROXY=127.0.0.1,localhost,::1%s\n' "$(no_proxy_external_suffix)"
         fi
       } > "$ETC_DIR/deployer.env"
       chmod 0600 "$ETC_DIR/deployer.env"
@@ -609,7 +609,7 @@ EOF
       else
         {
           printf 'HTTP_PROXY=%s\nHTTPS_PROXY=%s\n' "$EGRESS_PROXY" "$EGRESS_PROXY"
-          printf 'NO_PROXY=127.0.0.1,localhost,::1\n'
+          printf 'NO_PROXY=127.0.0.1,localhost,::1%s\n' "$(no_proxy_external_suffix)"
         } >> "$ETC_DIR/deployer.env"
         mark_change "deployer.env 追加代理配置"
       fi
@@ -687,6 +687,20 @@ JSON
     [[ $s == lib/* ]] && mode=0644
     write_file_if_changed "$SCRIPTS_INSTALL_DIR/$s" "$mode" "$SELF_DIR/$s"
   done
+}
+
+
+# no_proxy_external_suffix 从 profile.conf 的 external_url 提取主机名，拼成
+# NO_PROXY 追加项。Deployer 的外部探活（/readyz）走 external_url，若该主机
+# 未排除会经代理回环，导致切流后复验超时并冻结自动化。
+no_proxy_external_suffix() {
+  local url host
+  url=$(awk -F= '/^external_url=/{print $2; exit}' "$ETC_DIR/profile.conf" 2>/dev/null || true)
+  [[ -n $url ]] || return 0
+  host=${url#*://}
+  host=${host%%/*}
+  host=${host%%:*}
+  [[ -n $host ]] && printf ',%s' "$host"
 }
 
 ensure_secret() { # ensure_secret <filename> <owner> <perms>：存在即保持，绝不轮换/打印
