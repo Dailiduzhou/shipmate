@@ -115,6 +115,24 @@ getcap /usr/local/bin/student-buildexecd
 因此 `profile.conf` 要**先**写 `external_url` 再带 `SHIPMATE_EGRESS_PROXY` 重跑
 bootstrap（幂等，只会补 `deployer.env`）。
 
+### preflight：网络前提探测（bootstrap 真实执行自动调用）
+
+`scripts/preflight.sh` 探测五条网络前提：`go.dev`、`github.com`、
+`proxy.golang.org`、`registry-1.docker.io`、`api.github.com`。单项探测超时
+8s、总耗时上限 60s；直连失败时逐项降级镜像并复测（`go.dev` 降级
+`mirrors.aliyun.com/golang`，`github.com` 降级 `ghfast.top`，
+`proxy.golang.org` 降级 `goproxy.cn`，`registry-1.docker.io` 降级 docker
+镜像站；`api.github.com` 无标准镜像，直连不通即失败）。结果逐项打印为表，
+任一关键项"直连与降级均不通"才 exit 1。
+
+bootstrap 真实执行路径会自动调用本脚本；`--dry-run` 与
+`SHIPMATE_SKIP_PREFLIGHT=1` 均跳过（dry-run 零网络副作用）。
+
+```bash
+bash scripts/preflight.sh                       # 手动探测并打印结果表
+SHIPMATE_SKIP_PREFLIGHT=1 scripts/bootstrap.sh  # 显式跳过网络前提探测
+```
+
 ## 8. 备份恢复验证（OPS01 等价）
 
 ```bash
@@ -191,3 +209,35 @@ export SHIPMATE_BUILDEXECD_TEMPLATE_SRC=/bin
 ```
 
 `stage` 阶段构建应用镜像需要可达的 Go 模块源：`SHIPMATE_APP_BUILD_GOPROXY=https://goproxy.cn,direct`。
+
+## 13. 系统包与密钥的操作红线
+
+以下四条针对干净镜像与生产宿主，反例均对应已发生过的实际故障：
+
+1. **禁止在干净镜像上批量 `apt-get install`**：先 `apt-get install --dry-run`
+   看清会连带升级哪些包；出现 `openssh-server` / `libpam` / `containerd`
+   就拆开单独处理，并先确认 sshd 仍可用。
+   实际事故：执行一条 `apt-get install -y uidmap runc` 后，三把密钥与密码
+   同时 `Permission denied`，宿主失联。已确认的现象是 22 端口照常响应、
+   host key 未变、同时 `readyz` 返回 502；根因未在机器上验证（最可能是
+   批量安装连带升级并重启 sshd/containerd，认证栈与运行进程不匹配）。
+2. **禁止 `tar -C /` 之类以 root 向根目录解包**：一律解到 `/usr/local/bin`
+   等明确路径。风险在于包内容一旦与预期不符（下载到错误页面、上游改布局），
+   就会在无人察觉时覆盖系统文件；同一脚本里还有别的写操作时，事后无法
+   判断破坏来自哪一步。
+3. **改 SSH / PAM / 账户相关状态必须单独一步**，改完立即用**新连接**验证，
+   且事先备份 authorized_keys。
+   反例后果：与批量安装混在同一脚本里，失败时无法定位是哪一步改坏了登录，
+   也没有可回滚的密钥备份。
+4. **高危操作前先确认有一条可用登录路径**（非 root 账号或控制台），否则
+   不得继续。
+   实际事故：唯一的登录路径恰好就是被改坏的那条，机器既无法登录也无法重置，
+   只能等有人在控制台前。
+
+   可用的备用通道有两条，应当都留：
+   - **SSH 连接复用**：`ControlMaster auto` + `ControlPersist` 设长（例如 12h）。
+     sshd 重启不会杀掉已建立的会话，认证只在建连时使用；master 活着就能继续
+     开新通道进去修。**注意不要在有风险的操作脚本里传 `ControlPath=none`**，
+     那等于主动放弃这条通道。
+   - **远端常驻 tmux 会话**：先建一个已通过认证、且已是 root 的会话，出事后
+     可以直接 attach 回来，不依赖重新认证。
