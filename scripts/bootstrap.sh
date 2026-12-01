@@ -602,7 +602,25 @@ EOF
       mark_change "写入 $ETC_DIR/deployer.env"
     fi
   else
-    # 已存在时只补齐代理项，保持既有的 token 等敏感行不动
+    # 已存在时：补齐缺失的代理项，并把 external_url 主机并进 NO_PROXY 行；
+    # 其余行（含 token）保持不动。
+    if [[ -n $EGRESS_PROXY ]] && grep -q '^HTTPS_PROXY=' "$ETC_DIR/deployer.env"; then
+      local suffix cur
+      suffix=$(no_proxy_external_suffix)
+      cur=$(grep -m1 '^NO_PROXY=' "$ETC_DIR/deployer.env" 2>/dev/null || true)
+      if [[ -n $suffix && "$cur" != *"${suffix#,}"* ]]; then
+        if [[ $DRY_RUN == 1 ]]; then
+          plan "deployer.env NO_PROXY 追加 ${suffix#,}"
+        else
+          if [[ -n $cur ]]; then
+            sed -i "s|^NO_PROXY=.*|NO_PROXY=127.0.0.1,localhost,::1${suffix}|" "$ETC_DIR/deployer.env"
+          else
+            printf 'NO_PROXY=127.0.0.1,localhost,::1%s\n' "$suffix" >> "$ETC_DIR/deployer.env"
+          fi
+          mark_change "deployer.env NO_PROXY 追加 ${suffix#,}"
+        fi
+      fi
+    fi
     if [[ -n $EGRESS_PROXY ]] && ! grep -q '^HTTPS_PROXY=' "$ETC_DIR/deployer.env"; then
       if [[ $DRY_RUN == 1 ]]; then
         plan "deployer.env 追加 EGRESS_PROXY 与 NO_PROXY"
