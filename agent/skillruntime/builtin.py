@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from agent.skills.registry import Skill, SkillRegistry
+from agent.skillruntime.registry import Skill, SkillRegistry
 
 
 _CONTAINERIZE_PARAMS = {
