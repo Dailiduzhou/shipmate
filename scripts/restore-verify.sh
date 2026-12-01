@@ -31,7 +31,7 @@
 #   RESTORE_APP_IMAGE       只读应用容器镜像（含 @sha256:digest；未提供且未
 #                           --skip-app-smoke 时硬性报错）
 #   RESTORE_APP_CONFIG      应用配置 yaml（bind 只读挂载到 /run/config/app.yaml）
-#   STUDENT_DB_NAME         数据库名（默认 student）
+#   STUDENT_DB_NAME         数据库名（默认 student_app，与 bootstrap.sh 一致）
 #   STUDENT_PG_IMAGE        PostgreSQL 镜像（默认 postgres:16）
 #   RESTORE_EXPECTED_SHA256 备份期望 SHA256（可选）
 #   RESTORE_EXPECTED_MAX_VERSION  期望 schema_migrations 最高版本（可选）
@@ -40,7 +40,7 @@
 #
 set -euo pipefail
 
-DB_NAME="${STUDENT_DB_NAME:-student}"
+DB_NAME="${STUDENT_DB_NAME:-student_app}"
 PG_IMAGE="${STUDENT_PG_IMAGE:-postgres:16}"
 IDENTITY_FILE="${AGE_IDENTITY_FILE:-}"
 SECRETS_DIR="${SECRETS_DIR:-/etc/student-app/secrets}"
@@ -219,6 +219,39 @@ main() {
   # --- 恢复进全新实例 -------------------------------------------------------------
   docker cp "$WORK_DIR/restore.dump" "${PG_NAME}:/tmp/restore.dump"
   docker exec "$PG_NAME" createdb -U postgres "$DB_NAME" >/dev/null
+
+  # 三权分立账号是集群级对象，不在单库 dump 内；空白实例恢复必须先按宿主
+  # secrets 建角色，否则应用以 app_rw/app_migrator 连接会报 "role does not exist"。
+  # 口令可能含 $ ` \ 等字符：SQL 用占位符 + sed 单引号转义注入，避免 shell 二次展开。
+  if [[ -s $SECRETS_DIR/db_app_password && -s $SECRETS_DIR/db_migrator_password \
+        && -s $SECRETS_DIR/db_backup_password ]]; then
+    sql_escape() { printf '%s' "$1" | sed "s/'/''/g"; }
+    cat > "$WORK_DIR/roles.sql" <<'SQL'
+DO $do$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_rw') THEN
+    CREATE ROLE app_rw LOGIN PASSWORD '__RW_PW__';
+  ELSE ALTER ROLE app_rw LOGIN PASSWORD '__RW_PW__'; END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_migrator') THEN
+    CREATE ROLE app_migrator LOGIN PASSWORD '__MIG_PW__';
+  ELSE ALTER ROLE app_migrator LOGIN PASSWORD '__MIG_PW__'; END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_backup') THEN
+    CREATE ROLE app_backup LOGIN PASSWORD '__BAK_PW__';
+  ELSE ALTER ROLE app_backup LOGIN PASSWORD '__BAK_PW__'; END IF;
+END $do$;
+GRANT pg_read_all_data TO app_backup;
+SQL
+    sed -i "s|__RW_PW__|$(sql_escape "$(cat "$SECRETS_DIR/db_app_password")")|g; \
+            s|__MIG_PW__|$(sql_escape "$(cat "$SECRETS_DIR/db_migrator_password")")|g; \
+            s|__BAK_PW__|$(sql_escape "$(cat "$SECRETS_DIR/db_backup_password")")|g" "$WORK_DIR/roles.sql"
+    if ! docker exec -i "$PG_NAME" psql -U postgres -d postgres -X -v ON_ERROR_STOP=1 \
+          < "$WORK_DIR/roles.sql" >/dev/null 2>&1; then
+      err "恢复实例创建三权账号失败"
+      exit 1
+    fi
+    log "三权账号已按 secrets 在恢复实例创建（app_rw / app_migrator / app_backup）"
+  else
+    err "跳过三权账号创建：secrets 不完整，应用 Smoke 可能因 role 缺失失败"
+  fi
 
   # 三权分立账号是集群级对象，不在单库 dump 内；空白实例恢复必须先按宿主
   # secrets 建角色，否则 pg_restore 后的应用以 app_rw/app_migrator 连接会
