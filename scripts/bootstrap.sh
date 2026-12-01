@@ -774,6 +774,58 @@ ensure_secret() { # ensure_secret <filename> <owner> <perms>：存在即保持�
 }
 
 # ---------------------------------------------------------------------------
+# buildexecd 沙箱账号（acceptance 宿主前提，幂等）
+# ---------------------------------------------------------------------------
+ensure_buildexecd_account() {
+  local stage_dir=${SHIPMATE_STAGE_DIR:-/opt/acc-stage}
+  if ! id buildexecd >/dev/null 2>&1; then
+    if [[ $DRY_RUN == 1 ]]; then
+      plan "useradd --system --create-home --shell /usr/sbin/nologin buildexecd"
+    else
+      useradd --system --create-home --shell /usr/sbin/nologin buildexecd \
+        || sm_fatal 1 "useradd buildexecd 失败"
+      mark_change "创建 buildexecd 系统账号"
+    fi
+  fi
+  if ! id -nG buildexecd 2>/dev/null | grep -qw docker; then
+    if [[ $DRY_RUN == 1 ]]; then
+      plan "usermod -aG docker buildexecd"
+    else
+      usermod -aG docker buildexecd || sm_fatal 1 "buildexecd 加入 docker 组失败"
+      mark_change "buildexecd 加入 docker 组"
+    fi
+  fi
+  if ! grep -q '^buildexecd:100000:65536$' /etc/subuid 2>/dev/null; then
+    if [[ $DRY_RUN == 1 ]]; then
+      plan "usermod --add-subuids 100000-165535 buildexecd"
+    else
+      usermod --add-subuids 100000-165535 buildexecd || sm_fatal 1 "buildexecd subuid 配置失败"
+      mark_change "buildexecd subuid 100000-165535"
+    fi
+  fi
+  if ! grep -q '^buildexecd:100000:65536$' /etc/subgid 2>/dev/null; then
+    if [[ $DRY_RUN == 1 ]]; then
+      plan "usermod --add-subgids 100000-165535 buildexecd"
+    else
+      usermod --add-subgids 100000-165535 buildexecd || sm_fatal 1 "buildexecd subgid 配置失败"
+      mark_change "buildexecd subgid 100000-165535"
+    fi
+  fi
+  local d
+  for d in "$stage_dir/buildexecd" "$stage_dir/logs"; do
+    if [[ -d $d ]] && [[ $(stat -c '%U:%G:%a' "$d" 2>/dev/null) == buildexecd:buildexecd:750 ]]; then
+      continue   # 属主与权限已收敛，零变更
+    fi
+    if [[ $DRY_RUN == 1 ]]; then
+      plan "install -d -o buildexecd -g buildexecd -m 0750 $d"
+    else
+      install -d -o buildexecd -g buildexecd -m 0750 "$d" || sm_fatal 1 "buildexecd 目录准备失败：$d"
+      mark_change "buildexecd 目录属主/权限收敛 $d"
+    fi
+  done
+}
+
+# ---------------------------------------------------------------------------
 # Step 5：内部网络 + PostgreSQL 16 容器 + 三权分立账号
 # ---------------------------------------------------------------------------
 step_database() {
@@ -1182,6 +1234,7 @@ main() {
   step_network
   step_components
   step_dirs_secrets
+  ensure_buildexecd_account
   step_database
   step_timers
   step_firewall
