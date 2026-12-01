@@ -66,3 +66,31 @@ systemctl start student-deployer.service   # 期望：无 ERR_* 且 readyz 200
 scripts/backup-db.sh && echo backup-ok      # 期望退出 0 且产物已上传远端
 student-deployer reconcile                  # 期望 journal converged
 ```
+
+## 0. 源码与二进制（空白主机第一步）
+
+宿主需要 Go 1.23 及以上（`go.mod` 声明 `go 1.23.0`）。Ubuntu 22.04 仓库自带的
+Go 版本过低，按官方二进制安装：
+
+```bash
+curl -fsSL https://go.dev/dl/go1.23.4.linux-amd64.tar.gz -o /tmp/go.tgz
+tar -C /usr/local -xzf /tmp/go.tgz && rm -f /tmp/go.tgz
+export PATH=/usr/local/go/bin:$PATH
+```
+
+拉取源码并构建四个二进制：
+
+```bash
+git clone https://github.com/Dailiduzhou/shipmate.git /opt/shipmate-src
+cd /opt/shipmate-src
+for c in broker buildexecd deployer notifier; do
+  go build -trimpath -o /usr/local/bin/student-$c ./cmd/$c
+done
+chmod 0755 /usr/local/bin/student-*
+# buildexecd 需要宿主侧 CAP_NET_ADMIN 装配沙箱受控出口（veth + 白名单代理）
+setcap cap_net_admin=+ep /usr/local/bin/student-buildexecd
+getcap /usr/local/bin/student-buildexecd
+```
+
+`bootstrap.sh` 只安装 systemd 单元与目录结构；二进制与文件能力由本步骤提供，
+缺失时 `student-deployer.timer` 会启动失败并在日志中明确提示。
