@@ -94,3 +94,41 @@ getcap /usr/local/bin/student-buildexecd
 
 `bootstrap.sh` 只安装 systemd 单元与目录结构；二进制与文件能力由本步骤提供，
 缺失时 `student-deployer.timer` 会启动失败并在日志中明确提示。
+
+## 7. 受限网络的环境前提（实测记录）
+
+空白主机在受限网络下需要这些前置，否则对应步骤会失败。它们属于**环境前提**，
+不是流程暗改：
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| `go build` 超时 | `proxy.golang.org` 不可达 | `export GOPROXY=https://goproxy.cn,direct` |
+| docker 拉镜像失败 | `registry-1.docker.io` 不可达 | 配镜像加速器或 `HTTPS_PROXY` |
+| Deployer 拉 manifest 超时 | `release-assets.githubusercontent.com` / `raw.githubusercontent.com` 不可达 | `SHIPMATE_EGRESS_PROXY` 传入代理；bootstrap 会把 `HTTP(S)_PROXY` 与 `NO_PROXY` 写入 `deployer.env` |
+| 切流后复验超时并冻结自动化 | 外部探活 `external_url` 被代理劫持 | `NO_PROXY` 必须包含 `profile.conf` 的 `external_url` 主机（bootstrap 自动追加，见下） |
+
+`NO_PROXY` 由 bootstrap 从 `profile.conf` 的 `external_url` 自动提取主机名追加，
+因此 `profile.conf` 要**先**写 `external_url` 再带 `SHIPMATE_EGRESS_PROXY` 重跑
+bootstrap（幂等，只会补 `deployer.env`）。
+
+## 8. 备份恢复验证（OPS01 等价）
+
+```bash
+AGE_IDENTITY_FILE=/etc/student-app/secrets/backup_age.key \
+RESTORE_BACKUP_PATH="$(ls -t /var/lib/student-backup/remote/*.dump.age | head -1)" \
+RESTORE_APP_IMAGE="$(python3 -c 'import json;print(json.load(open("/var/lib/student-deployer/state.json"))["active_image"])')" \
+RESTORE_APP_CONFIG=/etc/student-app/config/prod-cfg-v1.yaml \
+  scripts/restore-verify.sh
+```
+
+恢复实例是集群级空白 PG：脚本会按宿主 `secrets/` 先建三权账号，再做
+`pg_restore`，最后以只读应用容器跑 `/readyz` 与业务 Smoke。默认库名
+`student_app`（与 `bootstrap.sh` 一致）。红线：RTO ≤ 3600s、RPO ≤ 86400s。
+
+## 9. 独立告警通道
+
+`notifier.json` 的 `channels` 支持 feishu / dingtalk / wecom / smtp，任一通道
+启用后 `student-notifier alert --severity ... --err-code ... --summary ...` 即向
+该地址投递（载荷含 `err_code` 与 `runbook_path`）；未配置通道时告警落盘到
+`/var/lib/student-deployer/alerts-undelivered/`，不会静默丢失。
+severity 取值固定为 `P0_CRITICAL` / `P1_HIGH` / `P2_WARN`。
