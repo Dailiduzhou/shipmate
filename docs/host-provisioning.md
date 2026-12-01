@@ -139,3 +139,21 @@ severity 取值固定为 `P0_CRITICAL` / `P1_HIGH` / `P2_WARN`。
 任何运维侧的本地监听（告警接收端、调试代理、隧道）都不要使用这两个端口，
 否则下一次发布启动候选槽位会因端口占用失败。本清单示例统一使用 `19081`
 作为告警接收端。
+
+## 11. 幂等与告警留痕（验收证据要求）
+
+- `bootstrap.sh` 的幂等复跑必须落盘，复跑判据是日志末行 `changes=0`：
+
+  ```bash
+  SHIPMATE_EGRESS_PROXY=... scripts/bootstrap.sh > /var/log/shipmate-bootstrap-rerun.log 2>&1
+  tail -1 /var/log/shipmate-bootstrap-rerun.log   # 期望 changes=0
+  ```
+
+- `student-notifier alert` 的投递结果（含 `alert_id`）默认只打到 stderr，验收时
+  必须重定向留痕，否则告警 ID 无法事后核对：
+
+  ```bash
+  student-notifier alert --severity P1_HIGH --err-code ERR_BACKUP_FAILED \
+    --app-id student-app --environment production --summary "..." \
+    >> /var/log/student-notifier-alerts.log 2>&1
+  ```
