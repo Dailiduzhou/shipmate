@@ -242,9 +242,9 @@ DO \$do\$ BEGIN
 END \$do\$;
 GRANT pg_read_all_data TO app_backup;
 SQL
-    info "三权账号已按 secrets 在恢复实例创建（app_rw / app_migrator / app_backup）"
+    log "三权账号已按 secrets 在恢复实例创建（app_rw / app_migrator / app_backup）"
   else
-    warn "跳过三权账号创建：secrets 不完整，应用 Smoke 可能因 role 缺失失败"
+    err "跳过三权账号创建：secrets 不完整，应用 Smoke 可能因 role 缺失失败"
   fi
   t0="$(date +%s)"
   if ! docker exec "$PG_NAME" pg_restore -U postgres \
