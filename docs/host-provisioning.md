@@ -133,6 +133,36 @@ bash scripts/preflight.sh                       # 手动探测并打印结果表
 SHIPMATE_SKIP_PREFLIGHT=1 scripts/bootstrap.sh  # 显式跳过网络前提探测
 ```
 
+### raw.githubusercontent.com 慢 IP 导致 TLS 握手超时
+
+`raw.githubusercontent.com` 解析到慢 IP 时，Go 客户端会在 TLS 握手阶段超时
+（deployer 报 `ERR_MANIFEST_UNAUTHORIZED`，日志为 `net/http: TLS handshake timeout`）。
+把域名临时钉到可用 IP：
+
+```bash
+printf '185.199.109.133 raw.githubusercontent.com # shipmate-pin\n' >> /etc/hosts
+```
+
+回滚：删掉带 `# shipmate-pin` 标记的那行。
+
+```bash
+sed -i '/# shipmate-pin$/d' /etc/hosts
+```
+
+### ghcr 层拉不动：离线搬镜像
+
+目标机 `docker pull ghcr.io/...` 拉不动层时，在本机（能拉通的机器）拉取后离线搬运：
+
+```bash
+docker pull ghcr.io/shipmatedev/student-app:<tag>
+docker save ghcr.io/shipmatedev/student-app:<tag> | gzip | ssh <host> 'gunzip | docker load'
+```
+
+再到目标机重试一次 `docker pull ghcr.io/shipmatedev/student-app:<tag>`：本地已有层，
+只会补写 manifest 的 RepoDigest（`docker inspect` 可确认）。
+
+回滚：`docker rmi ghcr.io/shipmatedev/student-app:<tag>`（仅删除载入的镜像）。
+
 ## 8. 备份恢复验证（OPS01 等价）
 
 ```bash
@@ -190,7 +220,7 @@ harness 只跑用例，不负责起 SUT 与工具链。跑 SEC/DEP/DATA/OPS 前�
 | `runc` | BuildKit OCI worker 运行时 | `apt install runc` |
 | `buildkitd` / `buildctl` | 构建执行 | 官方 release 解包到 `/usr/local/bin`（受限网络可走镜像） |
 | `gitleaks` | SEC05 秘密扫描门禁 | 官方 release 解包到 `/usr/local/bin` |
-| `buildexecd` 专用账号 + subuid | 沙箱与 rootless 构建 | `useradd --system buildexecd`；`usermod --add-subuids 100000-165535 --add-subgids 100000-165535 buildexecd` |
+| `buildexecd` 专用账号 + subuid | 沙箱与 rootless 构建 | 由 `bootstrap.sh` 承担（幂等建账号、加 docker 组、补 subuid/subgid，并 chown `$SHIPMATE_STAGE_DIR/{buildexecd,logs}`） |
 | `cap_net_admin` 文件能力 | 宿主侧 veth 装配 | `setcap cap_net_admin=+ep <bin>/buildexecd` |
 | ufw 放行 `sbxE+` | 沙箱到宿主代理的回环流量 | 由 `bootstrap.sh` 写入 `before.rules` |
 
