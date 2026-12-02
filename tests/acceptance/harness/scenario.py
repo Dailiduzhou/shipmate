@@ -32,6 +32,13 @@ class DeployScenario:
         self.factory = factory
         self.stage = stage
         self._baseline: Optional[dict] = None
+        # 独立验收 Caddy（admin 2099 / 站点 19080），与宿主 :80/2019 完全隔离。
+        # 无 root 的离线单测环境可能无法写宿主配置；失败交给 entry 探针报告，
+        # 不在构造期抛异常（否则整批用例会以 ERROR 而非可诊断的 SKIP 结束）。
+        try:
+            stage.start_caddy()
+        except Exception:  # noqa: BLE001
+            pass
 
     # ------------------------------------------------------------------
     # deployer process driving
@@ -260,7 +267,15 @@ class DeployScenario:
             if src.exists():
                 shutil.move(str(src), str(archive / name))
         blank_caddy = conf / "Caddyfile"
-        blank_caddy.write_text(":80 {\n\trespond 503\n}\n", encoding="utf-8")
+        # 空白路由也必须带独立 admin 块：裸 :80 会被任何 caddy reload 加载后
+        # 抢占宿主 :80（历史 503 根因）。
+        blank_caddy.write_text(
+            "{\n"
+            f"\tadmin {self.cfg.deployer.admin_addr}\n"
+            "}\n"
+            f"{self.cfg.deployer.listen_addr} {{\n"
+            "\trespond 503\n"
+            "}\n", encoding="utf-8")
         reloaded = run([self.cfg.deployer.caddy_bin, "reload", "--config",
                         str(blank_caddy), "--adapter", "caddyfile"], timeout=30)
         if not reloaded.ok:

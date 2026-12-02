@@ -18,6 +18,8 @@ type Profile struct {
 	CORSMode    string   // open | allowlist
 	ExternalURL string   // 真实外部入口基址（探活/ServerName 来源）
 	CORSOrigins []string // cors_mode=allowlist 时的精确来源清单
+	AdminAddr   string   // Caddy admin 监听（默认 localhost:2019）
+	ListenAddr  string   // Caddy 站点监听（默认 :80）
 }
 
 // 支持的档位全集（Fail-Closed：未知档位直接报错，绝不猜测默认值）。
@@ -74,6 +76,10 @@ func LoadProfile(path string) (Profile, error) {
 					}
 				}
 			}
+		case "admin_addr":
+			prof.AdminAddr = val
+		case "listen_addr":
+			prof.ListenAddr = val
 		default:
 			return Profile{}, fmt.Errorf("profile.conf: unknown key %q", key)
 		}
@@ -83,13 +89,20 @@ func LoadProfile(path string) (Profile, error) {
 			return Profile{}, fmt.Errorf("profile.conf: required key %q missing", key)
 		}
 	}
+	if prof.AdminAddr == "" {
+		prof.AdminAddr = "localhost:2019"
+	}
+	if prof.ListenAddr == "" {
+		prof.ListenAddr = ":80"
+	}
 	return prof, nil
 }
 
 // Route 由档位派生渲染输入：auto 档取 external_url 的主机名，
 // allowlist 档取 cors_origins 精确来源清单。缺失即报错（Fail-Closed）。
 func (p Profile) Route(activePort int) (Route, error) {
-	route := Route{ActivePort: activePort, TLSMode: p.TLSMode, CorsMode: p.CORSMode}
+	route := Route{ActivePort: activePort, TLSMode: p.TLSMode, CorsMode: p.CORSMode,
+		AdminAddr: p.AdminAddr, ListenAddr: p.ListenAddr}
 	if p.TLSMode == "auto" {
 		if p.ExternalURL == "" {
 			return Route{}, fmt.Errorf("tls_mode=auto requires external_url in profile.conf")

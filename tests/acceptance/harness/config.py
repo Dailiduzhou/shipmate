@@ -141,6 +141,8 @@ class DeployerConfig:
     templates_dir: Path = Path("")       # /opt/student-app/templates (from student-ops/templates)
     caddy_bin: str = "caddy"
     entry_url: str = ""                   # real external entry (Caddy), e.g. http://127.0.0.1
+    admin_addr: str = "localhost:2099"    # 验收独立 Caddy admin（生产默认 2019 不受影响）
+    listen_addr: str = ":19080"           # 验收独立 Caddy 站点监听（生产默认 :80 不受影响）
     slot_blue: str = "127.0.0.1:28080"
     slot_green: str = "127.0.0.1:28081"
     manifest_flag: str = "--manifest"
@@ -279,7 +281,9 @@ class Config:
             secrets_dir=Path(_env("SHIPMATE_HOST_SECRETS_DIR", conf_dir / "secrets")),
             templates_dir=Path(_env("SHIPMATE_TEMPLATES_DIR", "/opt/student-app/templates")),
             caddy_bin=_env("SHIPMATE_CADDY_BIN", "caddy"),
-            entry_url=_env("SHIPMATE_EXTERNAL_ENTRY", "http://127.0.0.1").rstrip("/"),
+            entry_url=_env("SHIPMATE_EXTERNAL_ENTRY", "http://127.0.0.1:19080").rstrip("/"),
+            admin_addr=_env("SHIPMATE_CADDY_ADMIN_ADDR", "localhost:2099"),
+            listen_addr=_env("SHIPMATE_CADDY_LISTEN_ADDR", ":19080"),
             manifest_flag=_env("SHIPMATE_DEPLOYER_MANIFEST_FLAG", "--manifest"),
             status_json_flag=_env("SHIPMATE_DEPLOYER_STATUS_FLAG", "--json"),
             events_file=Path(_env("SHIPMATE_DEPLOY_EVENTS_FILE", state_dir / "deploy-events.jsonl")),
@@ -358,7 +362,7 @@ class Config:
         return self.deployer.entry_url
 
     def slot_url(self, slot: str) -> str:
-        port = {"blue": 18080, "green": 18081}[slot]
+        port = self.slot_ports[slot]
         return f"http://127.0.0.1:{port}"
 
     def opposite_slot(self, slot: str) -> str:

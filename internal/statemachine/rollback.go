@@ -165,6 +165,9 @@ func (m *Machine) swapActiveWithPrevious(st *State) error {
 	st.PreviousImage = oldActive.ActiveImage
 	st.PreviousSourceSHA = oldActive.ActiveSourceSHA
 	st.PreviousGeneration = oldActive.ActiveGeneration
+	// 回退后 last_successful_generation 必须同步为回退后的 active generation，
+	// 否则后续 apply 会因 generation replay（new <= last_successful）被拦截。
+	st.LastSuccessfulGeneration = st.ActiveGeneration
 	if err := st.Save(m.Paths.StateFile, m.now()); err != nil {
 		return fmt.Errorf("persist rollback state: %w", err)
 	}

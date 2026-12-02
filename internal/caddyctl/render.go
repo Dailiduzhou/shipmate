@@ -20,12 +20,20 @@ type Route struct {
 	CorsMode       string
 	ServerName     string
 	AllowedOrigins []string
+	AdminAddr      string // Caddy admin 监听（默认 localhost:2019）
+	ListenAddr     string // Caddy 站点监听（默认 :80）
 }
 
 var dnsName = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$`)
 
 // Render renders a fixed, trusted template using validated profile fields.
 func Render(templatePath string, route Route) ([]byte, error) {
+	if route.AdminAddr == "" {
+		route.AdminAddr = "localhost:2019"
+	}
+	if route.ListenAddr == "" {
+		route.ListenAddr = ":80"
+	}
 	if route.ActivePort < 1024 || route.ActivePort > 65535 {
 		return nil, fmt.Errorf("unknown slot port %d", route.ActivePort)
 	}

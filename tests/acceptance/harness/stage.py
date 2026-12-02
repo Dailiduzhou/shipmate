@@ -207,6 +207,10 @@ class Stage:
         host = parsed.hostname or "127.0.0.1"
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         try:
+            self.start_caddy()
+        except Exception as exc:  # noqa: BLE001 - 探针必须返回原因而不是抛出
+            return f"acceptance caddy start failed: {exc}"
+        try:
             with socket.create_connection((host, port), timeout=3):
                 return None
         except OSError:
@@ -446,7 +450,9 @@ class Stage:
         d.profile_file.write_text(
             "# acceptance profile (student-ops Caddyfile.tmpl档位)\n"
             "tls_mode=http\ncors_mode=open\n"
-            f"external_url={self.cfg.deployer.entry_url}\n", encoding="utf-8")
+            f"external_url={self.cfg.deployer.entry_url}\n"
+            f"admin_addr={self.cfg.deployer.admin_addr}\n"
+            f"listen_addr={self.cfg.deployer.listen_addr}\n", encoding="utf-8")
         # secrets: generated when PG is stage-created; otherwise bootstrapped.
         pw = self.state.get("account_passwords")
         if pw:
@@ -987,6 +993,53 @@ class Stage:
         log = proc.log_text()
         proc.kill()
         raise EnvNotProvisioned("buildexecd did not come up: " + log[-2000:])
+
+    def start_caddy(self) -> None:
+        """独立验收 Caddy 进程：admin 2099 / 站点 19080，绝不触碰宿主 :80/2019。"""
+        if "caddy" in self.daemons:
+            return
+        if self._tcp_listening("127.0.0.1", 2099):
+            # 已由前一次 stage/用例进程拉起的独立 Caddy 尚在运行。
+            return
+        caddyfile = Path(self.cfg.deployer.conf_dir) / "Caddyfile"
+        caddyfile.parent.mkdir(parents=True, exist_ok=True)
+        # 总是写独立空白配置：确保 admin 2099 / 站点 19080，绝不读取生产
+        # 写入的旧配置（其中可能含 admin localhost:2019 / :80）。
+        caddyfile.write_text(
+            "{\n"
+            f"\tadmin {self.cfg.deployer.admin_addr}\n"
+            "}\n"
+            f"{self.cfg.deployer.listen_addr} {{\n"
+            "\trespond 503\n"
+            "}\n",
+            encoding="utf-8")
+        log = Path(self.cfg.stage_dir) / "logs" / "caddy.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        proc = BackgroundProc(
+            [self.cfg.deployer.caddy_bin, "run",
+             "--config", str(caddyfile), "--adapter", "caddyfile"], log)
+        self.daemons["caddy"] = proc
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if self._tcp_listening("127.0.0.1", 2099):
+                return
+            if not proc.is_running():
+                break
+            time.sleep(0.25)
+        log_text = proc.log_text()
+        proc.kill()
+        raise EnvNotProvisioned("acceptance caddy did not come up on 2099: " + log_text[-1500:])
+
+    @staticmethod
+    def _tcp_listening(host: str, port: int) -> bool:
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(1)
+            sock.connect((host, port))
+            sock.close()
+            return True
+        except OSError:
+            return False
 
     @staticmethod
     def _unix_listening(path: Path) -> bool:

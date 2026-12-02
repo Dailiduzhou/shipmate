@@ -192,6 +192,9 @@ func wire(log *slog.Logger) (*statemachine.Machine, error) {
 		}
 		paths.SlotPortGreen = n
 	}
+	if paths.SlotPortBlue == paths.SlotPortGreen {
+		return nil, fmt.Errorf("STUDENT_DEPLOYER_SLOT_PORT_BLUE 与 _GREEN 不能相同（%d）", paths.SlotPortBlue)
+	}
 
 	policy, err := releaseauth.LoadHostPolicy(paths.HostPolicyFile)
 	if err != nil {
@@ -223,7 +226,7 @@ func wire(log *slog.Logger) (*statemachine.Machine, error) {
 		dockerBin = "docker"
 	}
 	manager := caddyctl.NewManager(paths.CaddyTemplate, paths.Caddyfile, paths.CaddyfilePrev,
-		paths.CaddyfileNext, &caddyctl.CaddyCLI{Bin: caddyBin}, profile)
+		paths.CaddyfileNext, &caddyctl.CaddyCLI{Bin: caddyBin, Address: profile.AdminAddr}, profile)
 	manager.AllowedPorts = []int{paths.SlotPortBlue, paths.SlotPortGreen}
 
 	backupScript := os.Getenv("STUDENT_DEPLOYER_BACKUP_SCRIPT")

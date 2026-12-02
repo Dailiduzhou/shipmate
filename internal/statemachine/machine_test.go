@@ -777,3 +777,27 @@ func TestRollbackBudgetExceededFreezes(t *testing.T) {
 	}
 	_ = st
 }
+
+// 手工 rollback 成功后必须把 last_successful_generation 同步到回退后的
+// active generation；否则下一次 apply 会被 generation replay 拦截。
+func TestRollbackSyncsLastSuccessfulGeneration(t *testing.T) {
+	h := newHarness(t)
+	h.seedActiveState(t) // active=blue gen17，previous=green gen16，last_successful=17
+	h.prober.slots[SlotGreen] = healthySlot(strings.Repeat("9", 40))
+	h.bindRestoredMode(strings.Repeat("9", 40))
+
+	res, err := h.m.Execute(applyCtx(), CmdRollback)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Code != releaseauth.ErrCodeCandidateRolledBack {
+		t.Fatalf("expected successful rollback, got %+v", res)
+	}
+	final := h.reloadState(t)
+	if final.ActiveGeneration != 16 {
+		t.Fatalf("rollback must make previous gen16 active, got %d", final.ActiveGeneration)
+	}
+	if final.LastSuccessfulGeneration != 16 {
+		t.Fatalf("rollback must sync last_successful_generation to 16, got %d", final.LastSuccessfulGeneration)
+	}
+}

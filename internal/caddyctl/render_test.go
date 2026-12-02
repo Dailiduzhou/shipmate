@@ -12,6 +12,24 @@ import (
 
 const hostTemplate = "../../student-ops/templates/Caddyfile.tmpl"
 
+// 防止 AdminAddr/ListenAddr 为空回退到 2019/:80 的静默降级（历史 503 根因）。
+func TestRenderEmitsConfiguredAdminAndListen(t *testing.T) {
+	out, err := Render(hostTemplate, Route{
+		ActivePort: 28081, TLSMode: "http", CorsMode: "open",
+		AdminAddr: "localhost:2099", ListenAddr: ":19080",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	route := string(out)
+	if !strings.Contains(route, "admin localhost:2099") {
+		t.Fatalf("rendered Caddyfile missing configured admin line: %s", route)
+	}
+	if !strings.Contains(route, ":19080 {") {
+		t.Fatalf("rendered Caddyfile missing configured listen address: %s", route)
+	}
+}
+
 func TestRenderHostTemplate(t *testing.T) {
 	for i, tls := range []string{"http", "internal", "auto"} {
 		cors := "allowlist"

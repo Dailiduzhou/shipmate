@@ -7,8 +7,10 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from harness import deploy as dh
-from harness.process import wait_until
+from harness.process import run, wait_until
 
 CASE = {
     "id": "DEP05",
@@ -112,6 +114,33 @@ def run_case(ctx) -> None:
                       "exercised phases: " + repr(exercised)
                       + "\nattempted: " + repr(list(TARGET_PHASES)))
     sc.snapshot_deployer_files(ctx.res.case_id)
+
+    # 显式 no_leak：锁可获、无残留槽位/migrator 容器、journal 无在途事务。
+    # 不能仅靠 reconcile 成功反推，必须就地断言残留为零并给出具体残留物。
+    problems: list[str] = []
+    lock = Path(ctx.cfg.deployer.lock_path)
+    if not run(["flock", "-n", str(lock), "true"], timeout=10).ok:
+        problems.append(f"lock held: {lock}")
+    ps = run(["docker", "ps", "-a", "--format", "{{.Names}}"], timeout=30)
+    names = [n.strip() for n in ps.stdout.splitlines() if n.strip()]
+    prefix = ctx.cfg.compose_prefix
+    state = sc.state() or {}
+    keep = {state.get("active_slot"), state.get("previous_slot")}
+    leftovers = [
+        n for n in names
+        if n.startswith(prefix) and n.endswith("-app-1")
+        and n[len(prefix):-len("-app-1")] not in keep
+    ]
+    if leftovers:
+        problems.append(f"slot containers: {leftovers}")
+    migrators = [n for n in names if "migrate-migrator" in n]
+    if migrators:
+        problems.append(f"migrator leftovers: {migrators}")
+    if sc.journal().get("in_progress"):
+        problems.append("journal in_progress")
+    ctx.res.require("dep05.no_leak", not problems,
+                    "锁/容器/journal 均无残留", "; ".join(problems)[:300])
+
     ctx.res.require("dep05.all_windows_converged",
                     len(exercised) == len(TARGET_PHASES)
                     and all(check.ok for check in ctx.res.checks),
