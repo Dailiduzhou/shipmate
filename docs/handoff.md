@@ -73,3 +73,31 @@ bash scripts/preflight.sh
 4. 用例依赖外部网络（GitHub / GHCR），失败归因需人工判断是抖动还是缺陷
 
 细节与证据见 [`docs/acceptance-report.md`](acceptance-report.md)。
+
+## 六、接手需要的权限与凭据
+
+按"缺了会卡在哪"排序，全部是运维侧持有，仓库里不得出现明文。
+
+| 凭据 | 用途 | 缺了的后果 | 存放位置（示例） |
+| --- | --- | --- | --- |
+| 部署主机 root SSH | 部署、排障、跑验收 | 什么都不能做 | 公钥加进宿主 `authorized_keys` |
+| GitHub App 私钥 + installation_id | 铸造 release 校验用的安装令牌 | SEC01/02/03 与真实发布链断裂 | 宿主 `/etc/student-app/secrets/github-app.pem`（0400） |
+| 运维仓读写 PAT | 写 `requests/prod.json`、读流水线 | 无法发起发布 | 宿主 `secrets/ops_token`（0400） |
+| production 审批令牌 | 批准 production 部署环境 | 发布停在上线前一步 | 审批人本机 |
+| GHCR 拉取权限 | 拉候选镜像 | 部署预检失败 `ERR_IMAGE_PULL_FAILED` | 宿主 docker 登录态 |
+| 云控制台 | 重装、改安全组、看控制台日志 | 认证坏掉时无法自救 | 云厂商账号 |
+
+备份与告警另需：备份远端路径（`backup.env` 的 `BACKUP_REMOTE`）与 age 收件人、告警通道 webhook。
+凭据轮换后要同步更新宿主 `secrets/` 与 `deployer.env`，并重跑一次 `scripts/preflight.sh`。
+
+## 七、接手第一天做什么
+
+1. `ssh <host>` 确认能登录；先建 `ControlMaster` 长持久与远端常驻 tmux，留出备用通道（见第四节第 9 条）。
+2. `curl -s http://<host>/readyz`、`/version`，与宿主 `state.json` 的 `active_generation`、`active_source_sha` 对上。
+3. `make self-check` 跑一遍（离线，10 分钟内），确认当前 HEAD 干净。
+4. `bash scripts/preflight.sh` 看五条网络前提是否都通（不通就看降级镜像是否可用）。
+5. 跑一套无害用例验证验收环境可用：`DEP06`（幂等 apply）或 `SEC07`（沙箱隔离）。
+6. 读 `docs/acceptance-report.md` 的第六节「证据边界」，知道哪些结论是推理、哪些是实测。
+
+不要第一天就跑阶段六或 DEP02（会触发真实发布与回滚），也不要动 `authorized_keys` 与路由配置。
+
