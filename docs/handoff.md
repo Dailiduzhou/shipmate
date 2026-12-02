@@ -11,7 +11,7 @@
 | 生产 | 单台 Linux 云主机，蓝绿双槽位，容器化 |
 | 当前发布 | `active_generation` 60 / `active_slot` green / `manual_required` false |
 | 健康入口 | `GET /readyz` 200、`GET /version` 返回 `app_id/source_sha/build_id` |
-| 验收 | 22 套用例全部通过；阶段六 20 轮连续发布 19 次一次成功；阶段七空白主机可复现 |
+| 验收 | 22 套用例全部通过（244 条 checks）；阶段六隔离改造后重跑 20 轮 20 次一次成功（改造前一轮 19/20）；阶段七空白主机可复现 |
 
 ## 二、环境拓扑
 
@@ -69,7 +69,7 @@ bash scripts/preflight.sh
 
 1. 沙箱实例回收已加 `ReapStale`（容量满时先回收空闲超 10 分钟的实例再重试一次，仍满才 503）；剩余待办是回收阈值与观测指标
 2. 验收侧 Caddy 生命周期自动化（现在是按需启动）
-3. 阶段六缺重复采样，无重复性区间
+3. 阶段六缺少第二轮重复采样（现有改造前后各一轮），无重复性区间
 4. 用例依赖外部网络（GitHub / GHCR），失败归因需人工判断是抖动还是缺陷
 
 细节与证据见 [`docs/acceptance-report.md`](acceptance-report.md)。
