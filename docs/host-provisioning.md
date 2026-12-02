@@ -319,4 +319,26 @@ setsid nohup sudo -u buildexecd /opt/acc-stage/bin/buildexecd \
 
 ## 15. 已知问题
 
-- `deployer rollback` 成功后只翻转 active/previous，不回退 `last_successful_generation`；随后 apply 同一 generation 的 release 会被 `generation replay rejected (new <= last_successful_generation)` 拦截，需等新 generation 或人工同步该字段。
+### 已修复
+
+- `deployer rollback` 成功后只翻转 active/previous，不回退 `last_successful_generation`；随后 apply 同一 generation 的 release 会被 `generation replay rejected (new <= last_successful_generation)` 拦截。
+  已修复：`rollback` 成功后同步 `LastSuccessfulGeneration = 回退后 active generation`（`internal/statemachine/rollback.go`）；回退后新 generation 的 apply 可自动推进，被回退 release 留在 `failed_release_ids` 属既定语义。
+
+### 2026-12-02 验收隔离改造中的三次生产影响
+
+| 时间 | 影响时长 | 现象 | 根因 | 恢复动作 |
+| --- | --- | --- | --- | --- |
+| 11:26 前后 | 约 1 分钟 | 外部 `/readyz` 502 | rollback 演练把流量切到 blue，但 Caddyfile 仍指 18081 且 green 容器已不存在 | 按模板渲染 ActivePort=18080 到 `/etc/caddy/Caddyfile`（`.prev` 同步）并 reload，立即恢复 200 |
+| 12:41 前后 | 约 4 分钟 | 外部 `/readyz` 503 | 旧二进制窗口：验收的空白 Caddyfile 经默认 admin 2019 加载进生产实例 | reload 生产 `/etc/caddy/Caddyfile` 恢复 200；切换新二进制后验收 reload 只打 2099 |
+| 13:50 前后 | 约 3 分钟（13:50-13:53） | 外部 `/readyz` 503 | 验收侧 Caddyfile 为无 admin 块的裸 `:80` stub，被 reload 后抢占宿主 80 | reload 生产配置恢复 200；验收侧空白 Caddyfile 改为带 `admin` 与独立监听端口 |
+
+### 运维红线
+
+1. 验收类改动不得以"上机跑整套回归"作为验证手段：先用单测与静态校验证明隔离，再上机。
+   反例后果：上述三次生产抖动都发生在"为了证明隔离而上机跑回归"的过程中。
+2. 新旧二进制不得在同一台机器上赛跑：切换前先停旧的验收进程与 timer，确认新二进制就位再跑。
+   反例后果：旧 deployer 的 reload 默认打 2019，把验收配置加载进生产。
+3. Caddy 的 admin 与监听端口必须按环境隔离，且 reload 前校验配置里的 admin 行与 profile 一致（fail-closed）。
+   反例后果：空白/旧配置被加载进生产实例，生产入口 503。
+4. 任何"验收/演练"动作前先确认目标槽位的容器状态与路由指向。
+   反例后果：回退到已被清理的槽位，回退复验失败并冻结自动化。
