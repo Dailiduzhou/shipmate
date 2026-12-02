@@ -351,7 +351,7 @@ func (m *Machine) resolveActiveSlot(ctx context.Context, st *State) (Slot, bool,
 		return "", false, err
 	}
 	if ok {
-		if slot, isSlot := SlotFromPort(port); isSlot {
+		if slot, isSlot := m.Paths.SlotFromPort(port); isSlot {
 			return slot, true, nil
 		}
 		return "", false, fmt.Errorf("caddy upstream port %d is not a known slot", port)
@@ -398,7 +398,7 @@ func (m *Machine) deployTransaction(ctx context.Context, st *State, res *release
 		_ = j.finish(m.Paths.JournalFile, m.now())
 		return &Result{Code: releaseauth.ErrCodePreflightFailed, Message: "image pull failed: " + err.Error()}, nil
 	}
-	portDetail := fmt.Sprintf("target slot %s local port %d free", targetSlot, targetSlot.Port())
+	portDetail := fmt.Sprintf("target slot %s local port %d free", targetSlot, m.Paths.SlotPort(targetSlot))
 	if ownedTarget {
 		portDetail = fmt.Sprintf("target slot %s owned by previous release; compose recreates it", targetSlot)
 	}
@@ -465,6 +465,9 @@ func (m *Machine) migrationGate(ctx context.Context, st *State, j *Journal, mani
 		EnvMigrationTargetVersion: fmt.Sprintf("%d", manifest.MigrationTargetVersion),
 		EnvMigrationsSHA256:       manifest.MigrationsSha256,
 		EnvReleaseID:              manifest.ReleaseID,
+		EnvConfigDir:              m.Paths.ConfigDir,
+		EnvSecretsDir:             m.Paths.SecretsDir,
+		EnvDBNetwork:              m.Paths.DBNetwork,
 	})
 	mDur := m.now().Sub(mStart)
 	if err != nil && exitCode == 0 {
@@ -546,12 +549,15 @@ func (m *Machine) verifySlotServing(ctx context.Context, slot Slot, expectSource
 func (m *Machine) candidatePhase(ctx context.Context, st *State, j *Journal, manifest *releaseauth.Manifest) *Result {
 	cStart := m.now()
 	err := m.Docker.ComposeDownSlot(ctx, m.Paths.SlotTemplate,
-		j.TargetSlot.ComposeProject(), teardownEnv(j))
+		m.Paths.ComposeProject(j.TargetSlot), teardownEnv(j, m.Paths))
 	if err == nil {
-		err = m.Docker.ComposeUpSlot(ctx, m.Paths.SlotTemplate, j.TargetSlot.ComposeProject(), map[string]string{
+		err = m.Docker.ComposeUpSlot(ctx, m.Paths.SlotTemplate, m.Paths.ComposeProject(j.TargetSlot), map[string]string{
 			EnvAppImage:       manifest.Image,
 			EnvConfigRevision: manifest.ConfigRevision,
-			EnvSlotPort:       fmt.Sprintf("%d", j.TargetSlot.Port()),
+			EnvSlotPort:       fmt.Sprintf("%d", m.Paths.SlotPort(j.TargetSlot)),
+			EnvConfigDir:      m.Paths.ConfigDir,
+			EnvSecretsDir:     m.Paths.SecretsDir,
+			EnvDBNetwork:      m.Paths.DBNetwork,
 		}, m.CandidateReadyTimeout)
 	}
 	if err != nil {
@@ -629,7 +635,7 @@ func (m *Machine) switchAndObserve(ctx context.Context, st *State, j *Journal, m
 	}
 	sStart := m.now()
 	detectedFault := ""
-	if err := m.Caddy.Switch(ctx, j.TargetSlot.Port()); err != nil {
+	if err := m.Caddy.Switch(ctx, m.Paths.SlotPort(j.TargetSlot)); err != nil {
 		detectedFault = fmt.Sprintf("caddy switch failed: %v", err)
 	} else if err := m.verifyExternalEntry(ctx, manifest.SourceSha, true); err != nil {
 		detectedFault = fmt.Sprintf("external entry not serving candidate after switch: %v", err)
@@ -640,7 +646,8 @@ func (m *Machine) switchAndObserve(ctx context.Context, st *State, j *Journal, m
 		return m.rollbackFlow(ctx, st, j, detectedFault)
 	}
 	_ = m.Events.Emit(m.now(), manifest.ReleaseID, StepSwitchCaddyRoute, EventStatusSuccess, m.now().Sub(sStart), "",
-		fmt.Sprintf("switched upstream 127.0.0.1:%d -> 127.0.0.1:%d", j.PreviousSlot.PortOr(j.TargetSlot.Port()), j.TargetSlot.Port()))
+		fmt.Sprintf("switched upstream 127.0.0.1:%d -> 127.0.0.1:%d",
+			m.Paths.SlotPortOr(j.PreviousSlot, m.Paths.SlotPort(j.TargetSlot)), m.Paths.SlotPort(j.TargetSlot)))
 	_ = m.Events.Emit(m.now(), manifest.ReleaseID, StepVerifyExternalEntry, EventStatusSuccess, 0, "",
 		fmt.Sprintf("external entry serving %s: /readyz + business RW + /internal/smoke=403 verified", manifest.SourceSha))
 
@@ -815,18 +822,21 @@ func (m *Machine) pruneDisplacedImage(ctx context.Context, displaced string, kee
 // teardownEnv 供 `compose down` 解析模板：槽位模板的 ${APP_IMAGE:?} /
 // ${SLOT_PORT:?} / ${CONFIG_REVISION:?} 在解析期求值，缺值会让 down 失败并
 // 留下残留容器。down 不读取镜像与配置文件内容，CONFIG_REVISION 仅需非空。
-func teardownEnv(j *Journal) map[string]string {
+func teardownEnv(j *Journal, paths Paths) map[string]string {
 	return map[string]string{
 		EnvAppImage:       j.TargetImage,
-		EnvSlotPort:       fmt.Sprintf("%d", j.TargetSlot.Port()),
+		EnvSlotPort:       fmt.Sprintf("%d", paths.SlotPort(j.TargetSlot)),
 		EnvConfigRevision: "teardown",
+		EnvConfigDir:      paths.ConfigDir,
+		EnvSecretsDir:     paths.SecretsDir,
+		EnvDBNetwork:      paths.DBNetwork,
 	}
 }
 
 // teardownCandidate 清理候选槽位容器（compose down，幂等）。
 func (m *Machine) teardownCandidate(ctx context.Context, j *Journal) {
-	if err := m.Docker.ComposeDownSlot(ctx, m.Paths.SlotTemplate, j.TargetSlot.ComposeProject(),
-		teardownEnv(j)); err != nil {
+	if err := m.Docker.ComposeDownSlot(ctx, m.Paths.SlotTemplate, m.Paths.ComposeProject(j.TargetSlot),
+		teardownEnv(j, m.Paths)); err != nil {
 		_ = m.Events.Emit(m.now(), j.ReleaseID, StepTeardownCandidate, EventStatusFailed, 0,
 			releaseauth.ErrCodeCandidateRolledBack, "compose down candidate failed (non-fatal): "+err.Error())
 		return
@@ -894,16 +904,16 @@ func (m *Machine) preflight(ctx context.Context, target Slot) (string, bool, err
 			return net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 		}
 	}
-	ln, listenErr := listen(target.Port())
+	ln, listenErr := listen(m.Paths.SlotPort(target))
 	if listenErr == nil {
 		return detail, false, ln.Close()
 	}
-	project, err := m.Docker.PortProject(ctx, target.Port())
+	project, err := m.Docker.PortProject(ctx, m.Paths.SlotPort(target))
 	if err != nil {
-		return "", false, fmt.Errorf("inspect target slot %s port %d owner: %w", target, target.Port(), err)
+		return "", false, fmt.Errorf("inspect target slot %s port %d owner: %w", target, m.Paths.SlotPort(target), err)
 	}
-	if project == target.ComposeProject() {
+	if project == m.Paths.ComposeProject(target) {
 		return detail, true, nil
 	}
-	return "", false, fmt.Errorf("target slot %s port %d not free: %w", target, target.Port(), listenErr)
+	return "", false, fmt.Errorf("target slot %s port %d not free: %w", target, m.Paths.SlotPort(target), listenErr)
 }

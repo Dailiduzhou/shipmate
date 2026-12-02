@@ -32,7 +32,7 @@ func (m *Machine) rollbackFlow(ctx context.Context, st *State, j *Journal, cause
 				m.now().Sub(rStart), "", "route restored to pre-switch (blank) plane and reloaded")
 		}
 		if err := m.Docker.ComposeDownSlot(ctx, m.Paths.SlotTemplate,
-			j.TargetSlot.ComposeProject(), teardownEnv(j)); err != nil {
+			m.Paths.ComposeProject(j.TargetSlot), teardownEnv(j, m.Paths)); err != nil {
 			_ = m.Events.Emit(m.now(), j.ReleaseID, StepTeardownCandidate, EventStatusFailed, 0,
 				releaseauth.ErrCodeInitialDeployFailed, "compose down candidate failed: "+err.Error())
 		} else {

@@ -141,8 +141,8 @@ class DeployerConfig:
     templates_dir: Path = Path("")       # /opt/student-app/templates (from student-ops/templates)
     caddy_bin: str = "caddy"
     entry_url: str = ""                   # real external entry (Caddy), e.g. http://127.0.0.1
-    slot_blue: str = "127.0.0.1:18080"
-    slot_green: str = "127.0.0.1:18081"
+    slot_blue: str = "127.0.0.1:28080"
+    slot_green: str = "127.0.0.1:28081"
     manifest_flag: str = "--manifest"
     status_json_flag: str = "--json"
     events_file: Path = Path("")
@@ -155,15 +155,15 @@ class DeployerConfig:
 
 @dataclass
 class DockerConfig:
-    network: str = "student-app-db"
-    pg_container: str = "student-app-postgres"
+    network: str = "acc-student-app-db"
+    pg_container: str = "acc-student-app-postgres"
     pg_image: str = "postgres:16"
     pg_super_user: str = "postgres"
     pg_super_password: str = ""
     registry: str = ""
     app_image_name: str = ""
     app_image_tag: str = "acceptance"
-    app_db: str = "student_app"
+    app_db: str = "student_app_acc"
     smoke_fail_db: str = "student_app_smoke_fail"  # blank DB: ping 200, /internal/smoke fails
     tools_image: str = "postgres:16"     # psql/age execution container
 
@@ -289,14 +289,14 @@ class Config:
         )
 
         self.docker = DockerConfig(
-            network=_env("SHIPMATE_DB_NETWORK", "student-app-db"),
-            pg_container=_env("SHIPMATE_PG_CONTAINER", "student-app-postgres"),
+            network=_env("SHIPMATE_DB_NETWORK", "acc-student-app-db"),
+            pg_container=_env("SHIPMATE_PG_CONTAINER", "acc-student-app-postgres"),
             pg_image=_env("SHIPMATE_PG_IMAGE", "postgres:16"),
             pg_super_password=_env("SHIPMATE_PG_SUPER_PASSWORD", self._gen_stage_password()),
             registry=_env("SHIPMATE_REGISTRY", "127.0.0.1:5000"),
             app_image_name=_env("SHIPMATE_APP_IMAGE_NAME", "127.0.0.1:5000/student-app"),
             app_image_tag=_env("SHIPMATE_APP_IMAGE_TAG", "acceptance"),
-            app_db=_env("SHIPMATE_APP_DB", "student_app"),
+            app_db=_env("SHIPMATE_APP_DB", "student_app_acc"),
             smoke_fail_db=_env("SHIPMATE_SMOKE_FAIL_DB", "student_app_smoke_fail"),
         )
 
@@ -329,8 +329,14 @@ class Config:
         # Student-app source tree (built by tests/acceptance only via docker build).
         self.student_app_dir = self.workspace / "student-app"
 
-        # Rotation of slots constants (fixed by spec: blue:18080 / green:18081).
-        self.slot_ports = {"blue": 18080, "green": 18081}
+        # 安全默认：验收槽位使用独立端口，避免与生产 18080/18081 互顶。
+        # 生产部署器默认仍为 18080/18081（STUDENT_DEPLOYER_SLOT_PORT_* 未设置时）。
+        self.slot_ports = {
+            "blue": int(_env("SHIPMATE_SLOT_PORT_BLUE", "28080")),
+            "green": int(_env("SHIPMATE_SLOT_PORT_GREEN", "28081")),
+        }
+        # 验收 compose 工程名前缀（与生产 "student-app-" 隔离）。
+        self.compose_prefix = _env("SHIPMATE_COMPOSE_PREFIX", "acc-")
 
     @staticmethod
     def _default_workspace() -> str:

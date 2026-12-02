@@ -26,7 +26,7 @@ var dnsName = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$`)
 
 // Render renders a fixed, trusted template using validated profile fields.
 func Render(templatePath string, route Route) ([]byte, error) {
-	if route.ActivePort != 18080 && route.ActivePort != 18081 {
+	if route.ActivePort < 1024 || route.ActivePort > 65535 {
 		return nil, fmt.Errorf("unknown slot port %d", route.ActivePort)
 	}
 	switch route.TLSMode {

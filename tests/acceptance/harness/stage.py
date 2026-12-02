@@ -372,9 +372,9 @@ class Stage:
             f"CREATE ROLE app_rw LOGIN PASSWORD '{pw['app_rw']}';",
             f"CREATE ROLE app_migrator LOGIN PASSWORD '{pw['app_migrator']}';",
             f"CREATE ROLE app_backup LOGIN PASSWORD '{pw['app_backup']}';",
-            "CREATE DATABASE student_app OWNER app_rw;",
+            f"CREATE DATABASE {cfg.docker.app_db} OWNER app_rw;",
             f"CREATE DATABASE {cfg.docker.smoke_fail_db} OWNER app_rw;",
-            "GRANT CONNECT ON DATABASE student_app TO app_rw, app_migrator, app_backup;",
+            f"GRANT CONNECT ON DATABASE {cfg.docker.app_db} TO app_rw, app_migrator, app_backup;",
             f"GRANT CONNECT ON DATABASE {cfg.docker.smoke_fail_db} TO app_rw;",
             "REVOKE CREATE ON SCHEMA public FROM PUBLIC;",
         ]
