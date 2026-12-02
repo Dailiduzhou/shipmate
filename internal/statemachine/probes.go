@@ -65,6 +65,7 @@ type Prober interface {
 // HTTPProber 为生产探针实现。
 type HTTPProber struct {
 	ExternalBaseURL func() (string, error)
+	SlotPort        func(Slot) int // 槽位回环端口（验收注入独立端口；nil 用生产默认）
 	Client          *http.Client
 	Logf            func(format string, args ...any)
 }
@@ -77,7 +78,13 @@ func NewHTTPProber(externalBase func() (string, error), timeout time.Duration) *
 	}
 }
 
-func localBase(slot Slot) string { return fmt.Sprintf("http://127.0.0.1:%d", slot.Port()) }
+func (p *HTTPProber) localBase(slot Slot) string {
+	port := slot.Port()
+	if p.SlotPort != nil {
+		port = p.SlotPort(slot)
+	}
+	return fmt.Sprintf("http://127.0.0.1:%d", port)
+}
 
 func (p *HTTPProber) do(ctx context.Context, url, method, contentType string, body []byte) (*http.Response, []byte, error) {
 	var rd io.Reader
@@ -120,7 +127,7 @@ func expectStatus(resp *http.Response, want2xx bool, detail string) error {
 }
 
 func (p *HTTPProber) LocalReady(ctx context.Context, slot Slot) error {
-	resp, _, err := p.do(ctx, localBase(slot)+"/readyz", http.MethodGet, "", nil)
+	resp, _, err := p.do(ctx, p.localBase(slot)+"/readyz", http.MethodGet, "", nil)
 	if err != nil {
 		return &ProbeError{Kind: ProbeUnreachable, Detail: "local /readyz: " + err.Error()}
 	}
@@ -128,11 +135,11 @@ func (p *HTTPProber) LocalReady(ctx context.Context, slot Slot) error {
 }
 
 func (p *HTTPProber) LocalVersion(ctx context.Context, slot Slot) (VersionInfo, error) {
-	return p.getJSONVersion(ctx, localBase(slot)+"/version", "local /version "+string(slot))
+	return p.getJSONVersion(ctx, p.localBase(slot)+"/version", "local /version "+string(slot))
 }
 
 func (p *HTTPProber) LocalSmoke(ctx context.Context, slot Slot) error {
-	resp, _, err := p.do(ctx, localBase(slot)+"/internal/smoke", http.MethodPost, "application/json", []byte(`{"probe_id":"deployer"}`))
+	resp, _, err := p.do(ctx, p.localBase(slot)+"/internal/smoke", http.MethodPost, "application/json", []byte(`{"probe_id":"deployer"}`))
 	if err != nil {
 		return &ProbeError{Kind: ProbeUnreachable, Detail: "local /internal/smoke: " + err.Error()}
 	}
@@ -140,7 +147,7 @@ func (p *HTTPProber) LocalSmoke(ctx context.Context, slot Slot) error {
 }
 
 func (p *HTTPProber) LocalRead(ctx context.Context, slot Slot) error {
-	resp, _, err := p.do(ctx, localBase(slot)+"/api/v1/tasks", http.MethodGet, "", nil)
+	resp, _, err := p.do(ctx, p.localBase(slot)+"/api/v1/tasks", http.MethodGet, "", nil)
 	if err != nil {
 		return &ProbeError{Kind: ProbeUnreachable, Detail: "local business read: " + err.Error()}
 	}

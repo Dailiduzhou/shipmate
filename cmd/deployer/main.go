@@ -158,6 +158,12 @@ func wire(log *slog.Logger) (*statemachine.Machine, error) {
 	if v := os.Getenv("STUDENT_DEPLOYER_CONFIG_DIR"); v != "" {
 		paths.ConfigDir = v
 	}
+	if v := os.Getenv("STUDENT_DEPLOYER_SECRETS_DIR"); v != "" {
+		paths.SecretsDir = v
+	}
+	if v := os.Getenv("STUDENT_DEPLOYER_DB_NETWORK"); v != "" {
+		paths.DBNetwork = v
+	}
 	if v := os.Getenv("STUDENT_DEPLOYER_CADDYFILE"); v != "" {
 		paths.Caddyfile = v
 		paths.CaddyfilePrev = v + ".prev"
@@ -168,6 +174,23 @@ func wire(log *slog.Logger) (*statemachine.Machine, error) {
 		paths.SlotTemplate = v + "/compose.slot.yaml"
 		paths.MigrateTemplate = v + "/compose.migrate.yaml"
 		paths.CaddyTemplate = v + "/Caddyfile.tmpl"
+	}
+	if v := os.Getenv("STUDENT_DEPLOYER_COMPOSE_PREFIX"); v != "" {
+		paths.ComposePrefix = v
+	}
+	if v := os.Getenv("STUDENT_DEPLOYER_SLOT_PORT_BLUE"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1024 || n > 65535 {
+			return nil, fmt.Errorf("STUDENT_DEPLOYER_SLOT_PORT_BLUE invalid: %q", v)
+		}
+		paths.SlotPortBlue = n
+	}
+	if v := os.Getenv("STUDENT_DEPLOYER_SLOT_PORT_GREEN"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1024 || n > 65535 {
+			return nil, fmt.Errorf("STUDENT_DEPLOYER_SLOT_PORT_GREEN invalid: %q", v)
+		}
+		paths.SlotPortGreen = n
 	}
 
 	policy, err := releaseauth.LoadHostPolicy(paths.HostPolicyFile)
@@ -201,6 +224,7 @@ func wire(log *slog.Logger) (*statemachine.Machine, error) {
 	}
 	manager := caddyctl.NewManager(paths.CaddyTemplate, paths.Caddyfile, paths.CaddyfilePrev,
 		paths.CaddyfileNext, &caddyctl.CaddyCLI{Bin: caddyBin}, profile)
+	manager.AllowedPorts = []int{paths.SlotPortBlue, paths.SlotPortGreen}
 
 	backupScript := os.Getenv("STUDENT_DEPLOYER_BACKUP_SCRIPT")
 	if backupScript == "" {
@@ -224,7 +248,7 @@ func wire(log *slog.Logger) (*statemachine.Machine, error) {
 		Policy:     policy,
 		Authorizer: verifier,
 		Source:     source,
-		Docker:     statemachine.NewDockerCLI(dockerBin, log),
+		Docker:     statemachine.NewDockerCLIWithPrefix(dockerBin, paths.ComposePrefixOr(), log),
 		Caddy:      statemachine.ManagerAdapter{M: manager},
 		Prober:     prober,
 		Backup:     backupGate,
@@ -232,6 +256,7 @@ func wire(log *slog.Logger) (*statemachine.Machine, error) {
 		Events:     events,
 		Log:        log,
 	}
+	prober.SlotPort = func(s statemachine.Slot) int { return paths.SlotPort(s) }
 	if v := os.Getenv("STUDENT_DEPLOYER_OBSERVE_WINDOW_SECONDS"); v != "" {
 		secs, err := strconv.Atoi(v)
 		if err != nil || secs < 0 {

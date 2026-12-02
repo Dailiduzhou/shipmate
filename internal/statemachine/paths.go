@@ -17,6 +17,8 @@ type Paths struct {
 	HostPolicyFile  string // /etc/student-app/host-policy.json
 	ProfileConfFile string // /etc/student-app/profile.conf
 	ConfigDir       string // /etc/student-app/config/<revision>.yaml
+	SecretsDir      string // /etc/student-app/secrets（compose 模板 secrets 挂载根）
+	DBNetwork       string // student-app-db（compose 模板外部数据库网络）
 
 	Caddyfile     string // /etc/caddy/Caddyfile
 	CaddyfilePrev string // Caddyfile.prev 回滚锚点
@@ -30,6 +32,11 @@ type Paths struct {
 	BackupScript string // /opt/student-app/scripts/backup-db.sh（发布前快速备份门禁）
 
 	DiskCheckRoot string // 磁盘/Inode 余量预检根目录
+
+	// 槽位与 compose 工程名（验收可注入独立取值，生产默认保持 PRD §FR-07 命名）。
+	ComposePrefix string // compose 工程名前缀（默认 "student-app-"）
+	SlotPortBlue  int    // blue 槽位回环端口（默认 18080）
+	SlotPortGreen int    // green 槽位回环端口（默认 18081）
 }
 
 // DefaultPaths 返回生产默认路径布局。
@@ -48,6 +55,8 @@ func DefaultPaths() Paths {
 		HostPolicyFile:  "/etc/student-app/host-policy.json",
 		ProfileConfFile: "/etc/student-app/profile.conf",
 		ConfigDir:       "/etc/student-app/config",
+		SecretsDir:      "/etc/student-app/secrets",
+		DBNetwork:       "student-app-db",
 		Caddyfile:       "/etc/caddy/Caddyfile",
 		CaddyfilePrev:   "/etc/caddy/Caddyfile.prev",
 		CaddyfileNext:   "/etc/caddy/Caddyfile.next",
@@ -57,6 +66,9 @@ func DefaultPaths() Paths {
 		CaddyTemplate:   filepath.Join(tplDir, "Caddyfile.tmpl"),
 		BackupScript:    "/opt/student-app/scripts/backup-db.sh",
 		DiskCheckRoot:   "/",
+		ComposePrefix:   "student-app-",
+		SlotPortBlue:    18080,
+		SlotPortGreen:   18081,
 	}
 }
 
@@ -77,6 +89,8 @@ func NewTestPaths(root string) Paths {
 		HostPolicyFile:  filepath.Join(root, "etc", "student-app", "host-policy.json"),
 		ProfileConfFile: filepath.Join(root, "etc", "student-app", "profile.conf"),
 		ConfigDir:       filepath.Join(root, "etc", "student-app", "config"),
+		SecretsDir:      filepath.Join(root, "etc", "student-app", "secrets"),
+		DBNetwork:       "student-app-db",
 		Caddyfile:       filepath.Join(caddyDir, "Caddyfile"),
 		CaddyfilePrev:   filepath.Join(caddyDir, "Caddyfile.prev"),
 		CaddyfileNext:   filepath.Join(caddyDir, "Caddyfile.next"),
@@ -86,5 +100,58 @@ func NewTestPaths(root string) Paths {
 		CaddyTemplate:   filepath.Join(tplDir, "Caddyfile.tmpl"),
 		BackupScript:    filepath.Join(root, "opt", "student-app", "scripts", "backup-db.sh"),
 		DiskCheckRoot:   root,
+		ComposePrefix:   "student-app-",
+		SlotPortBlue:    18080,
+		SlotPortGreen:   18081,
 	}
+}
+
+// ComposePrefixOr 返回生效的 compose 工程名前缀（空值回退生产默认）。
+func (p Paths) ComposePrefixOr() string {
+	if p.ComposePrefix == "" {
+		return "student-app-"
+	}
+	return p.ComposePrefix
+}
+
+// ComposeProject 返回槽位对应的 compose 工程名。
+func (p Paths) ComposeProject(slot Slot) string { return p.ComposePrefixOr() + string(slot) }
+
+// MigratorProject 返回一次性迁移容器的 compose 工程名。
+func (p Paths) MigratorProject() string { return p.ComposePrefixOr() + "migrate" }
+
+// SlotPort 返回槽位回环端口（未配置回退生产默认 18080/18081）。
+func (p Paths) SlotPort(slot Slot) int {
+	switch slot {
+	case SlotGreen:
+		if p.SlotPortGreen > 0 {
+			return p.SlotPortGreen
+		}
+		return 18081
+	case SlotBlue:
+		if p.SlotPortBlue > 0 {
+			return p.SlotPortBlue
+		}
+		return 18080
+	}
+	return 0
+}
+
+// SlotFromPort 由端口反查槽位（按配置端口，未知返回 false）。
+func (p Paths) SlotFromPort(port int) (Slot, bool) {
+	if port == p.SlotPort(SlotBlue) {
+		return SlotBlue, true
+	}
+	if port == p.SlotPort(SlotGreen) {
+		return SlotGreen, true
+	}
+	return "", false
+}
+
+// SlotPortOr 返回槽位端口，空槽位回退 fallback（仅事件文本使用）。
+func (p Paths) SlotPortOr(slot Slot, fallback int) int {
+	if slot.Validate() == nil {
+		return p.SlotPort(slot)
+	}
+	return fallback
 }

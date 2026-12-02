@@ -54,11 +54,17 @@ class DeployScenario:
             "STUDENT_DEPLOYER_HOST_POLICY": str(d.policy_file),
             "STUDENT_DEPLOYER_PROFILE_CONF": str(d.profile_file),
             "STUDENT_DEPLOYER_CONFIG_DIR": str(d.config_dir),
+            "STUDENT_DEPLOYER_SECRETS_DIR": str(d.secrets_dir),
+            "STUDENT_DEPLOYER_DB_NETWORK": self.cfg.docker.network,
             "STUDENT_DEPLOYER_CADDYFILE": str(Path(d.conf_dir) / "Caddyfile"),
             "STUDENT_DEPLOYER_TEMPLATE_DIR": str(d.templates_dir),
             "STUDENT_DEPLOYER_CADDY_BIN": d.caddy_bin,
             "STUDENT_DEPLOYER_DOCKER_BIN": "docker",
             "STUDENT_DEPLOYER_BACKUP_SCRIPT": str(self.cfg.backup_db_sh),
+            # 验收与生产运行时隔离：独立 compose 工程名前缀与槽位回环端口。
+            "STUDENT_DEPLOYER_COMPOSE_PREFIX": self.cfg.compose_prefix,
+            "STUDENT_DEPLOYER_SLOT_PORT_BLUE": str(self.cfg.slot_ports["blue"]),
+            "STUDENT_DEPLOYER_SLOT_PORT_GREEN": str(self.cfg.slot_ports["green"]),
         }
         backup_env = Path(d.conf_dir) / "backup.env"
         if backup_env.exists():
@@ -234,7 +240,7 @@ class DeployScenario:
         state/journal/events and the Caddy route away, so the next apply is a
         first deploy. `keep_db=True` keeps the migrated schema (the host has
         already boot-migrated; only the deployment plane is blank)."""
-        for port in (18080, 18081):
+        for port in self.cfg.slot_ports.values():
             name = dc.container_for_port(port)
             if name:
                 dc.remove_container(name)
@@ -264,8 +270,8 @@ class DeployScenario:
         if keep_db:
             return
         # fresh database for a true first deploy
-        dc.psql_superuser(self.cfg, "DROP DATABASE IF EXISTS student_app WITH (FORCE);")
-        self.stage._ensure_database("student_app")
+        dc.psql_superuser(self.cfg, f"DROP DATABASE IF EXISTS {self.cfg.docker.app_db} WITH (FORCE);")
+        self.stage._ensure_database(self.cfg.docker.app_db)
 
     # ------------------------------------------------------------------
     # fault injection
@@ -289,10 +295,10 @@ class DeployScenario:
         dc.psql_superuser(
             self.cfg,
             "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-            "WHERE datname = 'student_app' AND pid <> pg_backend_pid();")
+            f"WHERE datname = '{self.cfg.docker.app_db}' AND pid <> pg_backend_pid();")
         r = dc.psql_superuser(
             self.cfg,
-            f"CREATE DATABASE {target_db} TEMPLATE student_app OWNER app_rw;")
+            f"CREATE DATABASE {target_db} TEMPLATE {self.cfg.docker.app_db} OWNER app_rw;")
         if not r.ok:
             raise EnvNotProvisioned(
                 f"clone fixture DB {target_db} failed: {r.stderr[:200]}")

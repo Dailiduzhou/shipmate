@@ -19,6 +19,9 @@ const (
 	EnvMigrationTargetVersion = "MIGRATION_TARGET_VERSION"
 	EnvMigrationsSHA256       = "MIGRATIONS_SHA256"
 	EnvReleaseID              = "RELEASE_ID"
+	EnvConfigDir              = "CONFIG_DIR"  // 模板 config 挂载根目录（验收可重定向）
+	EnvSecretsDir             = "SECRETS_DIR" // 模板 secrets 挂载根目录（验收可重定向）
+	EnvDBNetwork              = "DB_NETWORK"  // 模板外部数据库网络名（验收可重定向）
 )
 
 // MigratorComposeProject 为一次性迁移容器的固定 compose 工程名。
@@ -45,8 +48,9 @@ type Docker interface {
 
 // dockerCLI 为生产实现。
 type dockerCLI struct {
-	bin string
-	log *slog.Logger
+	bin             string
+	migratorProject string
+	log             *slog.Logger
 }
 
 // NewDockerCLI 构造生产 Docker 调用器。
@@ -54,7 +58,18 @@ func NewDockerCLI(bin string, log *slog.Logger) Docker {
 	if bin == "" {
 		bin = "docker"
 	}
-	return &dockerCLI{bin: bin, log: log}
+	return &dockerCLI{bin: bin, migratorProject: MigratorComposeProject, log: log}
+}
+
+// NewDockerCLIWithPrefix 构造带自定义 compose 前缀的 Docker 调用器（验收隔离用）。
+func NewDockerCLIWithPrefix(bin, composePrefix string, log *slog.Logger) Docker {
+	if bin == "" {
+		bin = "docker"
+	}
+	if composePrefix == "" {
+		composePrefix = "student-app-"
+	}
+	return &dockerCLI{bin: bin, migratorProject: composePrefix + "migrate", log: log}
 }
 
 func (d *dockerCLI) run(ctx context.Context, env map[string]string, args ...string) (int, []byte, error) {
@@ -154,7 +169,7 @@ func (d *dockerCLI) ComposeDownSlot(ctx context.Context, templatePath, project s
 func (d *dockerCLI) ComposeRunMigrator(ctx context.Context, templatePath string, env map[string]string) (int, error) {
 	// --rm 使一次性容器退出即销毁；退出码 41–44 即 student-app migrate 契约。
 	exit, _, err := d.run(ctx, env,
-		"compose", "-f", templatePath, "-p", MigratorComposeProject,
+		"compose", "-f", templatePath, "-p", d.migratorProject,
 		"run", "--rm", "migrator",
 	)
 	if errors.Is(ctx.Err(), context.Canceled) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -165,7 +180,7 @@ func (d *dockerCLI) ComposeRunMigrator(ctx context.Context, templatePath string,
 
 func (d *dockerCLI) RemoveMigratorLeftovers(ctx context.Context) error {
 	out, err := d.runStrict(ctx, nil,
-		"ps", "-aq", "--filter", "label=com.docker.compose.project="+MigratorComposeProject,
+		"ps", "-aq", "--filter", "label=com.docker.compose.project="+d.migratorProject,
 	)
 	if err != nil {
 		return err

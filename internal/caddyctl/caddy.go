@@ -62,6 +62,7 @@ type Manager struct {
 	CaddyfileNext string
 	Runner        Runner
 	Profile       Profile
+	AllowedPorts  []int // 允许的槽位端口（nil 时默认 18080/18081；验收可注入 2808x）
 }
 
 // NewManager 构造 Manager。
@@ -80,6 +81,9 @@ func atomicWrite(path string, data []byte, perm os.FileMode) error {
 // 顺序：next 写入 → validate → 现行文件备份为 prev（若存在）→ rename → reload。
 // validate 失败或 reload 失败时现行 Caddyfile 保持原内容（活跃槽位零影响）。
 func (m *Manager) Switch(ctx context.Context, activePort int) error {
+	if !m.portAllowed(activePort) {
+		return fmt.Errorf("unknown slot port %d", activePort)
+	}
 	route, err := m.Profile.Route(activePort)
 	if err != nil {
 		return err
@@ -110,6 +114,18 @@ func (m *Manager) Switch(ctx context.Context, activePort int) error {
 		return fmt.Errorf("activate caddyfile: %w", err)
 	}
 	return m.Runner.Reload(ctx, m.Caddyfile)
+}
+
+func (m *Manager) portAllowed(port int) bool {
+	if len(m.AllowedPorts) == 0 {
+		return port == 18080 || port == 18081
+	}
+	for _, p := range m.AllowedPorts {
+		if p == port {
+			return true
+		}
+	}
+	return false
 }
 
 // Restore 将 Caddyfile.prev 恢复为现行配置并热重载。

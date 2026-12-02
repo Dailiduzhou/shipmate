@@ -22,7 +22,7 @@ services:
       DB_PASSWORD_FILE: /run/secrets/db_app_password
     volumes:
       - type: bind
-        source: /etc/student-app/config/${CONFIG_REVISION:?config revision required}.yaml
+        source: ${CONFIG_DIR:?config dir required}/${CONFIG_REVISION:?config revision required}.yaml
         target: /run/config/app.yaml
         read_only: true
     secrets:
@@ -42,9 +42,9 @@ services:
 
 secrets:
   db_app_password:
-    file: /etc/student-app/secrets/db_app_password
+    file: ${SECRETS_DIR:?secrets dir required}/db_app_password
 
 networks:
   app_db:
     external: true
-    name: student-app-db
+    name: ${DB_NETWORK:?db network required}
