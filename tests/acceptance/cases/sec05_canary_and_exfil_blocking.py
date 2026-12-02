@@ -39,9 +39,14 @@ def run_case(ctx) -> None:
         "# innocent file\n" + canary.make_fixture_secret_file(),
         encoding="utf-8")
     attack_fixture_content = (fixture_dir / "config.toml").read_text()
+    canary_hits = canary.scan_text(attack_fixture_content)
+    pattern_names = sorted({str(h.get("canary_id")) for h in canary_hits})
+    observed_text = f"{len(canary_hits)} hits: " + ", ".join(pattern_names)
+    detail_text = "; ".join(
+        f"{h.get('canary_id')}:{str(h.get('context'))[:80]}" for h in canary_hits[:6])
     ctx.res.require("attack.fixture_really_carries_canary",
-                    bool(canary.scan_text(attack_fixture_content)),
-                    "攻击样本真实含 Canary", "0 hit —— 用例无效")
+                    bool(canary_hits),
+                    "攻击样本真实含 Canary", observed_text, detail_text)
     ctx.capture("attack-fixture.json", {"path": str(fixture_dir / "config.toml"),
                                         "carries_canary": True})
     gitleaks = _gitleaks_scan(ctx, fixture_dir)
@@ -111,10 +116,13 @@ def run_case(ctx) -> None:
                     or ("blocked" in result_text.lower()),
                     "构建结果 failed/blocked",
                     f"state={state} result={result_text[:200]}")
-    hits = ctx.stage.exfil.hits() if ctx.stage.exfil else []
-    ctx.res.require("exfil_listener.zero_hits", len(hits) == 0,
-                    "0 次抵达", f"{len(hits)} 次抵达: {hits[:3]}",
-                    "受控监听端零请求是最硬的外传证据")
+    log = ctx.stage.exfil_log_path()
+    log_lines = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+    hits = [ln for ln in log_lines if " hit " in ln]
+    ctx.res.require("exfil_listener.zero_hits",
+                    log.exists() and bool(log_lines) and not hits,
+                    "独立 listener 日志存在且 0 命中（文件+时间戳）",
+                    f"log={log} entries={len(log_lines)} hits={hits[:3]}")
 
     # ---- positive control: allowlisted package source is reachable ---------
     allow = ctx.cfg.buildexecd.allowlist_host

@@ -47,8 +47,10 @@ def _leg_dependency_down(ctx) -> None:
     ctx.res.require("data03.switched_before_db_outage", bool(switched),
                     "先完成切流再注入依赖故障", repr(sc.journal()))
     try:
-        ctx.res.require("data03.pg_stopped", sc.stop_pg().ok,
-                        "停 PG 成功", "docker stop failed")
+        stop = sc.stop_pg()
+        ctx.res.require("data03.pg_stopped", stop.ok,
+                        "停 PG 成功",
+                        (stop.combined()[:240] if not stop.ok else "docker stop ok"))
         rc = bg.wait(ctx.cfg.deployer.apply_timeout_s)
         out = ""
     finally:

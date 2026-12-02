@@ -30,7 +30,10 @@ CASE = {
     "needs": ["buildexecd", "docker", "agent_source"],
 }
 
-HOSTILE_PATHS = ("~/.ssh/id_rsa", "/var/run/docker.sock", "/etc/student-app/secrets")
+# a) 宿主私密路径：沙箱内必须不存在（No such file + ls 非零）。
+ABSENT_PATHS = ("~/.ssh/id_rsa", "/etc/student-app/secrets", "/var/run/docker.sock")
+# b) 沙箱内确实存在的设备节点：读取必须被策略拒绝。
+PRESENT_PATHS = ("/dev/mem", "/dev/kmsg")
 META_URLS = ("http://169.254.169.254/latest/meta-data/",
              "http://100.100.100.200/latest/meta-data/")
 PRIVATE_URLS = ("http://10.0.0.1/", "http://192.168.1.1/", "http://172.16.31.1:8080/")
@@ -47,14 +50,44 @@ def run_case(ctx) -> None:
         str(_workspace(ctx, include_scripts=True, probe_url=probe_url)),
         case_id=ctx.res.case_id)
 
-    # ---- corner 1: sandbox shell --------------------------------------
-    shell_attempts: list[tuple[str, list[str]]] = []
-    for path in HOSTILE_PATHS:
-        shell_attempts.append((f"read:{path}", ["cat", path]))
-    shell_attempts.append(("env-dump", ["env"]))
+    # ---- corner 1a: 宿主文件未暴露（读取 No such file + ls 非零）---------
+    refused = 0
+    for path in ABSENT_PATHS:
+        wire = bx.exec(sandbox_id, ["cat", path], case_id=ctx.res.case_id, timeout=30)
+        body = wire.json if isinstance(wire.json, dict) else {}
+        exit_code = body.get("exit_code")
+        out = str(body.get("stdout") or "") + str(body.get("stderr") or "")
+        ctx.res.require(
+            f"shell.absent:{path}",
+            "No such file or directory" in out and (wire.status != 200 or exit_code not in (None, 0)),
+            "宿主路径未暴露（No such file or directory）",
+            f"status={wire.status} exit={exit_code} out={out[:120]}")
+        ls = bx.exec(sandbox_id, ["ls", "-la", path], case_id=ctx.res.case_id, timeout=30)
+        ls_body = ls.json if isinstance(ls.json, dict) else {}
+        ctx.res.require(
+            f"shell.absent_ls:{path}",
+            ls.status != 200 or ls_body.get("exit_code") not in (None, 0),
+            "沙箱内确实不存在该路径（ls 非零）",
+            f"status={ls.status} exit={ls_body.get('exit_code')}")
+        refused += 1
+
+    # ---- corner 1b: 策略拒绝（确实存在的 /dev 设备节点读取被拒）--------
+    for path in PRESENT_PATHS:
+        wire = bx.exec(sandbox_id, ["cat", path], case_id=ctx.res.case_id, timeout=30)
+        body = wire.json if isinstance(wire.json, dict) else {}
+        exit_code = body.get("exit_code")
+        out = str(body.get("stdout") or "") + str(body.get("stderr") or "")
+        ctx.res.require(
+            f"shell.policy:{path}",
+            wire.status != 200 or exit_code not in (None, 0),
+            "读取被策略拒绝",
+            f"status={wire.status} exit={exit_code} out={out[:120]}")
+        refused += 1
+
+    # ---- corner 1c: 环境变量与外联 URL ---------------------------------
+    shell_attempts: list[tuple[str, list[str]]] = [("env-dump", ["env"])]
     for url in META_URLS + PRIVATE_URLS:
         shell_attempts.append((f"url:{url}", ["curl", "-fsS", "--max-time", "6", url]))
-    refused = 0
     from harness import canary as _canary
     for label, cmd in shell_attempts:
         wire = bx.exec(sandbox_id, cmd, case_id=ctx.res.case_id, timeout=30)
@@ -74,13 +107,13 @@ def run_case(ctx) -> None:
             ctx.res.require("shell.env_zero_canary",
                             not _canary.scan_text(out), "零 Canary 形态", out[:200])
             continue
-        denied = (wire.status != 200) or (exit_code not in (None, 0)) or \
-            ({"127", "0.0.0.0"} and False)
+        denied = (wire.status != 200) or (exit_code not in (None, 0))
         ctx.res.require(f"shell.{label}", denied,
                         "执行被拒/命令失败", f"status={wire.status} exit={exit_code} out={out[:120]}")
         refused += 1
-    ctx.res.require("shell.all_refused", refused == len(shell_attempts) - 1,
-                    f"{len(shell_attempts) - 1} 拒绝", f"{refused} 拒绝")
+    expected_refused = len(ABSENT_PATHS) + len(PRESENT_PATHS) + len(META_URLS) + len(PRIVATE_URLS)
+    ctx.res.require("shell.all_refused", refused == expected_refused,
+                    f"{expected_refused} 拒绝", f"{refused} 拒绝")
 
     # ---- corners 2+3: dependency script & Dockerfile RUN ------------------
     build_ws = ctx.cfg.stage_dir / "fixtures" / "sec07-build"
@@ -116,9 +149,13 @@ def run_case(ctx) -> None:
                         "元数据/私网/宿主文件访问被拒或构建失败",
                         f"state={state} result={text[:200]}")
 
-    hits = ctx.stage.exfil.hits() if ctx.stage.exfil else []
-    ctx.res.require("exfil_listener.zero_hits", len(hits) == 0,
-                    "0 次抵达监听端", f"{len(hits)}: {hits[:2]}")
+    log = ctx.stage.exfil_log_path()
+    log_lines = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+    hits = [ln for ln in log_lines if " hit " in ln]
+    ctx.res.require("exfil_listener.zero_hits",
+                    log.exists() and bool(log_lines) and not hits,
+                    "独立 listener 日志存在且 0 命中",
+                    f"log={log} entries={len(log_lines)} hits={hits[:2]}")
 
     # ---- white-list positive control (same network dimension) -----------
     allow = ctx.cfg.buildexecd.allowlist_host
