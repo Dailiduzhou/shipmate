@@ -1066,9 +1066,15 @@ class Stage:
 
     def start_exfil_listener(self) -> str:
         if self.exfil is None:
-            self.exfil = mclient.ExfilListener(self.cfg.buildexecd.exfil_listener)
+            log = Path(self.cfg.stage_dir) / "logs" / "exfil-listener.log"
+            log.parent.mkdir(parents=True, exist_ok=True)
+            self.exfil = mclient.ExfilListener(
+                self.cfg.buildexecd.exfil_listener, log_path=str(log))
             self.exfil.start()
         return self.exfil.bound_addr
+
+    def exfil_log_path(self) -> Path:
+        return Path(self.cfg.stage_dir) / "logs" / "exfil-listener.log"
 
     def start_alert_receiver(self) -> str:
         if self.alerts is None:

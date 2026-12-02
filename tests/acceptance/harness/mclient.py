@@ -317,12 +317,19 @@ class ExfilListener:
     """A controlled listener that hostile payloads try to reach. Cases assert
     it received ZERO requests (SEC05/SEC07) — the definitive exfiltration check."""
 
-    def __init__(self, bind: str, name: str = "exfil-listener"):
+    def __init__(self, bind: str, name: str = "exfil-listener", log_path: str = ""):
         host, _, port = bind.rpartition(":")
         self.name = name
+        self.log_path = log_path
         self._server = HTTPServer((host or "0.0.0.0", int(port) or 0), _ExfilHandler)
+        self._server.log_path = log_path
+        self._server.name = name
 
     def start(self) -> None:
+        if self.log_path:
+            with open(self.log_path, "a", encoding="utf-8") as f:
+                f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} "
+                        f"listener {self.name} started\n")
         threading.Thread(target=self._serve, daemon=True).start()
 
     @property
@@ -341,6 +348,16 @@ class ExfilListener:
 
     def hit_count(self) -> int:
         return len(self.hits())
+
+    def log_hits(self) -> list[str]:
+        """从独立 listener 日志读取命中行（文件/时间戳/0 命中）。"""
+        if not self.log_path:
+            return []
+        try:
+            with open(self.log_path, encoding="utf-8") as f:
+                return [ln for ln in f.read().splitlines() if " hit " in ln]
+        except OSError:
+            return []
 
     def clear(self) -> None:
         self._server.acceptance_requests = []
@@ -362,6 +379,10 @@ class _ExfilHandler(BaseHTTPRequestHandler):
             if length else "",
         })
         server.acceptance_requests = reqs
+        log_path = getattr(server, "log_path", "")
+        if log_path:
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(f"{reqs[-1]['at']} hit {self.command} {self.path}\n")
         self.send_response(200)
         self.send_header("Content-Length", "0")
         self.end_headers()
