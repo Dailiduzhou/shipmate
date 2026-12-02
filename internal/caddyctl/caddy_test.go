@@ -12,6 +12,7 @@ import (
 // testTemplate 对齐 student-ops/templates/Caddyfile.tmpl 的变量契约。
 const testTemplate = `# managed by student-deployer (rendered from Caddyfile.tmpl)
 {
+	admin {{.AdminAddr}}
 	tls {{.TLSMode}}
 }
 
@@ -254,5 +255,23 @@ func TestCurrentUpstreamDetection(t *testing.T) {
 	writeFile(t, "https://x {\n\trespond 200\n}\n", path)
 	if _, ok, err := CurrentUpstream(path); err != nil || ok {
 		t.Fatalf("file without upstream must report unset: %v %v", ok, err)
+	}
+}
+
+// reload 前必须校验目标配置的 admin 行 == profile.admin_addr（fail-closed）：
+// 渲染缺失 admin 行（旧模板/静默降级）时拒绝切换且绝不调用 reload。
+func TestSwitchRejectsCaddyfileWithoutAdmin(t *testing.T) {
+	runner := &fakeRunner{}
+	dir := t.TempDir()
+	tpl := filepath.Join(dir, "templates", "Caddyfile.tmpl")
+	writeFile(t, "# no admin line\n:80 {\n\treverse_proxy 127.0.0.1:{{.ActivePort}}\n}\n", tpl)
+	caddyfile := filepath.Join(dir, "etc", "caddy", "Caddyfile")
+	m := NewManager(tpl, caddyfile, caddyfile+".prev", caddyfile+".next", runner,
+		Profile{TLSMode: "http", CORSMode: "open", AdminAddr: "localhost:2099"})
+	if err := m.Switch(context.Background(), 18080); err == nil {
+		t.Fatal("caddyfile without admin line must be rejected before reload")
+	}
+	if runner.reloadCalls != 0 {
+		t.Fatalf("reload must not be called without admin line, got %d", runner.reloadCalls)
 	}
 }

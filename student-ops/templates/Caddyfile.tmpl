@@ -10,11 +10,13 @@
 #   .ServerName           — tls_mode=auto 时的公网域名（auto 之外模式不使用）；
 #   .AllowedOriginPattern — 渲染器由受信 HTTP(S) Origin 列表生成的锚定正则；
 #   .ActivePort           — Deployer 已核验候选健康的活跃槽位回环端口（18080 或 18081）。
+#   .AdminAddr            — Caddy admin 监听（profile.conf admin_addr，默认 localhost:2019）；
+#   .ListenAddr           — Caddy 站点监听（profile.conf listen_addr，默认 :80）。
 #
 # 硬约束：@internal 探针封禁必须存在且位于 reverse_proxy 之前 —— 本模板以固定文本顺序
 # 用 route 固定执行顺序，使 OPTIONS /internal 也先返回 403。
 {
-	admin localhost:2019
+	admin {{.AdminAddr}}
 	{{if eq .TLSMode "http"}}
 	auto_https off
 	{{end}}
@@ -53,7 +55,7 @@ https://:443 {
 	import site_body
 }
 {{else if eq .TLSMode "http"}}
-:80 {
+{{.ListenAddr}} {
 	import site_body
 }
 {{end}}

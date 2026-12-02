@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 
 	"github.com/Dailiduzhou/shipmate/internal/atomicfile"
 )
@@ -20,7 +21,8 @@ type Runner interface {
 
 // CaddyCLI 为生产 Runner：exec.CommandContext 固定参数，严禁 shell 拼接。
 type CaddyCLI struct {
-	Bin string
+	Bin     string
+	Address string // admin 监听地址（--address；空则用 caddy 默认）
 }
 
 // Validate 执行 `caddy validate --adapter caddyfile --config <path>`。
@@ -34,7 +36,12 @@ func (c *CaddyCLI) Reload(ctx context.Context, configPath string) error {
 }
 
 func (c *CaddyCLI) run(ctx context.Context, sub, configPath string) error {
-	cmd := exec.CommandContext(ctx, c.Bin, sub, "--adapter", "caddyfile", "--config", configPath)
+	args := []string{sub, "--adapter", "caddyfile", "--config", configPath}
+	// 仅 reload 支持 --address（validate 子命令无该 flag）。
+	if sub == "reload" && c.Address != "" {
+		args = append(args, "--address", c.Address)
+	}
+	cmd := exec.CommandContext(ctx, c.Bin, args...)
 	var buf bytes.Buffer
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
@@ -113,7 +120,34 @@ func (m *Manager) Switch(ctx context.Context, activePort int) error {
 	if err := os.Rename(m.CaddyfileNext, m.Caddyfile); err != nil {
 		return fmt.Errorf("activate caddyfile: %w", err)
 	}
+	if err := m.assertAdminAddr(m.Caddyfile); err != nil {
+		return err
+	}
 	return m.Runner.Reload(ctx, m.Caddyfile)
+}
+
+// adminLineRe 匹配 Caddyfile 全局块的 admin 指令行。
+var adminLineRe = regexp.MustCompile(`(?m)^\s*admin\s+(\S+)\s*$`)
+
+// assertAdminAddr 在 reload 前校验目标配置的 admin 行与 profile 一致（Fail-Closed）：
+// 绝不把「admin 2019 的配置」发给 2099，或反之（历史 503 根因）。
+func (m *Manager) assertAdminAddr(path string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read caddyfile for admin check: %w", err)
+	}
+	matches := adminLineRe.FindAllStringSubmatch(string(raw), -1)
+	if len(matches) != 1 {
+		return fmt.Errorf("caddyfile %s must contain exactly one admin line (got %d)", path, len(matches))
+	}
+	want := m.Profile.AdminAddr
+	if want == "" {
+		want = "localhost:2019"
+	}
+	if got := matches[0][1]; got != want {
+		return fmt.Errorf("caddyfile admin %q != profile admin_addr %q (refusing reload)", got, want)
+	}
+	return nil
 }
 
 func (m *Manager) portAllowed(port int) bool {
@@ -147,6 +181,9 @@ func (m *Manager) Restore(ctx context.Context) error {
 	}
 	if err := os.Rename(m.CaddyfileNext, m.Caddyfile); err != nil {
 		return fmt.Errorf("restore caddyfile: %w", err)
+	}
+	if err := m.assertAdminAddr(m.Caddyfile); err != nil {
+		return err
 	}
 	return m.Runner.Reload(ctx, m.Caddyfile)
 }
