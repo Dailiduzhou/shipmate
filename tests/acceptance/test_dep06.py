@@ -39,12 +39,17 @@ class Dep06EvidenceTest(unittest.TestCase):
             scenario.external_source_sha.side_effect = source_shas
         ctx = SimpleNamespace(
             scenario=scenario,
+            cfg=SimpleNamespace(slot_ports={"blue": 28080, "green": 28081}),
             factory=SimpleNamespace(mint=mock.Mock(return_value={})),
             res=Result(),
         )
-        with mock.patch.object(dep06, "container_started_at", return_value=started_at) as inspect:
+        with mock.patch.object(dep06, "container_for_port",
+                               return_value="acc-blue-app-1") as by_port, \
+                mock.patch.object(dep06, "container_started_at",
+                                  return_value=started_at) as inspect:
             dep06.run_case(ctx)
-        self.assertEqual(inspect.call_args_list[0].args[0], "student-app-blue-app-1")
+        self.assertEqual(by_port.call_args_list[0].args[0], 28080)
+        self.assertEqual(inspect.call_args_list[0].args[0], "acc-blue-app-1")
         return dict(checks)
 
     def test_empty_started_at_fails_closed(self):

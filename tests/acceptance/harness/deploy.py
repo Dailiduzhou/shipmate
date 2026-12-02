@@ -62,19 +62,15 @@ def status_report(ctx) -> dict:
                           f"decode error: {exc}")
 
 
-def slot_containers() -> dict[int, str]:
-    """Fixed slot ports (blue 18080 / green 18081) -> container name or ''."""
-    return {port: (dc.container_for_port(port) or "") for port in (18080, 18081)}
+def slot_containers(cfg) -> dict[int, str]:
+    """Configured slot ports -> container name or ''."""
+    return {port: (dc.container_for_port(port) or "")
+            for port in cfg.slot_ports.values()}
 
 
-def non_active_ports(report: dict) -> list[int]:
+def non_active_ports(report: dict, cfg) -> list[int]:
     active = (report.get("active") or {}).get("slot")
-    ports = [18080, 18081]
-    if active == "blue":
-        ports.remove(18080)
-    elif active == "green":
-        ports.remove(18081)
-    return ports
+    return [port for slot, port in cfg.slot_ports.items() if slot != active]
 
 
 def wait_for(fn, timeout: float, interval: float = 0.5,
