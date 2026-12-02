@@ -554,8 +554,8 @@ func TestDEP03ImagePullFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Code != releaseauth.ErrCodePreflightFailed {
-		t.Fatalf("registry unreachable must classify as preflight failure, got %+v", res)
+	if res.Code != releaseauth.ErrCodeImagePullFailed {
+		t.Fatalf("registry unreachable must classify as image pull failure, got %+v", res)
 	}
 	if h.docker.migrateCalls != 0 || len(h.docker.upCalls) != 0 {
 		t.Fatal("failed pull must not migrate or launch slots")

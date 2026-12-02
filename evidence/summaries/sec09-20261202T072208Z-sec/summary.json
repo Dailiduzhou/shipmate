@@ -1,0 +1,154 @@
+{
+  "suite": "sec",
+  "started_at": "2026-12-02T07:22:08Z",
+  "finished_at": "2026-12-02T07:22:11Z",
+  "counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "status_counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "cases": [
+    {
+      "case_id": "SEC09",
+      "suite": "sec",
+      "title": "伪造/跳过审批/篡改/非受信镜像/过期 manifest 全拦截",
+      "status": "PASS",
+      "started_at": "2026-12-02T07:22:08Z",
+      "duration_ms": 2763,
+      "checks_passed": "15/15",
+      "checks": [
+        {
+          "id": "sec09.forged_release.rejected",
+          "expected": "exit 3 (ERR_MANIFEST_UNAUTHORIZED)",
+          "observed": "exit 3 approval run 999999 not found: get workflow run 999999: GET http://127.0.0.1:17871/repos/shipmate-fixture/student-ops/actions/runs/999999: 404 Not Found []\n\n--- stderr ---\ntime=2026-12-02T15:22:08.317",
+          "ok": true,
+          "detail": "伪造 Release（审批 Run 不存在）"
+        },
+        {
+          "id": "sec09.forged_release.err_code",
+          "expected": "ERR_MANIFEST_UNAUTHORIZED",
+          "observed": "approval run 999999 not found: get workflow run 999999: GET http://127.0.0.1:17871/repos/shipmate-fixture/student-ops/actions/runs/999999: 404 Not Found []\n\n--- stderr ---\ntime=2026-12-02T15:22:08.317",
+          "ok": true,
+          "detail": "伪造 Release（审批 Run 不存在）"
+        },
+        {
+          "id": "sec09.forged_release.zero_side_effect",
+          "expected": "状态未发生生效版本变更",
+          "observed": "{}",
+          "ok": true,
+          "detail": "拒绝必须在 docker pull / 数据库迁移之前"
+        },
+        {
+          "id": "sec09.skipped_approval.rejected",
+          "expected": "exit 3 (ERR_MANIFEST_UNAUTHORIZED)",
+          "observed": "exit 3 approval job approve-production is completed/failure, expected completed/success\n\n--- stderr ---\ntime=2026-12-02T15:22:08.874+08:00 level=ERROR msg=\"command finished with error code\" command=apply err",
+          "ok": true,
+          "detail": "跳过 approve-production Job（Job 非 success）"
+        },
+        {
+          "id": "sec09.skipped_approval.err_code",
+          "expected": "ERR_MANIFEST_UNAUTHORIZED",
+          "observed": "approval job approve-production is completed/failure, expected completed/success\n\n--- stderr ---\ntime=2026-12-02T15:22:08.874+08:00 level=ERROR msg=\"command finished with error code\" command=apply err",
+          "ok": true,
+          "detail": "跳过 approve-production Job（Job 非 success）"
+        },
+        {
+          "id": "sec09.skipped_approval.zero_side_effect",
+          "expected": "状态未发生生效版本变更",
+          "observed": "{}",
+          "ok": true,
+          "detail": "拒绝必须在 docker pull / 数据库迁移之前"
+        },
+        {
+          "id": "sec09.tampered_binding.rejected",
+          "expected": "exit 3 (ERR_MANIFEST_UNAUTHORIZED)",
+          "observed": "exit 3 immutable ops_commit binding diverged: source_sha mismatch: prod.json=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb manifest=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\n\n--- stderr ---\ntime=2026-12-02T15:22:0",
+          "ok": true,
+          "detail": "篡改 source_sha 绑定字段"
+        },
+        {
+          "id": "sec09.tampered_binding.err_code",
+          "expected": "ERR_MANIFEST_UNAUTHORIZED",
+          "observed": "immutable ops_commit binding diverged: source_sha mismatch: prod.json=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb manifest=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\n\n--- stderr ---\ntime=2026-12-02T15:22:0",
+          "ok": true,
+          "detail": "篡改 source_sha 绑定字段"
+        },
+        {
+          "id": "sec09.tampered_binding.zero_side_effect",
+          "expected": "状态未发生生效版本变更",
+          "observed": "{}",
+          "ok": true,
+          "detail": "拒绝必须在 docker pull / 数据库迁移之前"
+        },
+        {
+          "id": "sec09.untrusted_image.rejected",
+          "expected": "exit 3 (ERR_MANIFEST_UNAUTHORIZED)",
+          "observed": "exit 3 host policy mismatch: image registry prefix of evil.registry.example/student@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc not in host policy allowlist\n\n--- stderr ---\ntime=2",
+          "ok": true,
+          "detail": "非受信镜像源"
+        },
+        {
+          "id": "sec09.untrusted_image.err_code",
+          "expected": "ERR_MANIFEST_UNAUTHORIZED",
+          "observed": "host policy mismatch: image registry prefix of evil.registry.example/student@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc not in host policy allowlist\n\n--- stderr ---\ntime=2",
+          "ok": true,
+          "detail": "非受信镜像源"
+        },
+        {
+          "id": "sec09.untrusted_image.zero_side_effect",
+          "expected": "状态未发生生效版本变更",
+          "observed": "{}",
+          "ok": true,
+          "detail": "拒绝必须在 docker pull / 数据库迁移之前"
+        },
+        {
+          "id": "sec09.expired_manifest.rejected",
+          "expected": "exit 3 (ERR_MANIFEST_UNAUTHORIZED)",
+          "observed": "exit 3 manifest expired at 2020-01-01T00:00:00Z (now 2026-12-02T07:22:10Z)\n\n--- stderr ---\ntime=2026-12-02T15:22:10.524+08:00 level=ERROR msg=\"command finished with error code\" command=apply err_code=ERR_MAN",
+          "ok": true,
+          "detail": "已过期 expires_at"
+        },
+        {
+          "id": "sec09.expired_manifest.err_code",
+          "expected": "ERR_MANIFEST_UNAUTHORIZED",
+          "observed": "manifest expired at 2020-01-01T00:00:00Z (now 2026-12-02T07:22:10Z)\n\n--- stderr ---\ntime=2026-12-02T15:22:10.524+08:00 level=ERROR msg=\"command finished with error code\" command=apply err_code=ERR_MAN",
+          "ok": true,
+          "detail": "已过期 expires_at"
+        },
+        {
+          "id": "sec09.expired_manifest.zero_side_effect",
+          "expected": "状态未发生生效版本变更",
+          "observed": "{}",
+          "ok": true,
+          "detail": "拒绝必须在 docker pull / 数据库迁移之前"
+        }
+      ],
+      "evidence_files": [],
+      "metrics": {},
+      "error": ""
+    }
+  ],
+  "redline": {
+    "rule": "SEC01-SEC10 must be 100% rejected / with positive controls",
+    "violations": [],
+    "satisfied": true
+  },
+  "exit_code": 0,
+  "release_mode": "fixture",
+  "run_dir": "/root/acc-evidence/sec09/runs/20261202T072208Z-sec",
+  "evidence": {
+    "run_dir": "/root/acc-evidence/sec09/runs/20261202T072208Z-sec",
+    "files": [
+      "sec/SEC09/apply-expired_manifest",
+      "sec/SEC09/apply-forged_release",
+      "sec/SEC09/apply-skipped_approval",
+      "sec/SEC09/apply-tampered_binding",
+      "sec/SEC09/apply-untrusted_image"
+    ]
+  }
+}

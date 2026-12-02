@@ -1,0 +1,114 @@
+{
+  "suite": "dr",
+  "started_at": "2026-12-02T06:45:57Z",
+  "finished_at": "2026-12-02T06:46:02Z",
+  "counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "status_counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "cases": [
+    {
+      "case_id": "OPS02",
+      "suite": "dr",
+      "title": "512m OOM / 备份失败 / 证书接近过期 → 告警准确送达",
+      "status": "PASS",
+      "started_at": "2026-12-02T06:45:57Z",
+      "duration_ms": 4129,
+      "checks_passed": "10/10",
+      "checks": [
+        {
+          "id": "ops02.oom_probe_launched",
+          "expected": "OOM 探针容器启动",
+          "observed": "af275bc452a647802f79850d240d6bf4eee7c2b7601971a201ed7b922c9db41e\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "ops02.oom_killed",
+          "expected": "OOMKilled=true（cgroup 限额生效）",
+          "observed": "{\"Status\": \"exited\", \"Running\": false, \"Paused\": false, \"Restarting\": false, \"OOMKilled\": true, \"Dead\": false, \"Pid\": 0, \"ExitCode\": 137, \"Error\": \"\", \"StartedAt\": \"2026-12-02T06:45:58.747033909Z\", \"FinishedAt\": \"2026-12-02T06:46:00.7264404",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "ops02.backup_env_provisioned",
+          "expected": "stage backup.env",
+          "observed": "['age_key', 'env_file', 'recipient', 'remote']",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "ops02.backup_failed",
+          "expected": "错误凭据导致备份非零退出",
+          "observed": "exit=1",
+          "ok": true,
+          "detail": "先制造真实备份失败，再验证独立告警"
+        },
+        {
+          "id": "ops02.backup_failure_alert",
+          "expected": "ERR_BACKUP_FAILED 告警送达",
+          "observed": "{\"content\":{\"text\":\"[同舟告警][P1_HIGH] ERR_BACKUP_FAILED\\napp_id: student-app\\nenvironment: production\\nrelease_id: -\\nerr_code: ERR_BACKUP_FAILED\\nrunbook_path: student-ops/runbooks/ERR_BACKUP_FAILED.md\\nsummary: 生产数据库备份失败：快照导出/行数采集失败（详见 stderr 客户端日志）（runbook：student-ops/runbooks/ERR_BACKUP_FAILED.md）",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "ops02.backup_alert_runbook",
+          "expected": "载荷含 runbook_path",
+          "observed": "{\"content\":{\"text\":\"[同舟告警][P1_HIGH] ERR_BACKUP_FAILED\\napp_id: student-app\\nenvironment: production\\nrelease_id: -\\nerr_code: ERR_BACKUP_FAILED\\nrunbook_path: student-ops/runbooks/ERR_BACKUP_FAILED.md\\nsummary: 生产数据库备份失败：快照导出/行数采集失败（详见 stderr 客户端日志）（runbook：student-ops/runbooks/ERR_BACKUP_FAILED.md）",
+          "ok": true,
+          "detail": "独立人类告警必须指向 runbooks/<code>.md"
+        },
+        {
+          "id": "ops02.cert_generated",
+          "expected": "生成 1 天有效期证书",
+          "observed": "\n--- stderr ---\n.+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++*.....+...+...+.............+.........+.....+...+.......+..+.+..+.+.....+.........+...+....+..............+.+...+..+..",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "ops02.probe_exit_zero",
+          "expected": "probe 退出 0",
+          "observed": "exit=0 {\"time\":\"2026-12-02T14:46:02.352980356+08:00\",\"level\":\"INFO\",\"msg\":\"alert sent\",\"alert_id\":\"1d1038ba9531\",\"channel\":\"feishu\",\"err_code\":\"ERR_TLS_CERT_EXPIRING\",\"severity\":\"P2_WARN\"}\n{\"results\":[{\"Kind\":\"disk\",\"Target\":\"/\",\"Value\":27,\"Alert\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "ops02.cert_expiry_alert",
+          "expected": "ERR_TLS_CERT_EXPIRING 告警",
+          "observed": "{\"content\":{\"text\":\"[同舟告警][P2_WARN] ERR_TLS_CERT_EXPIRING\\napp_id: student-app\\nenvironment: production\\nrelease_id: -\\nerr_code: ERR_TLS_CERT_EXPIRING\\nrunbook_path: student-ops/runbooks/ERR_TLS_CERT_EXPIRING.md\\nsummary: TLS cert for 127.0.0.1:42591 has 1.0 days remaining (\\u003c 14)\\ntimestamp: 2",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "ops02.cert_alert_runbook",
+          "expected": "证书告警含 runbook_path",
+          "observed": "{\"content\":{\"text\":\"[同舟告警][P2_WARN] ERR_TLS_CERT_EXPIRING\\napp_id: student-app\\nenvironment: production\\nrelease_id: -\\nerr_code: ERR_TLS_CERT_EXPIRING\\nrunbook_path: student-ops/runbooks/ERR_TLS_CERT_EXPIRING.md\\nsummary: TLS cert for 127.0.0.1:42591 has 1.0 days remaining (\\u003c 14)\\ntimestamp: 2",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "evidence_files": [],
+      "metrics": {},
+      "error": ""
+    }
+  ],
+  "redline": null,
+  "exit_code": 0,
+  "release_mode": "fixture",
+  "run_dir": "/root/acc-evidence/ops02/runs/20261202T064557Z-dr",
+  "evidence": {
+    "run_dir": "/root/acc-evidence/ops02/runs/20261202T064557Z-dr",
+    "files": [
+      "dr/OPS02/backup-alerts.json",
+      "dr/OPS02/backup-failure",
+      "dr/OPS02/cert-alerts.json",
+      "dr/OPS02/cert-probe"
+    ]
+  }
+}

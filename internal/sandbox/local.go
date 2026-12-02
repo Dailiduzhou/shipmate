@@ -447,27 +447,44 @@ func (r ProbeReport) hasFindings() bool {
 
 // ReapIdle 回收空闲超过 TTL 的实例（Daemon 周期调用）。
 func (p *LocalProvider) ReapIdle(now time.Time) (ReapReport, error) {
+	return p.reapWhere(now, func(inst *localInstance) bool {
+		return now.Sub(inst.lastExec) > inst.idleTTL
+	})
+}
+
+// ReapStale 回收空闲超过 threshold 的实例（创建前/容量满时的快速回收）。
+// 覆盖正常退出、异常退出与用例中断三种遗留：调用方无需知道实例为何残留。
+func (p *LocalProvider) ReapStale(now time.Time, threshold time.Duration) (ReapReport, error) {
+	if threshold <= 0 {
+		threshold = 10 * time.Minute
+	}
+	return p.reapWhere(now, func(inst *localInstance) bool {
+		return now.Sub(inst.lastExec) > threshold
+	})
+}
+
+func (p *LocalProvider) reapWhere(now time.Time, due func(*localInstance) bool) (ReapReport, error) {
 	var rep ReapReport
 	p.mu.Lock()
-	var due []*localInstance
+	var dueInst []*localInstance
 	for _, inst := range p.byID {
-		if now.Sub(inst.lastExec) > inst.idleTTL {
-			due = append(due, inst)
+		if due(inst) {
+			dueInst = append(dueInst, inst)
 		}
 	}
-	for _, inst := range due {
+	for _, inst := range dueInst {
 		delete(p.byID, inst.id)
 	}
 	for k, v := range p.byKey {
-		for _, inst := range due {
+		for _, inst := range dueInst {
 			if v == inst.id {
 				delete(p.byKey, k)
 			}
 		}
 	}
-	p.active -= len(due)
+	p.active -= len(dueInst)
 	p.mu.Unlock()
-	for _, inst := range due {
+	for _, inst := range dueInst {
 		if _, err := inst.hardDestroy(context.Background()); err != nil {
 			rep.Failures = append(rep.Failures, inst.id+": "+err.Error())
 			continue

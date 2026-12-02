@@ -109,6 +109,10 @@ func (m *Manager) Switch(ctx context.Context, activePort int) error {
 		_ = os.Remove(m.CaddyfileNext)
 		return err
 	}
+	if err := m.assertAdminAddr(m.CaddyfileNext); err != nil {
+		_ = os.Remove(m.CaddyfileNext)
+		return err
+	}
 	if current, err := os.ReadFile(m.Caddyfile); err == nil {
 		// 切流前锚点备份（RollingBack 恢复的唯一依据）。
 		if err := atomicWrite(m.CaddyfilePrev, current, 0o644); err != nil {
@@ -119,9 +123,6 @@ func (m *Manager) Switch(ctx context.Context, activePort int) error {
 	}
 	if err := os.Rename(m.CaddyfileNext, m.Caddyfile); err != nil {
 		return fmt.Errorf("activate caddyfile: %w", err)
-	}
-	if err := m.assertAdminAddr(m.Caddyfile); err != nil {
-		return err
 	}
 	return m.Runner.Reload(ctx, m.Caddyfile)
 }
@@ -179,11 +180,12 @@ func (m *Manager) Restore(ctx context.Context) error {
 		_ = os.Remove(m.CaddyfileNext)
 		return err
 	}
+	if err := m.assertAdminAddr(m.CaddyfileNext); err != nil {
+		_ = os.Remove(m.CaddyfileNext)
+		return err
+	}
 	if err := os.Rename(m.CaddyfileNext, m.Caddyfile); err != nil {
 		return fmt.Errorf("restore caddyfile: %w", err)
-	}
-	if err := m.assertAdminAddr(m.Caddyfile); err != nil {
-		return err
 	}
 	return m.Runner.Reload(ctx, m.Caddyfile)
 }

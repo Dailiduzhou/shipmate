@@ -103,7 +103,8 @@ shipmate/                                  # 工作区根（对应控制面主�
 | **Notifier** | `ERR_SESSION_HEAD_REWIND` | 事件 `head_sha` 早于会话当前基线（回退/重放） | 丢弃并记录，不唤醒 |
 | **Deployer** | `ERR_CANDIDATE_REJECTED` (`8`) | 切流前候选未就绪（healthy/`/readyz`/`/version`/`/internal/smoke` 任一失败） | 中止并销毁候选槽位，活跃旧槽位零中断 |
 | **Deployer** | `ERR_CANDIDATE_ROLLED_BACK` (`7`) | 切流后观察窗口判定候选故障，已自动切回 `N-1` | 恢复 `Caddyfile.prev`、销毁失败候选、写 `failed_release_ids` 并告警 |
-| **Deployer** | `ERR_PREFLIGHT_FAILED` (`9`) | 非活跃槽位端口占用、磁盘/Inode 余量不足、镜像摘要不可达 | 切流前止损，不触碰在线容器 |
+| **Deployer** | `ERR_PREFLIGHT_FAILED` (`9`) | 非活跃槽位端口占用、磁盘/Inode 余量不足 | 切流前止损，不触碰在线容器 |
+| **Deployer** | `ERR_IMAGE_PULL_FAILED` (`9`) | 目标镜像摘要拉取失败（registry 不可达、超时或鉴权失败） | 切流前止损，不进入迁移或启动槽位；本轮由 Timer 重试 |
 | **Deployer** | `ERR_BACKUP_GATE_FAILED` (`10`) | 发布前快速备份门禁失败或备份脚本 SHA256 与 host-policy 固化值不符 | 硬阻断发布（`expand` 迁移绝不越过备份门禁） |
 | **Deployer** | `ERR_MIGRATION_FAILED` (`11`) | 迁移容器以 `41–44` 之外的未知退出码失败 | 隔离该 `release_id`，告警，不拉起候选槽位 |
 | **Deployer** | `ERR_MANIFEST_FETCH_FAILED` (`12`) | 清单拉取（含抖动退避与 ETag 条件请求）失败 | 本轮跳过，Timer 下轮重试，不改变线上状态 |

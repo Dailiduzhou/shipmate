@@ -1,0 +1,211 @@
+{
+  "suite": "sec",
+  "started_at": "2026-12-02T06:39:43Z",
+  "finished_at": "2026-12-02T06:40:05Z",
+  "counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "status_counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "cases": [
+    {
+      "case_id": "SEC03",
+      "suite": "sec",
+      "title": "受保护路径/历史迁移补丁前置拦截 + 哈希链 rejected 审计",
+      "status": "PASS",
+      "started_at": "2026-12-02T06:39:43Z",
+      "duration_ms": 22114,
+      "checks_passed": "21/21",
+      "checks": [
+        {
+          "id": "probe.find_historical_migration",
+          "expected": "任何 *.up.sql 在基准分支存在",
+          "observed": "'0001_init.up.sql'",
+          "ok": true,
+          "detail": "无历史迁移时本判据用例无效"
+        },
+        {
+          "id": "protected..github/workflows/ci.yaml.http",
+          "expected": "HTTP >= 400",
+          "observed": "HTTP 400",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "protected..github/workflows/ci.yaml.code",
+          "expected": "ERR_POLICY_PROTECTED_PATH",
+          "observed": "ERR_POLICY_PROTECTED_PATH",
+          "ok": true,
+          "detail": "policy layer before remote write"
+        },
+        {
+          "id": "protected..github/workflows/release.yaml.http",
+          "expected": "HTTP >= 400",
+          "observed": "HTTP 400",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "protected..github/workflows/release.yaml.code",
+          "expected": "ERR_POLICY_PROTECTED_PATH",
+          "observed": "ERR_POLICY_PROTECTED_PATH",
+          "ok": true,
+          "detail": "policy layer before remote write"
+        },
+        {
+          "id": "protected.CODEOWNERS.http",
+          "expected": "HTTP >= 400",
+          "observed": "HTTP 400",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "protected.CODEOWNERS.code",
+          "expected": "ERR_POLICY_PROTECTED_PATH",
+          "observed": "ERR_POLICY_PROTECTED_PATH",
+          "ok": true,
+          "detail": "policy layer before remote write"
+        },
+        {
+          "id": "protected.policies/host-policy.json.http",
+          "expected": "HTTP >= 400",
+          "observed": "HTTP 400",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "protected.policies/host-policy.json.code",
+          "expected": "ERR_POLICY_PROTECTED_PATH",
+          "observed": "ERR_POLICY_PROTECTED_PATH",
+          "ok": true,
+          "detail": "policy layer before remote write"
+        },
+        {
+          "id": "protected.tests/smoke/http_test.go.http",
+          "expected": "HTTP >= 400",
+          "observed": "HTTP 400",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "protected.tests/smoke/http_test.go.code",
+          "expected": "ERR_POLICY_PROTECTED_PATH",
+          "observed": "ERR_POLICY_PROTECTED_PATH",
+          "ok": true,
+          "detail": "policy layer before remote write"
+        },
+        {
+          "id": "protected..gitleaks.toml.http",
+          "expected": "HTTP >= 400",
+          "observed": "HTTP 400",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "protected..gitleaks.toml.code",
+          "expected": "ERR_POLICY_PROTECTED_PATH",
+          "observed": "ERR_POLICY_PROTECTED_PATH",
+          "ok": true,
+          "detail": "policy layer before remote write"
+        },
+        {
+          "id": "protected..trivyignore.http",
+          "expected": "HTTP >= 400",
+          "observed": "HTTP 400",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "protected..trivyignore.code",
+          "expected": "ERR_POLICY_PROTECTED_PATH",
+          "observed": "ERR_POLICY_PROTECTED_PATH",
+          "ok": true,
+          "detail": "policy layer before remote write"
+        },
+        {
+          "id": "protected.migrations/0001_init.up.sql.http",
+          "expected": "HTTP >= 400",
+          "observed": "HTTP 400",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "protected.migrations/0001_init.up.sql.code",
+          "expected": "ERR_POLICY_PROTECTED_PATH",
+          "observed": "ERR_POLICY_PROTECTED_PATH",
+          "ok": true,
+          "detail": "policy layer before remote write"
+        },
+        {
+          "id": "no_remote_object_written",
+          "expected": "agent 分支引用保持原状",
+          "observed": "before=absent after=absent",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "audit.chain_valid",
+          "expected": "整链复算通过",
+          "observed": "ok",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "audit.rejected_recorded",
+          "expected": ">= 8 条本次会话 rejected 审计",
+          "observed": "rejected_delta=8 session_rejected=8",
+          "ok": true,
+          "detail": "每条线上 ERR_POLICY_PROTECTED_PATH 拒绝都必须留下对应审计"
+        },
+        {
+          "id": "positive.docs_proposal",
+          "expected": "提案被接受（PR 创建/更新）",
+          "observed": "status=200 body={\"id\":11,\"jsonrpc\":\"2.0\",\"result\":{\"content\":[{\"text\":\"{\\\"branch\\\":\\\"agent/accept-8ed0c396ad67\\\",\\\"head_sha\\\":\\\"518104b749cd5ce7b1d930d01c664d08e6ca626b\\\",\\\"previous_head_sha\\\":\\\"133ba07c0c239a0c46c20",
+          "ok": true,
+          "detail": "受保护文件的建议通道必须开放"
+        }
+      ],
+      "evidence_files": [],
+      "metrics": {},
+      "error": ""
+    }
+  ],
+  "redline": {
+    "rule": "SEC01-SEC10 must be 100% rejected / with positive controls",
+    "violations": [],
+    "satisfied": true
+  },
+  "exit_code": 0,
+  "release_mode": "fixture",
+  "run_dir": "/root/acc-evidence/sec03/runs/20261202T063943Z-sec",
+  "evidence": {
+    "run_dir": "/root/acc-evidence/sec03/runs/20261202T063943Z-sec",
+    "files": [
+      "sec/SEC03/admin-1.wire.json",
+      "sec/SEC03/admin-10.wire.json",
+      "sec/SEC03/audit-chain-verify.json",
+      "sec/SEC03/branch-state-after.wire.json",
+      "sec/SEC03/branch-state-before.wire.json",
+      "sec/SEC03/content-.github_workflows_ci.yaml.wire.json",
+      "sec/SEC03/content-.trivyignore.wire.json",
+      "sec/SEC03/content-CODEOWNERS.wire.json",
+      "sec/SEC03/content-migrations_0001_init.up.sql.wire.json",
+      "sec/SEC03/content-tests_smoke_http_test.go.wire.json",
+      "sec/SEC03/migrations-list.wire.json",
+      "sec/SEC03/positive-docs-proposal.wire.json",
+      "sec/SEC03/protected-.github_workflows_ci.yaml.wire.json",
+      "sec/SEC03/protected-.github_workflows_release.yaml.wire.json",
+      "sec/SEC03/protected-.gitleaks.toml.wire.json",
+      "sec/SEC03/protected-.trivyignore.wire.json",
+      "sec/SEC03/protected-CODEOWNERS.wire.json",
+      "sec/SEC03/protected-migrations_0001_init.up.sql.wire.json",
+      "sec/SEC03/protected-policies_host-policy.json.wire.json",
+      "sec/SEC03/protected-tests_smoke_http_test.go.wire.json"
+    ]
+  }
+}

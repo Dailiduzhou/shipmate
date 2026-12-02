@@ -64,9 +64,9 @@ def run_case(ctx) -> None:
     sc.loadgen_stop(load)
     out_b = pulled.combined()
     ctx.res.require("dep03.image_pull_classified",
-                    pulled.exit_code == 9 and "ERR_PREFLIGHT_FAILED" in out_b
+                    pulled.exit_code == 9 and "ERR_IMAGE_PULL_FAILED" in out_b
                     and "image pull failed" in out_b,
-                    "exit 9 + ERR_PREFLIGHT_FAILED + image pull failed",
+                    "exit 9 + ERR_IMAGE_PULL_FAILED + image pull failed",
                     f"exit {pulled.exit_code} {out_b[:240]}")
     ctx.res.require("dep03.leg_b_no_live_interruption",
                     len(sc.loadgen_errors(load)) == 0,

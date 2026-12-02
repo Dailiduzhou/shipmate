@@ -1,0 +1,182 @@
+{
+  "suite": "deploy",
+  "started_at": "2026-12-02T07:18:29Z",
+  "finished_at": "2026-12-02T07:20:02Z",
+  "counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "status_counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "cases": [
+    {
+      "case_id": "DEP05",
+      "suite": "deploy",
+      "title": "Migrating/Switching/RollingBack 窗口 SIGKILL 后 Reconcile 收敛",
+      "status": "PASS",
+      "started_at": "2026-12-02T07:18:29Z",
+      "duration_ms": 92001,
+      "checks_passed": "18/18",
+      "checks": [
+        {
+          "id": "dep05.Migrating.window_hit",
+          "expected": "命中 Migrating 崩溃窗口",
+          "observed": "{'schema_version': 1, 'in_progress': True, 'release_id': 'acceptance-expand-volume-20261202t071829z-g3', 'generation': 3, 'manifest_hash': '78540d6e84c6efcbe89fa08cdc928480ad6be54a3051939f80549b6e61f51dff', 'phase': 'Migrating', 'previous_slot': 'blue', 'target_slot': 'green', 'target_image': '127.0.0.1:5000/student-app@sha256:e38d3dde1341a98b67d0bff6203a9ee1eec7bf8dd8be13d4bc30be545c23a256', 'target_source_sha': '655ddee430962a4ce697edc7f4b0f1c11d57c652', 'migration_mode': 'expand', 'migration_target_version': 3, 'migration_completed': True, 'migration_exit_code': 0, 'updated_at': '2026-12-02T07:18:32.242728432Z'}",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep05.Migrating.reconcile_converged",
+          "expected": "Migrating 后 reconcile 退出 0",
+          "observed": "exit=0 out=migration verified complete; old slot healthy; transaction restarts idempotently next poll\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep05.Migrating.wal_converged",
+          "expected": "journal 无在途事务",
+          "observed": "Migrating",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep05.Migrating.external_healthy",
+          "expected": "外部入口 /readyz 200",
+          "observed": "code=200",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep05.Migrating.not_frozen",
+          "expected": "state.manual_required=false",
+          "observed": "",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep05.Switching.window_hit",
+          "expected": "命中 Switching 崩溃窗口",
+          "observed": "{'schema_version': 1, 'in_progress': True, 'release_id': 'acceptance-good-none-20261202t071832z-g4', 'generation': 4, 'manifest_hash': '1c8745b83268b46f06943db13136324790c9651ec3702f082db49230090f7359', 'phase': 'Switched', 'previous_slot': 'blue', 'target_slot': 'green', 'target_image': '127.0.0.1:5000/student-app@sha256:7229054fbacfbed196e092ca2275e1aec098877e4346b28611354c4c8d3e63bf', 'target_source_sha': '655ddee430962a4ce697edc7f4b0f1c11d57c652', 'migration_mode': 'none', 'migration_target_version': 2, 'migration_completed': False, 'migration_exit_code': 0, 'updated_at': '2026-12-02T07:18:42.350472626Z'}",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep05.Switching.reconcile_converged",
+          "expected": "Switching 后 reconcile 退出 0",
+          "observed": "exit=0 out=deployed release acceptance-good-none-20261202t071832z-g4 (generation 4) on slot green; observation window passed; state committed\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep05.Switching.wal_converged",
+          "expected": "journal 无在途事务",
+          "observed": "Committed",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep05.Switching.external_healthy",
+          "expected": "外部入口 /readyz 200",
+          "observed": "code=200",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep05.Switching.not_frozen",
+          "expected": "state.manual_required=false",
+          "observed": "",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep05.RollingBack.poison_injected",
+          "expected": "切流后撤销 app_rw DML 成功",
+          "observed": "REVOKE\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep05.RollingBack.window_hit",
+          "expected": "命中 RollingBack 崩溃窗口",
+          "observed": "{'schema_version': 1, 'in_progress': True, 'release_id': 'acceptance-fault-write-20261202t071943z-g5', 'generation': 5, 'manifest_hash': 'd71517a2c6e5d0f1f3faddb10ce05312483dec3c68d460cbde4413b5e21c914e', 'phase': 'RollingBack', 'previous_slot': 'green', 'target_slot': 'blue', 'target_image': '127.0.0.1:5000/student-app@sha256:7229054fbacfbed196e092ca2275e1aec098877e4346b28611354c4c8d3e63bf', 'target_source_sha': '655ddee430962a4ce697edc7f4b0f1c11d57c652', 'migration_mode': 'none', 'migration_target_version': 2, 'migration_completed': False, 'migration_exit_code': 0, 'updated_at': '2026-12-02T07:19:58.145301108Z'}",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep05.RollingBack.reconcile_converged",
+          "expected": "RollingBack 后 reconcile 退出 7",
+          "observed": "exit=7 out=candidate blue rolled back to green within 143.322319ms (cause: resuming interrupted rollback after crash)\n\n--- stderr ---\ntime=2026-12-02T15:20:01.877+08:00 level=ERROR msg=\"command finished with error code\" command=reconcile err_code=ERR_CANDIDATE_ROLLED_BACK exit=7\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep05.RollingBack.wal_converged",
+          "expected": "journal 无在途事务",
+          "observed": "RollingBack",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep05.RollingBack.external_healthy",
+          "expected": "外部入口 /readyz 200",
+          "observed": "code=200",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep05.RollingBack.not_frozen",
+          "expected": "state.manual_required=false",
+          "observed": "",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep05.no_leak",
+          "expected": "锁/容器/journal 均无残留",
+          "observed": "",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep05.all_windows_converged",
+          "expected": "三个窗口全部命中且收敛",
+          "observed": "['Migrating', 'Switching', 'RollingBack']",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "evidence_files": [],
+      "metrics": {},
+      "error": ""
+    }
+  ],
+  "redline": null,
+  "exit_code": 0,
+  "release_mode": "fixture",
+  "run_dir": "/root/acc-evidence/dep05/runs/20261202T071829Z-deploy",
+  "evidence": {
+    "run_dir": "/root/acc-evidence/dep05/runs/20261202T071829Z-deploy",
+    "files": [
+      "deploy/DEP05/dep05-kill-phases.txt",
+      "deploy/DEP05/dep05-rollback-poison.txt",
+      "deploy/DEP05/deploy-events.jsonl",
+      "deploy/DEP05/journal-Migrating-atkill.json",
+      "deploy/DEP05/journal-RollingBack-atkill.json",
+      "deploy/DEP05/journal-Switching-atkill.json",
+      "deploy/DEP05/journal.json",
+      "deploy/DEP05/manifest-expand-volume-acceptance-expand-volume-20261202t071829z-g3.json",
+      "deploy/DEP05/manifest-fault-write-acceptance-fault-write-20261202t071943z-g5.json",
+      "deploy/DEP05/manifest-good-none-acceptance-good-none-20261202t071832z-g4.json",
+      "deploy/DEP05/reconcile-Migrating.proc.json",
+      "deploy/DEP05/reconcile-RollingBack.proc.json",
+      "deploy/DEP05/reconcile-Switching.proc.json",
+      "deploy/DEP05/reconcile.proc.json",
+      "deploy/DEP05/state.json",
+      "deploy/DEP05/timings.json"
+    ]
+  }
+}

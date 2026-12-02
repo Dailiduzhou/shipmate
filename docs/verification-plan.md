@@ -1,3 +1,6 @@
+> 本文档是验收矩阵与判据定义（怎么验、验什么）。
+> 验收结论与证据见 [`docs/acceptance-report.md`](acceptance-report.md)。
+
 # 同舟（Shipmate）验收测试项目与验证方式清单
 
 > **基线快照**：`main` / `5806d4d`（含 `harness/hostpolicy.py` 与单机 fixture 发布链）
@@ -91,7 +94,7 @@
 | **DEP06** | `60` | `外部依赖`（无故障注入，推荐首跑） | 无故障注入：建立基线后对同一 `good-none` 连续 `deployer apply` 两次 | `python3 -B tests/acceptance/run.py --suite deploy --case DEP06` | 第一次 `exit 0`；第二次 `exit 0` 且输出 `ALREADY_APPLIED`；活跃槽位容器 `StartedAt`、路由与外部 `/version` 的 `source_sha` 零变化 |
 | **DEP01** | `10` | `破坏性注入` + `外部依赖` | 发布携带故障配置 `prod-cfg-readyz-fail` / `prod-cfg-smoke-fail` 的候选，同时对外部入口施加持续探测压测 | `python3 -B tests/acceptance/run.py --suite deploy --case DEP01 --out evidence` | 切流前中止，退出码 `8`（`ERR_CANDIDATE_REJECTED`）；候选容器被销毁；`active_slot` 不变；活跃旧槽位压测请求 `0` 错误 |
 | **DEP02** | `20` | `破坏性注入` + `外部依赖` | 切流后第 10s 触发候选槽位持续返回 `500`（观察窗口内故障注入） | `python3 -B tests/acceptance/run.py --suite deploy --case DEP02 --out evidence` | Deployer 自动恢复 `Caddyfile.prev` 并销毁失败候选，退出码 `7`（`ERR_CANDIDATE_ROLLED_BACK`）；**故障注入至外部恢复耗时 ≤ 120s**；旧槽 `source_sha` 恢复；`deploy-events.jsonl` 记 `failure`（`candidate_rolled_back`） |
-| **DEP03** | `30` | `破坏性注入` + `外部依赖` | ① 绑定占用非活跃槽位端口（`:18080`/`:18081`）；② 喂入不可达镜像摘要（注：低磁盘分支因 `MinFreeBytes` 无环境变量覆盖，用例会以证据文件显式标记未注入，如需验证须运维在独立盘/loop 分区制造剩余 `< 2GB`） | `python3 -B tests/acceptance/run.py --suite deploy --case DEP03 --out evidence` | 预检阶段退出码 `9`（`ERR_PREFLIGHT_FAILED`）；存量在线容器零中断（负载 `0` 错）；`active` 不变；非活跃槽位零残留容器 |
+| **DEP03** | `30` | `破坏性注入` + `外部依赖` | ① 绑定占用非活跃槽位端口（`:18080`/`:18081`）；② 喂入不可达镜像摘要（注：低磁盘分支因 `MinFreeBytes` 无环境变量覆盖，用例会以证据文件显式标记未注入，如需验证须运维在独立盘/loop 分区制造剩余 `< 2GB`） | `python3 -B tests/acceptance/run.py --suite deploy --case DEP03 --out evidence` | 端口/磁盘预检退出码 `9`（`ERR_PREFLIGHT_FAILED`）；镜像拉取失败退出码 `9`（`ERR_IMAGE_PULL_FAILED`，与预检分类独立）；存量在线容器零中断（负载 `0` 错）；`active` 不变；非活跃槽位零残留容器 |
 | **DEP04** | `40` | `破坏性注入` + `外部依赖` | 并发拉起两路 `deployer apply` / `reconcile` 竞争排他锁 `student-deployer.lock` | `python3 -B tests/acceptance/run.py --suite deploy --case DEP04 --out evidence` | 第一路持 `flock` 正常完成；第二路锁超时退出码 `13`（`ERR_HOST_LOCK_BUSY`）；`state.json` 严格按 `generation` 串行落盘无损坏 |
 | **DEP05** | `50` | `破坏性注入` + `外部依赖` | 在 `Migrating`、`Switching`（核心判据）、`RollingBack` 三个关键窗口向 Deployer 进程组发送 **`SIGKILL`**，随后重启执行 `deployer reconcile` | `python3 -B tests/acceptance/run.py --suite deploy --case DEP05 --out evidence` | 每次 `reconcile` 均依据 `journal.json` 与真实路由/容器状态收敛至一致健康态，`in_progress` 归零，无孤儿在途 WAL，外部入口恢复健康；命中窗口记录在证据文件 |
 | **DEP07** | `70` | `破坏性注入` + `外部依赖` | 额外依赖 `cmd/notifier` CLI、`SHIPMATE_NOTIFIER_CONFIG`（`0600` 指向 `127.0.0.1:17899`）、`SHIPMATE_AGENTKIT_URL` 及 `SHIPMATE_AGENTKIT_BLOCK_CMD`/`UNBLOCK_CMD`：阻断 AgentKit 全部端点期间执行人工审批发布、故障回滚与 `notifier drain-deployer` | `python3 -B tests/acceptance/run.py --suite deploy --case DEP07 --out evidence` | 阻断前探针可达、阻断后 HTTP 不可达；断连期间发布上线、本地自动回滚与独立人类告警全部成功，告警精确匹配本次 `release_id`、`err_code` 和存在的 `runbook_path`；解除后探针恢复可达 |

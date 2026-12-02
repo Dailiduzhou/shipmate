@@ -48,7 +48,10 @@ tmp/
 *.wal
 journal.json
 last-backup.json
-evidence/
+# 完整 run 目录不入库；只保留每套用例的 summary.json 摘要用于核对结论
+/evidence/*
+!/evidence/summaries/
+!/evidence/summaries/**
 evidence-pack/
 backups/
 

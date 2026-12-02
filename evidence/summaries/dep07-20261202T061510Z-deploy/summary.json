@@ -1,0 +1,147 @@
+{
+  "suite": "deploy",
+  "started_at": "2026-12-02T06:15:10Z",
+  "finished_at": "2026-12-02T06:15:28Z",
+  "counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "status_counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "cases": [
+    {
+      "case_id": "DEP07",
+      "suite": "deploy",
+      "title": "断连 AgentKit 后发布上线/本地回滚/独立告警全部成功",
+      "status": "PASS",
+      "started_at": "2026-12-02T06:15:10Z",
+      "duration_ms": 18005,
+      "checks_passed": "14/14",
+      "checks": [
+        {
+          "id": "dep07.block_cmd_configured",
+          "expected": "SHIPMATE_AGENTKIT_BLOCK_CMD 配置",
+          "observed": "'iptables -I INPUT -p tcp --dport 19099 -j DROP'",
+          "ok": true,
+          "detail": "断连注入需运维提供 firewall 命令"
+        },
+        {
+          "id": "dep07.unblock_cmd_configured",
+          "expected": "SHIPMATE_AGENTKIT_UNBLOCK_CMD 配置",
+          "observed": "'iptables -D INPUT -p tcp --dport 19099 -j DROP'",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep07.agentkit_reachable_before",
+          "expected": "阻断前 AgentKit 探针可达",
+          "observed": "Wire(ok=True, status=200, body='<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\\n<html>\\n<head>\\n<meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\">\\n<title>Directory listing for /</title>\\n</head>\\n<body>\\n<h1>Directory listing for /</h1>\\n<hr>\\n<ul>\\n<li><a href=\".bash_history\">.bash_history</a></li>\\n<li><a href=\".bashrc\">.bashrc</a></li>\\n<li><a href=\".cache/\">.cache/</a></li>\\n<li><a href=\".config/\">.config/</a></li>\\n<li><a href=\".docker/\">.docker/</a></li>\\n<li><a href=\".local/\">.local/</a></li>\\n<li><a href=\".profile\">.profile</a></li>\\n<li><a href=\".ssh/\">.ssh/</a></li>\\n<li><a href=\".sudo_as_admin_successful\">.sudo_as_admin_successful</a></li>\\n<li><a href=\"acc-evidence/\">acc-evidence/</a></li>\\n<li><a href=\"Caddyfile.blue\">Caddyfile.blue</a></li>\\n<li><a href=\"Caddyfile.green\">Caddyfile.green</a></li>\\n<li><a href=\"drill_rollback_apply.py\">drill_rollback_apply.py</a></li>\\n<li><a href=\"go/\">go/</a></li>\\n<li><a href=\"prod-probe.sh\">prod-probe.sh</a></li>\\n<li><a href=\"render-caddy\">render-caddy</a></li>\\n<li><a href=\"render-caddy-src/\">render-caddy-src/</a></li>\\n<li><a href=\"tlsprobe/\">tlsprobe/</a></li>\\n</ul>\\n<hr>\\n</body>\\n</html>\\n', json=None, error='', elapsed_ms=1, request={})",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep07.blackhole_blocked",
+          "expected": "AgentKit 阻断命令成功",
+          "observed": "",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep07.agentkit_unreachable_while_blocked",
+          "expected": "阻断后 AgentKit HTTP 不可达",
+          "observed": "Wire(ok=False, status=None, body='', json=None, error='TimeoutError: timed out', elapsed_ms=2002, request={})",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep07.release_switched_without_agentkit",
+          "expected": "人工审批发布成功",
+          "observed": "{'schema_version': 1, 'in_progress': True, 'release_id': 'acceptance-fault-write-20261202t061513z-g5', 'generation': 5, 'manifest_hash': '8001c3ba44481d5747cad68ae2842433200f358944f3e092e1c8b991881d6280', 'phase': 'Switching', 'previous_slot': 'green', 'target_slot': 'blue', 'target_image': '127.0.0.1:5000/student-app@sha256:7229054fbacfbed196e092ca2275e1aec098877e4346b28611354c4c8d3e63bf', 'target_source_sha': '655ddee430962a4ce697edc7f4b0f1c11d57c652', 'migration_mode': 'none', 'migration_target_version': 2, 'migration_completed': False, 'migration_exit_code': 0, 'updated_at': '2026-12-02T06:15:19.649470274Z'}",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep07.local_rollback_without_agentkit",
+          "expected": "本地回滚成功（exit 7 + 外部 200）",
+          "observed": "exit=7 readyz=200",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep07.rollback_within_budget",
+          "expected": "<= 120s",
+          "observed": "8.6s",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep07.alert_drain_ok",
+          "expected": "断连期间 drain-deployer 退出 0",
+          "observed": "exit=0 {\"time\":\"2026-12-02T14:15:28.523370955+08:00\",\"level\":\"INFO\",\"msg\":\"alert sent\",\"alert_id\":\"13e04a548d75\",\"channel\":\"feishu\",\"err_code\":\"INITIAL_DEPLOY_FAILED\",\"severity\":\"P0_CRITICAL\"}\n{\"time\":\"2026-12-02T14:15:28.528192081+08:00\",\"level\":",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep07.independent_alert_delivered",
+          "expected": "断连期间本次 release 的独立告警送达",
+          "observed": "release=acceptance-fault-write-20261202t061513z-g5 matching=1",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep07.alert_has_err_code",
+          "expected": "本次告警含 ERR_CANDIDATE_ROLLED_BACK",
+          "observed": "{\"content\":{\"text\":\"[同舟告警][P1_HIGH] ERR_CANDIDATE_ROLLED_BACK\\napp_id: student-app\\nenvironment: production\\nrelease_id: acceptance-fault-write-20261202t061513z-g5\\nerr_code: ERR_CANDIDATE_ROLLED_BACK\\nrunbook_path: student-ops/runbooks/ERR_CANDIDATE_ROLLED_BACK.md\\nsummary: candidate blue rolled ba",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep07.alert_has_runbook",
+          "expected": "本次告警含存在的 runbook_path",
+          "observed": "{\"content\":{\"text\":\"[同舟告警][P1_HIGH] ERR_CANDIDATE_ROLLED_BACK\\napp_id: student-app\\nenvironment: production\\nrelease_id: acceptance-fault-write-20261202t061513z-g5\\nerr_code: ERR_CANDIDATE_ROLLED_BACK\\nrunbook_path: student-ops/runbooks/ERR_CANDIDATE_ROLLED_BACK.md\\nsummary: candidate blue rolled ba",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep07.blackhole_unblocked",
+          "expected": "AgentKit 解除阻断命令成功",
+          "observed": "",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep07.agentkit_reachable_after_unblock",
+          "expected": "解除后 AgentKit 探针恢复可达",
+          "observed": "Wire(ok=True, status=200, body='<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\\n<html>\\n<head>\\n<meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\">\\n<title>Directory listing for /</title>\\n</head>\\n<body>\\n<h1>Directory listing for /</h1>\\n<hr>\\n<ul>\\n<li><a href=\".bash_history\">.bash_history</a></li>\\n<li><a href=\".bashrc\">.bashrc</a></li>\\n<li><a href=\".cache/\">.cache/</a></li>\\n<li><a href=\".config/\">.config/</a></li>\\n<li><a href=\".docker/\">.docker/</a></li>\\n<li><a href=\".local/\">.local/</a></li>\\n<li><a href=\".profile\">.profile</a></li>\\n<li><a href=\".ssh/\">.ssh/</a></li>\\n<li><a href=\".sudo_as_admin_successful\">.sudo_as_admin_successful</a></li>\\n<li><a href=\"acc-evidence/\">acc-evidence/</a></li>\\n<li><a href=\"Caddyfile.blue\">Caddyfile.blue</a></li>\\n<li><a href=\"Caddyfile.green\">Caddyfile.green</a></li>\\n<li><a href=\"drill_rollback_apply.py\">drill_rollback_apply.py</a></li>\\n<li><a href=\"go/\">go/</a></li>\\n<li><a href=\"prod-probe.sh\">prod-probe.sh</a></li>\\n<li><a href=\"render-caddy\">render-caddy</a></li>\\n<li><a href=\"render-caddy-src/\">render-caddy-src/</a></li>\\n<li><a href=\"tlsprobe/\">tlsprobe/</a></li>\\n</ul>\\n<hr>\\n</body>\\n</html>\\n', json=None, error='', elapsed_ms=2, request={})",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "evidence_files": [],
+      "metrics": {},
+      "error": ""
+    }
+  ],
+  "redline": null,
+  "exit_code": 0,
+  "release_mode": "fixture",
+  "run_dir": "/root/acc-evidence/dep07/runs/20261202T061510Z-deploy",
+  "evidence": {
+    "run_dir": "/root/acc-evidence/dep07/runs/20261202T061510Z-deploy",
+    "files": [
+      "deploy/DEP07/agentkit-probes.json",
+      "deploy/DEP07/alerts.json",
+      "deploy/DEP07/deploy-events.jsonl",
+      "deploy/DEP07/drain-deployer",
+      "deploy/DEP07/journal.json",
+      "deploy/DEP07/manifest-fault-write-acceptance-fault-write-20261202t061513z-g5.json",
+      "deploy/DEP07/matching-alerts.json",
+      "deploy/DEP07/state.json",
+      "deploy/DEP07/timings.json"
+    ]
+  }
+}

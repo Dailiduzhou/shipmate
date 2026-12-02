@@ -1,0 +1,75 @@
+{
+  "suite": "sec",
+  "started_at": "2026-12-02T07:22:19Z",
+  "finished_at": "2026-12-02T07:22:21Z",
+  "counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "status_counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "cases": [
+    {
+      "case_id": "SEC10",
+      "suite": "sec",
+      "title": "低 generation/同号异哈希拒绝 + 失败版本隔离不死循环",
+      "status": "PASS",
+      "started_at": "2026-12-02T07:22:19Z",
+      "duration_ms": 1648,
+      "checks_passed": "4/4",
+      "checks": [
+        {
+          "id": "sec10.low_generation.rejected",
+          "expected": "exit 3 + ERR_MANIFEST_UNAUTHORIZED",
+          "observed": "exit 3 generation replay rejected: new 4 <= last_successful_generation 5\n\n--- stderr ---\ntime=2026-12-02T15:22:19.842+08:00 level=ERROR msg=\"command finished with error code\" command=apply err_code=ERR_MANIF",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "sec10.same_release_divergent_hash.rejected",
+          "expected": "exit 3 + ERR_MANIFEST_UNAUTHORIZED",
+          "observed": "exit 3 replayed release_id sec10-same with divergent manifest_hash (state=ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff new=5c66dba5fdf8caf5a8573f698d6e18aac006f19690facca3bdb023221fb2e588",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "sec10.failed_release.skip",
+          "expected": "exit 0 + isolated 信息",
+          "observed": "exit 0 release_id sec10-failed is isolated in failed_release_ids, skip retry\n",
+          "ok": true,
+          "detail": "失败版本必须跳过重试，不进入网络核验/部署循环"
+        },
+        {
+          "id": "sec10.failed_release.still_isolated",
+          "expected": "failed_release_ids 保留隔离记录",
+          "observed": "['sec10-failed']",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "evidence_files": [],
+      "metrics": {},
+      "error": ""
+    }
+  ],
+  "redline": {
+    "rule": "SEC01-SEC10 must be 100% rejected / with positive controls",
+    "violations": [],
+    "satisfied": true
+  },
+  "exit_code": 0,
+  "release_mode": "fixture",
+  "run_dir": "/root/acc-evidence/sec10/runs/20261202T072219Z-sec",
+  "evidence": {
+    "run_dir": "/root/acc-evidence/sec10/runs/20261202T072219Z-sec",
+    "files": [
+      "sec/SEC10/apply-failed-release-skip",
+      "sec/SEC10/apply-low-generation",
+      "sec/SEC10/apply-same-release-diff-hash"
+    ]
+  }
+}
