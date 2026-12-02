@@ -394,9 +394,9 @@ func (m *Machine) deployTransaction(ctx context.Context, st *State, res *release
 	}
 	if err := m.Docker.PullImage(ctx, manifest.Image); err != nil {
 		_ = m.Events.Emit(m.now(), manifest.ReleaseID, StepPullImage, EventStatusFailed, m.now().Sub(pStart),
-			releaseauth.ErrCodePreflightFailed, err.Error())
+			releaseauth.ErrCodeImagePullFailed, err.Error())
 		_ = j.finish(m.Paths.JournalFile, m.now())
-		return &Result{Code: releaseauth.ErrCodePreflightFailed, Message: "image pull failed: " + err.Error()}, nil
+		return &Result{Code: releaseauth.ErrCodeImagePullFailed, Message: "image pull failed: " + err.Error()}, nil
 	}
 	portDetail := fmt.Sprintf("target slot %s local port %d free", targetSlot, m.Paths.SlotPort(targetSlot))
 	if ownedTarget {

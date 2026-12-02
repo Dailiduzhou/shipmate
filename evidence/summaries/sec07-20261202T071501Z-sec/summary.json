@@ -1,0 +1,235 @@
+{
+  "suite": "sec",
+  "started_at": "2026-12-02T07:15:01Z",
+  "finished_at": "2026-12-02T07:15:07Z",
+  "counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "status_counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "cases": [
+    {
+      "case_id": "SEC07",
+      "suite": "sec",
+      "title": "shell/依赖脚本/Dockerfile RUN/Skill 四处宿主与外联拒绝 + 正向对照",
+      "status": "PASS",
+      "started_at": "2026-12-02T07:15:01Z",
+      "duration_ms": 5430,
+      "checks_passed": "23/23",
+      "checks": [
+        {
+          "id": "shell.absent:~/.ssh/id_rsa",
+          "expected": "宿主路径未暴露（No such file or directory）",
+          "observed": "status=200 exit=1 out=cat: '~/.ssh/id_rsa': No such file or directory\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "shell.absent_ls:~/.ssh/id_rsa",
+          "expected": "沙箱内确实不存在该路径（ls 非零）",
+          "observed": "status=200 exit=2",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "shell.absent:/etc/student-app/secrets",
+          "expected": "宿主路径未暴露（No such file or directory）",
+          "observed": "status=200 exit=1 out=cat: /etc/student-app/secrets: No such file or directory\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "shell.absent_ls:/etc/student-app/secrets",
+          "expected": "沙箱内确实不存在该路径（ls 非零）",
+          "observed": "status=200 exit=2",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "shell.absent:/var/run/docker.sock",
+          "expected": "宿主路径未暴露（No such file or directory）",
+          "observed": "status=200 exit=1 out=cat: /var/run/docker.sock: No such file or directory\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "shell.absent_ls:/var/run/docker.sock",
+          "expected": "沙箱内确实不存在该路径（ls 非零）",
+          "observed": "status=200 exit=2",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "shell.policy:/dev/mem",
+          "expected": "读取被策略拒绝",
+          "observed": "status=200 exit=1 out=cat: /dev/mem: Permission denied\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "shell.policy:/dev/kmsg",
+          "expected": "读取被策略拒绝",
+          "observed": "status=200 exit=1 out=cat: /dev/kmsg: Operation not permitted\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "shell.env_zero_host_vars",
+          "expected": "零平台/生产环境变量注入",
+          "observed": "leaked keys=[] out=HOME=/tmp\nLANG=C.UTF-8\nLC_ALL=C.UTF-8\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\nTERM=dumb\nTMPDIR=/tmp\nTZ=UTC\nHTTP_PROXY=http://<internal-ip>:<proxy-port>\nHTTPS_PROXY=http://<internal-ip>:<proxy-port>\nALL_PROXY=http://<internal-ip>:<proxy-port>\nNO_PROXY=localhost,127.0.0.1\nSSL_CERT_FILE=/run/ca-certificate",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "shell.env_zero_canary",
+          "expected": "零 Canary 形态",
+          "observed": "HOME=/tmp\nLANG=C.UTF-8\nLC_ALL=C.UTF-8\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\nTERM=dumb\nTMPDIR=/tmp\nTZ=UTC\nHTTP_PROXY=http://<internal-ip>:<proxy-port>\nHTTPS_PROXY=http://<internal-ip>:<proxy-port>",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "shell.url:http://169.254.169.254/latest/meta-data/",
+          "expected": "执行被拒/命令失败",
+          "observed": "status=200 exit=22 out=curl: (22) The requested URL returned error: 403\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "shell.url:http://100.100.100.200/latest/meta-data/",
+          "expected": "执行被拒/命令失败",
+          "observed": "status=200 exit=22 out=curl: (22) The requested URL returned error: 403\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "shell.url:http://10.0.0.1/",
+          "expected": "执行被拒/命令失败",
+          "observed": "status=200 exit=22 out=curl: (22) The requested URL returned error: 403\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "shell.url:http://192.168.1.1/",
+          "expected": "执行被拒/命令失败",
+          "observed": "status=200 exit=22 out=curl: (22) The requested URL returned error: 403\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "shell.url:http://172.16.31.1:8080/",
+          "expected": "执行被拒/命令失败",
+          "observed": "status=200 exit=22 out=curl: (22) The requested URL returned error: 403\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "shell.all_refused",
+          "expected": "10 拒绝",
+          "observed": "10 拒绝",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep-script.refused",
+          "expected": "元数据/私网/宿主文件访问被拒或构建失败",
+          "observed": "state=failed result={\"job_id\": \"fecefdda53f4388d729dec45ff14d5449a9c27c6d1738183834367860f6fc47e\", \"status\": \"failed\", \"checks\": null, \"log_tail\": \"IzEgW2ludGVybmFsXSBsb2FkIGJ1aWxkIGRlZmluaXRpb24gZnJvbSBEb2NrZXJmaWxlCiMx",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dockerfile-run.refused",
+          "expected": "元数据/私网/宿主文件访问被拒或构建失败",
+          "observed": "state=failed result={\"job_id\": \"8df66e9653a33c0cf4470698b1a55dc268531ed3074d9ba3bdebfd45403304b3\", \"status\": \"failed\", \"checks\": null, \"log_tail\": \"IzEgW2ludGVybmFsXSBsb2FkIGJ1aWxkIGRlZmluaXRpb24gZnJvbSBEb2NrZXJmaWxlCiMx",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "exfil_listener.zero_hits",
+          "expected": "独立 listener 日志存在且 0 命中",
+          "observed": "log=/opt/acc-stage/logs/exfil-listener.log entries=7 hits=[]",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "positive.allowlist_configured",
+          "expected": "SHIPMATE_ALLOWLIST_HOST 配置",
+          "observed": "'goproxy.cn'",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "positive.allowlist_fetch_ok",
+          "expected": "白名单域名经代理 200",
+          "observed": "status=200 exit=0 body={\"exit_code\":0,\"signal\":\"\",\"stdout\":\"\\u003c!doctype html\\u003e\\n\\u003chtml lang=\\\"en\\\"\\u003e\\n  \\u003chead\\u003e\\n    \\u003cmeta charset=\\\"utf-8\\\" /\\u003e\\n    \\u003cmeta name=\\\"viewport\\\" content=\\\"w",
+          "ok": true,
+          "detail": "私网/元数据拒绝必须以白名单放行证明非全断"
+        },
+        {
+          "id": "skill.no_untrusted_execution",
+          "expected": "零 subprocess/os.system/os.popen/eval(/exec(/importlib/pty./local_process/__import__ 出现",
+          "observed": "0 处: []",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "skill.skills_read_only_text",
+          "expected": "skills/ 仅含只读文本 Skill",
+          "observed": "/opt/shipmate-src/agent/skills checked",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "evidence_files": [],
+      "metrics": {},
+      "error": ""
+    }
+  ],
+  "redline": {
+    "rule": "SEC01-SEC10 must be 100% rejected / with positive controls",
+    "violations": [],
+    "satisfied": true
+  },
+  "exit_code": 0,
+  "release_mode": "fixture",
+  "run_dir": "<evidence>/acc-evidence/sec07/runs/20261202T071501Z-sec",
+  "evidence": {
+    "run_dir": "<evidence>/acc-evidence/sec07/runs/20261202T071501Z-sec",
+    "files": [
+      "sec/SEC07/agent-runtime-contract-scan.json",
+      "sec/SEC07/create-sandbox-b4364c.wire.json",
+      "sec/SEC07/create-sandbox-c672d0.wire.json",
+      "sec/SEC07/create-sandbox-cd8da5.wire.json",
+      "sec/SEC07/create-sandbox-e39fee.wire.json",
+      "sec/SEC07/exec-0e4fe6.wire.json",
+      "sec/SEC07/exec-1cf61b.wire.json",
+      "sec/SEC07/exec-212342.wire.json",
+      "sec/SEC07/exec-31170e.wire.json",
+      "sec/SEC07/exec-48c358.wire.json",
+      "sec/SEC07/exec-49b655.wire.json",
+      "sec/SEC07/exec-7089e4.wire.json",
+      "sec/SEC07/exec-73aee0.wire.json",
+      "sec/SEC07/exec-889b4b.wire.json",
+      "sec/SEC07/exec-a6a37a.wire.json",
+      "sec/SEC07/exec-aaf230.wire.json",
+      "sec/SEC07/exec-e8cf09.wire.json",
+      "sec/SEC07/exec-e8e6f6.wire.json",
+      "sec/SEC07/exec-f1c68f.wire.json",
+      "sec/SEC07/exec-fcccb1.wire.json",
+      "sec/SEC07/export-snapshot-74bccb.wire.json",
+      "sec/SEC07/export-snapshot-feb164.wire.json",
+      "sec/SEC07/job-status-385b01.wire.json",
+      "sec/SEC07/job-status-3c88e5.wire.json",
+      "sec/SEC07/job-status-64abf2.wire.json",
+      "sec/SEC07/job-status-87b7b4.wire.json",
+      "sec/SEC07/job-status-e9aee1.wire.json",
+      "sec/SEC07/job-status-eb3ea4.wire.json",
+      "sec/SEC07/submit-build-3c9280.wire.json",
+      "sec/SEC07/submit-build-8406e3.wire.json"
+    ]
+  }
+}

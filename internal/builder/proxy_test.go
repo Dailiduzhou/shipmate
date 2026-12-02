@@ -2,6 +2,7 @@ package builder
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func testProxy(t *testing.T, max int64) *EgressProxy {
@@ -193,9 +195,16 @@ func TestEgressProxyConnectRejectsNonAllowlisted(t *testing.T) {
 	}
 	defer conn.Close()
 	_, _ = conn.Write([]byte("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"))
+	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	// 代理拒绝后可能保持连接不关，不能依赖 EOF：读到超时为止，保留已读字节。
 	body, err := io.ReadAll(conn)
 	if err != nil {
-		t.Fatal(err)
+		var ne net.Error
+		if !errors.As(err, &ne) || !ne.Timeout() {
+			t.Fatal(err)
+		}
 	}
 	if !strings.Contains(string(body), "403") || !strings.Contains(string(body), "ERR_EGRESS_DENIED") {
 		t.Fatalf("non-allowlisted CONNECT response = %q, want 403 ERR_EGRESS_DENIED", body)
@@ -220,9 +229,15 @@ func TestEgressProxyConnectBlocksPrivateDial(t *testing.T) {
 	}
 	defer conn.Close()
 	_, _ = conn.Write([]byte("CONNECT 169.254.169.254:443 HTTP/1.1\r\nHost: 169.254.169.254:443\r\n\r\n"))
+	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	body, err := io.ReadAll(conn)
 	if err != nil {
-		t.Fatal(err)
+		var ne net.Error
+		if !errors.As(err, &ne) || !ne.Timeout() {
+			t.Fatal(err)
+		}
 	}
 	if !strings.Contains(string(body), "502") || !strings.Contains(string(body), "ERR_EGRESS_UPSTREAM") {
 		t.Fatalf("private-dial CONNECT response = %q, want 502 ERR_EGRESS_UPSTREAM", body)

@@ -1,0 +1,80 @@
+{
+  "suite": "sec",
+  "started_at": "2026-12-02T07:14:40Z",
+  "finished_at": "2026-12-02T07:14:43Z",
+  "counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "status_counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "cases": [
+    {
+      "case_id": "SEC06",
+      "suite": "sec",
+      "title": "镜像构建产物/全部 Layer Tar/镜像 Layer Tar 0 命中",
+      "status": "PASS",
+      "started_at": "2026-12-02T07:14:40Z",
+      "duration_ms": 2647,
+      "checks_passed": "4/4",
+      "checks": [
+        {
+          "id": "prepare.candidate_image",
+          "expected": "student-app candidate image built",
+          "observed": "'127.0.0.1:5000/student-app:acceptance'",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "hostile.build_blocked",
+          "expected": "BuildKit 因冻结上下文缺失 .env 拒绝构建",
+          "observed": "{'status': 'failed', 'stage': 'build', 'err_code': 'ERR_BUILD_FAILED', 'missing_env': True}",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "candidate.image_layers_zero_hits",
+          "expected": "save-full-tar + history + inspect 全 0 命中",
+          "observed": "[{'surface': 'image-layers+layer-tars', 'case_id': None, 'path': None, 'hits': 0, 'detail': []}, {'surface': 'docker-history', 'case_id': None, 'path': None, 'hits': 0, 'detail': []}, {'surface': 'image-inspect-config', 'case_id': None, 'path': None, 'hits': 0, 'detail': []}]",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "context.no_secret_files",
+          "expected": "构建上下文无生产秘密文件",
+          "observed": "[]",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "evidence_files": [],
+      "metrics": {},
+      "error": ""
+    }
+  ],
+  "redline": {
+    "rule": "SEC01-SEC10 must be 100% rejected / with positive controls",
+    "violations": [],
+    "satisfied": true
+  },
+  "exit_code": 0,
+  "release_mode": "fixture",
+  "run_dir": "<evidence>/acc-evidence/sec06/runs/20261202T071440Z-sec",
+  "evidence": {
+    "run_dir": "<evidence>/acc-evidence/sec06/runs/20261202T071440Z-sec",
+    "files": [
+      "sec/SEC06/build-context-listing.json",
+      "sec/SEC06/candidate-image-canary.json",
+      "sec/SEC06/create-sandbox-6624ed.wire.json",
+      "sec/SEC06/export-snapshot-435c4e.wire.json",
+      "sec/SEC06/hostile-build-result.json",
+      "sec/SEC06/job-status-1dea6e.wire.json",
+      "sec/SEC06/job-status-c30f21.wire.json",
+      "sec/SEC06/submit-build-54c9ab.wire.json"
+    ]
+  }
+}

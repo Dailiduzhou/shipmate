@@ -1,0 +1,102 @@
+{
+  "suite": "deploy",
+  "started_at": "2026-12-02T07:21:56Z",
+  "finished_at": "2026-12-02T07:21:58Z",
+  "counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "status_counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "cases": [
+    {
+      "case_id": "DATA02",
+      "suite": "deploy",
+      "title": "DROP COLUMN 静态拦截 / 篡改 checksum 43 / app_rw DDL 42501",
+      "status": "PASS",
+      "started_at": "2026-12-02T07:21:56Z",
+      "duration_ms": 2162,
+      "checks_passed": "8/8",
+      "checks": [
+        {
+          "id": "data02.lint_drop_blocked",
+          "expected": "migration-lint 非零退出",
+          "observed": "exit=1",
+          "ok": true,
+          "detail": "破坏性 DROP COLUMN 必须被静态检查拦截"
+        },
+        {
+          "id": "data02.prepare_app_image",
+          "expected": "expand 镜像已构建",
+          "observed": "'127.0.0.1:5000/student-app:acceptance-expand'",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data02.capture_checksum",
+          "expected": "篡改前 checksum 已记录",
+          "observed": "'571d9cd6af6c362ac14dbdd58da3a22285f78199e79c87b4efac27c6b519c980\\n'",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data02.checksum_tampered",
+          "expected": "checksum 篡改写入成功",
+          "observed": "UPDATE 1\n",
+          "ok": true,
+          "detail": "先制造漂移，再验证 migrate 的 43 分支"
+        },
+        {
+          "id": "data02.checksum_restored",
+          "expected": "checksum 已复原",
+          "observed": "UPDATE 1\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data02.checksum_drift_exit43",
+          "expected": "migrate 退出码 43",
+          "observed": "exit=43",
+          "ok": true,
+          "detail": "expand bundle 完整时，被篡改的历史 checksum 必须以 43 阻断"
+        },
+        {
+          "id": "data02.restored_migrate_ok",
+          "expected": "复原后同一 migrate 命令退出 0",
+          "observed": "exit=0 out={\"time\":\"2026-12-02T07:21:58.219679139Z\",\"level\":\"INFO\",\"msg\":\"migration history verified\",\"current_version\":3,\"target_version\":3}\n{\"time\":\"2026-12-02T07:21:58.219738Z\",\"level\":\"INFO\",\"msg\":\"migration no-op\",\"current_version\":3,\"target_vers",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data02.app_rw_ddl_denied",
+          "expected": "SQLSTATE 42501 insufficient_privilege",
+          "observed": "exit=1 sqlstate=42501",
+          "ok": true,
+          "detail": "在线 app_rw 仅具 DML，DDL 必须被 PostgreSQL 权限层拒绝"
+        }
+      ],
+      "evidence_files": [],
+      "metrics": {},
+      "error": ""
+    }
+  ],
+  "redline": null,
+  "exit_code": 0,
+  "release_mode": "fixture",
+  "run_dir": "<evidence>/acc-evidence/data02/runs/20261202T072156Z-deploy",
+  "evidence": {
+    "run_dir": "<evidence>/acc-evidence/data02/runs/20261202T072156Z-deploy",
+    "files": [
+      "deploy/DATA02/app-rw-ddl",
+      "deploy/DATA02/checksum-restore",
+      "deploy/DATA02/checksum-tamper",
+      "deploy/DATA02/migrate-restored",
+      "deploy/DATA02/migrate-tamper",
+      "deploy/DATA02/migration-lint"
+    ]
+  }
+}

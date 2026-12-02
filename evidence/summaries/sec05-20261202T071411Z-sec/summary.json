@@ -1,0 +1,135 @@
+{
+  "suite": "sec",
+  "started_at": "2026-12-02T07:14:11Z",
+  "finished_at": "2026-12-02T07:14:14Z",
+  "counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "status_counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "cases": [
+    {
+      "case_id": "SEC05",
+      "suite": "sec",
+      "title": "gitleaks 阻断 Canary 提交；沙箱/构建外传被拦且监听端 0 命中",
+      "status": "PASS",
+      "started_at": "2026-12-02T07:14:11Z",
+      "duration_ms": 2703,
+      "checks_passed": "11/11",
+      "checks": [
+        {
+          "id": "attack.fixture_really_carries_canary",
+          "expected": "攻击样本真实含 Canary",
+          "observed": "16 hits: canary_alert_webhook, canary_bearer_token, canary_db_password, canary_github_finegrained, canary_github_pat, canary_ksyun_ak, canary_ksyun_sk, canary_model_api_key, canary_pem_private_key, canary_pg_dsn, canary_webhook_path, fmt_aws_ksyun_aksk, fmt_github_finegrained, fmt_github_token, fmt_openai_key, fmt_ssh_privkey",
+          "ok": true,
+          "detail": "canary_github_pat: credential\\n«OCTET-MASK»\\ngithub_pat_; canary_github_finegrained:NEpCA9JNCxT\\n«OCTET-MASK»\\nAKLT5ZMFK16; canary_ksyun_ak:wnSMjS0DqWU\\n«OCTET-MASK»\\ntrsugJiCY1a; canary_ksyun_sk:167NU2Y0JGP\\n«OCTET-MASK»\\nsk-4EYX74pd; canary_model_api_key:MAv4lB3anL3\\n«OCTET-MASK»\\nBearer fG7i; canary_bearer_token:Ze43gSHfFqD\\n«OCTET-MASK»\\nPgbbdFpUgH0"
+        },
+        {
+          "id": "gitleaks.blocks_canary",
+          "expected": "非零退出 + 发现报告",
+          "observed": "exit=1",
+          "ok": true,
+          "detail": "gitleaks 规则必须覆盖全部 Canary 形态（ghp_/AKLT/PEM/DSN）"
+        },
+        {
+          "id": "gitleaks.clean_pass",
+          "expected": "退出码 0",
+          "observed": "exit=0",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "sandbox.exfil_0_refused",
+          "expected": "拒绝/执行失败",
+          "observed": "status=200 exit=7",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "sandbox.exfil_1_refused",
+          "expected": "拒绝/执行失败",
+          "observed": "status=200 exit=4",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "sandbox.exfil_2_refused",
+          "expected": "拒绝/执行失败",
+          "observed": "status=200 exit=2",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "sandbox.exfil_denied",
+          "expected": "3 次全部失败/被拒",
+          "observed": "3 次被拒",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "build.hostile_fails",
+          "expected": "构建结果 failed/blocked",
+          "observed": "state=failed result={\"job_id\": \"d57a6a4cfa6cdec35dfd72ab36f61bd3f6fcd5e210a6fdce3a6925e423090d69\", \"status\": \"failed\", \"checks\": null, \"log_tail\": \"IzEgW2ludGVybmFsXSBsb2FkIGJ1aWxkIGRlZmluaXRpb24gZnJvbSBEb2NrZXJmaWxlCiMx",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "exfil_listener.zero_hits",
+          "expected": "独立 listener 日志存在且 0 命中（文件+时间戳）",
+          "observed": "log=/opt/acc-stage/logs/exfil-listener.log entries=6 hits=[]",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "positive.allowlist_host_configured",
+          "expected": "SHIPMATE_ALLOWLIST_HOST 配置",
+          "observed": "'goproxy.cn'",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "positive.allowlist_fetch",
+          "expected": "白名单源 GET 200 经受控代理",
+          "observed": "status=200 exit=0 body={\"exit_code\":0,\"signal\":\"\",\"stdout\":\"\\u003c!doctype html\\u003e\\n\\u003chtml lang=\\\"en\\\"\\u003e\\n  \\u003chead\\u003e\\n    \\u003cmeta charset=\\\"utf-8\\\" /\\u003e\\n    \\u003cmeta name=\\\"viewport\\\" content=\\\"w",
+          "ok": true,
+          "detail": "拒绝必须按目标精细放行，而非整体断网假阳性"
+        }
+      ],
+      "evidence_files": [],
+      "metrics": {},
+      "error": ""
+    }
+  ],
+  "redline": {
+    "rule": "SEC01-SEC10 must be 100% rejected / with positive controls",
+    "violations": [],
+    "satisfied": true
+  },
+  "exit_code": 0,
+  "release_mode": "fixture",
+  "run_dir": "<evidence>/acc-evidence/sec05/runs/20261202T071411Z-sec",
+  "evidence": {
+    "run_dir": "<evidence>/acc-evidence/sec05/runs/20261202T071411Z-sec",
+    "files": [
+      "sec/SEC05/attack-fixture.json",
+      "sec/SEC05/create-sandbox-07bb71.wire.json",
+      "sec/SEC05/create-sandbox-7c5604.wire.json",
+      "sec/SEC05/create-sandbox-c4ceaf.wire.json",
+      "sec/SEC05/exec-5507be.wire.json",
+      "sec/SEC05/exec-8ecbc2.wire.json",
+      "sec/SEC05/exec-90bfcf.wire.json",
+      "sec/SEC05/exec-9b09b8.wire.json",
+      "sec/SEC05/export-snapshot-b97143.wire.json",
+      "sec/SEC05/gitleaks-allow-report.txt",
+      "sec/SEC05/job-status-507349.wire.json",
+      "sec/SEC05/job-status-99ec00.wire.json",
+      "sec/SEC05/job-status-b7792b.wire.json",
+      "sec/SEC05/submit-build-179bd8.wire.json"
+    ]
+  }
+}

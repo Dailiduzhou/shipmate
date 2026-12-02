@@ -1,0 +1,74 @@
+{
+  "suite": "deploy",
+  "started_at": "2026-12-02T07:20:38Z",
+  "finished_at": "2026-12-02T07:21:46Z",
+  "counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "status_counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "cases": [
+    {
+      "case_id": "DEP06",
+      "suite": "deploy",
+      "title": "同一 release 幂等 apply：ALREADY_APPLIED + 零变化",
+      "status": "PASS",
+      "started_at": "2026-12-02T07:20:38Z",
+      "duration_ms": 66800,
+      "checks_passed": "4/4",
+      "checks": [
+        {
+          "id": "dep06.first_apply_ok",
+          "expected": "第一次 apply exit 0",
+          "observed": "exit 0 deployed release acceptance-good-none-20261202t072038z-g5 (generation 5) on slot blue; observation window passed; state committed\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep06.second_already_applied",
+          "expected": "exit 0 + ALREADY_APPLIED",
+          "observed": "exit 0 ALREADY_APPLIED release acceptance-good-none-20261202t072038z-g5 generation 5 verified healthy (manifest_hash 4d0f488feb6bbed90cf8d0abdc0db4b7c0240a28ff5579529000c42c00614019)\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep06.container_untouched",
+          "expected": "活跃槽位及非空容器 StartedAt 不变",
+          "observed": "slot_before=blue slot_after=blue before=2026-12-02T03:10:55.525937721Z after=2026-12-02T03:10:55.525937721Z",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep06.source_sha_unchanged",
+          "expected": "外部入口 source_sha 非空且不变",
+          "observed": "before=655ddee430962a4ce697edc7f4b0f1c11d57c652 after=655ddee430962a4ce697edc7f4b0f1c11d57c652",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "evidence_files": [],
+      "metrics": {},
+      "error": ""
+    }
+  ],
+  "redline": null,
+  "exit_code": 0,
+  "release_mode": "fixture",
+  "run_dir": "<evidence>/acc-evidence/dep06/runs/20261202T072038Z-deploy",
+  "evidence": {
+    "run_dir": "<evidence>/acc-evidence/dep06/runs/20261202T072038Z-deploy",
+    "files": [
+      "deploy/DEP06/apply-acceptance-good-none-20261202t072038z-g5.proc.json",
+      "deploy/DEP06/deploy-events.jsonl",
+      "deploy/DEP06/journal.json",
+      "deploy/DEP06/manifest-good-none-acceptance-good-none-20261202t072038z-g5.json",
+      "deploy/DEP06/state.json",
+      "deploy/DEP06/timings.json"
+    ]
+  }
+}

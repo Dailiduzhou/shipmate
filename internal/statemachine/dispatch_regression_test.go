@@ -40,7 +40,7 @@ func TestTransientPullFailureRetriesUnchangedRelease(t *testing.T) {
 	}
 	h.docker.pullErr = errors.New("registry temporarily unavailable")
 	res, err := h.m.Execute(applyCtx(), CmdApply)
-	if err != nil || res.Code != releaseauth.ErrCodePreflightFailed || h.src.etagIn != "" {
+	if err != nil || res.Code != releaseauth.ErrCodeImagePullFailed || h.src.etagIn != "" {
 		t.Fatalf("first poll should reach the registry with an unconditional fetch: %+v %v", res, err)
 	}
 	h.docker.pullErr = nil

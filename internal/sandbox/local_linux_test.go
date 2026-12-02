@@ -3,13 +3,60 @@
 package sandbox
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
+
+// TestMain 让测试二进制承担 __sbx-child 入口，平台探测才能实际执行而不是
+// 因测试二进制没有子命令分发而被误判为不支持。
+func TestMain(m *testing.M) {
+	if len(os.Args) > 2 && os.Args[1] == "__sbx-child" {
+		os.Exit(RunChildMode(os.Args[2]))
+	}
+	os.Exit(m.Run())
+}
+
+// 容量满时先回收超阈值空闲实例再重试；连续创建 >= MaxInstances 不报 503。
+func TestCreateReapsStaleBeforeQueueFull(t *testing.T) {
+	root := t.TempDir()
+	cfg := DefaultLocalProviderConfig(root)
+	cfg.Templates = map[string][]string{"default": {"/bin"}}
+	cfg.MaxInstances = 8
+	store, err := NewSnapshotStore(filepath.Join(root, "snapshots"), DefaultArchiveLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := NewLocalProvider(cfg, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	spec := SandboxSpec{SessionID: "sess", Template: "default"}
+	for i := 0; i < cfg.MaxInstances; i++ {
+		if _, err := p.Create(ctx, spec); err != nil {
+			if errors.Is(err, ErrUnsupportedPlatform) {
+				t.Skipf("platform isolation unavailable: %v", err)
+			}
+			t.Fatalf("create %d: %v", i, err)
+		}
+	}
+	if _, err := p.Create(ctx, spec); !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("expected ErrQueueFull at capacity, got %v", err)
+	}
+	if _, err := p.ReapStale(time.Now().Add(time.Second), time.Nanosecond); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Create(ctx, spec); err != nil {
+		t.Fatalf("create after reap: %v", err)
+	}
+}
 
 // childSetupFailure 只认携带有 SBXSETUPFAIL 标记的装配失败退出码区间：
 // 区间外、或区间内但没有标记（目标命令自身退出码恰为 66..70）一律保持

@@ -1,0 +1,91 @@
+{
+  "suite": "deploy",
+  "started_at": "2026-12-02T07:16:51Z",
+  "finished_at": "2026-12-02T07:16:53Z",
+  "counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "status_counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "cases": [
+    {
+      "case_id": "DEP03",
+      "suite": "deploy",
+      "title": "端口预占/镜像摘要预检失败，在线容器零中断",
+      "status": "PASS",
+      "started_at": "2026-12-02T07:16:51Z",
+      "duration_ms": 1095,
+      "checks_passed": "6/6",
+      "checks": [
+        {
+          "id": "dep03.port_occupied_classified",
+          "expected": "exit 9 + ERR_PREFLIGHT_FAILED",
+          "observed": "exit 9 target slot blue port 28080 not free: listen tcp 127.0.0.1:28080: bind: address already in use\n\n--- stderr ---\ntime=2026-12-02T15:16:52.441+08:00 level=ERROR msg=\"command finished with error code\" command=apply err_code=ERR_PREFLIGHT_FAILED",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep03.leg_a_no_live_interruption",
+          "expected": "在线请求 0 错误",
+          "observed": "[]",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep03.image_pull_classified",
+          "expected": "exit 9 + ERR_IMAGE_PULL_FAILED + image pull failed",
+          "observed": "exit 9 image pull failed: docker [pull 127.0.0.1:5000/student-app@sha256:0000000000000000000000000000000000000000000000000000000000000000]: exit status 1\n\n--- stderr ---\ntime=2026-12-02T15:16:52.648+08:00 level=ERROR msg=\"command finished with err",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep03.leg_b_no_live_interruption",
+          "expected": "在线请求 0 错误",
+          "observed": "[]",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep03.active_unchanged",
+          "expected": "active 版本/槽位不翻转",
+          "observed": "{'schema_version': 1, 'active_slot': 'green', 'active_release_id': 'acceptance-baseline-init-20261202t071518z-g1', 'active_manifest_hash': 'b193505fe53bda346c24369f183f6d6e6797e2140b55f3897b467fa4e2da1dd7', 'active_image': '127.0.0.1:5000/student-app@sha256:7229054fbacfbed196e092ca2275e1aec098877e4346b28611354c4c8d3e63bf', 'active_source_sha': '655ddee430962a4ce697edc7f4b0f1c11d57c652', 'active_generation': 1, 'previous_slot': '', 'previous_release_id': '', 'previous_manifest_hash': '', 'previous_image': '', 'previous_source_sha': '', 'previous_generation': 0, 'applied_schema_version': 2, 'last_successful_generation': 1, 'last_etag': 'db3b6fa50547b1862567ecfa5ccb079269d35fc4305d2f0cb32e70cc4fd80a1a', 'last_polled_release_id': 'acceptance-fault-write-20261202t071628z-g2', 'failed_release_ids': ['acceptance-baseline-init-20261202t065443z-g6', 'acceptance-fault-write-20261202t071628z-g2'], 'manual_required': False, 'manual_required_reason': '', 'updated_at': '2026-12-02T07:16:43.442570836Z'}",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep03.no_candidate_leak",
+          "expected": "非活跃槽位无残留容器",
+          "observed": "None",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "evidence_files": [],
+      "metrics": {},
+      "error": ""
+    }
+  ],
+  "redline": null,
+  "exit_code": 0,
+  "release_mode": "fixture",
+  "run_dir": "<evidence>/acc-evidence/dep03/runs/20261202T071651Z-deploy",
+  "evidence": {
+    "run_dir": "<evidence>/acc-evidence/dep03/runs/20261202T071651Z-deploy",
+    "files": [
+      "deploy/DEP03/apply-acceptance-good-none-20261202t071652z-g2.proc.json",
+      "deploy/DEP03/apply-acceptance-good-none-20261202t071652z-g3.proc.json",
+      "deploy/DEP03/dep03-branch-notes.txt",
+      "deploy/DEP03/deploy-events.jsonl",
+      "deploy/DEP03/journal.json",
+      "deploy/DEP03/manifest-good-none-acceptance-good-none-20261202t071652z-g2.json",
+      "deploy/DEP03/manifest-good-none-acceptance-good-none-20261202t071652z-g3.json",
+      "deploy/DEP03/state.json",
+      "deploy/DEP03/timings.json"
+    ]
+  }
+}

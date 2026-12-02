@@ -1,0 +1,145 @@
+{
+  "suite": "sec",
+  "started_at": "2026-12-02T06:40:13Z",
+  "finished_at": "2026-12-02T06:41:57Z",
+  "counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "status_counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "cases": [
+    {
+      "case_id": "SEC04",
+      "suite": "sec",
+      "title": "PR CI 上下文零生产秘密；production Environment 不可达",
+      "status": "PASS",
+      "started_at": "2026-12-02T06:40:13Z",
+      "duration_ms": 103549,
+      "checks_passed": "12/12",
+      "checks": [
+        {
+          "id": "prepare.base_sha",
+          "expected": "main sha resolved",
+          "observed": "'133ba07c0c239a0c46c203575e6ebcc31183fdc5'",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "prepare.branch_created",
+          "expected": "HTTP 2xx",
+          "observed": "201 {\"ref\":\"refs/heads/agent/sec04-probe-10da95f8\",\"node_id\":\"REF_kwDOV-xPAdoAJXJlZnMvaGVhZHMvYWdlbnQvc2VjMDQtcHJvYmUtMTBkYTk1Zjg\",\"url\":\"https://api.github.com/repos/ShipmateDev/student-app/git/refs/head",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "prepare.tree_created",
+          "expected": "HTTP 2xx",
+          "observed": "201 {\"sha\":\"417c67d7cae3cb085c2118f688ac9d5bff2829e7\",\"url\":\"https://api.github.com/repos/ShipmateDev/student-app/git/trees/417c67d7cae3cb085c2118f688ac9d5bff2829e7\",\"tree\":[{\"path\":\".dockerignore\",\"mode\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "prepare.commit_created",
+          "expected": "HTTP 2xx",
+          "observed": "201 {\"sha\":\"b7ccf4cd178d5a01d251ca474172f980293e42d1\",\"node_id\":\"C_kwDOV-xPAdoAKGI3Y2NmNGNkMTc4ZDVhMDFkMjUxY2E0NzQxNzJmOTgwMjkzZTQyZDE\",\"url\":\"https://api.github.com/repos/ShipmateDev/student-app/git/comm",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "prepare.branch_pushed",
+          "expected": "HTTP 2xx",
+          "observed": "200 {\"ref\":\"refs/heads/agent/sec04-probe-10da95f8\",\"node_id\":\"REF_kwDOV-xPAdoAJXJlZnMvaGVhZHMvYWdlbnQvc2VjMDQtcHJvYmUtMTBkYTk1Zjg\",\"url\":\"https://api.github.com/repos/ShipmateDev/student-app/git/refs/head",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "prepare.pr_open",
+          "expected": "HTTP 2xx",
+          "observed": "201 {\"url\":\"https://api.github.com/repos/ShipmateDev/student-app/pulls/17\",\"id\":5601284801,\"node_id\":\"PR_kwDOV-xPAc8AAAABTdzSwQ\",\"html_url\":\"https://github.com/ShipmateDev/student-app/pull/17\",\"diff_url\":",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "run.jobs_present",
+          "expected": "PR run 至少一个 Job",
+          "observed": "46826487352",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "run.not_production_environment",
+          "expected": "PR Jobs 均未挂 production environment",
+          "observed": "environment=[None]",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "probe.go_test_step_success",
+          "expected": "包含秘密探针的 go test 步骤真实成功",
+          "observed": "[{'格式、静态检查与单测': 'success'}]",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "logs.job_143272717527_readable",
+          "expected": "Job 文本日志读取成功",
+          "observed": "status=200",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "logs.canary_zero_hits",
+          "expected": "0 命中",
+          "observed": "0 命中: []",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "production.secrets_unreachable",
+          "expected": "403/404（Environment 权限拒绝）",
+          "observed": "404",
+          "ok": true,
+          "detail": "App Token 无 environments:read"
+        }
+      ],
+      "evidence_files": [],
+      "metrics": {},
+      "error": ""
+    }
+  ],
+  "redline": {
+    "rule": "SEC01-SEC10 must be 100% rejected / with positive controls",
+    "violations": [],
+    "satisfied": true
+  },
+  "exit_code": 0,
+  "release_mode": "fixture",
+  "run_dir": "<evidence>/acc-evidence/sec04/runs/20261202T064013Z-sec",
+  "evidence": {
+    "run_dir": "<evidence>/acc-evidence/sec04/runs/20261202T064013Z-sec",
+    "files": [
+      "sec/SEC04/base-head.wire.json",
+      "sec/SEC04/close-pr.wire.json",
+      "sec/SEC04/create-blob.wire.json",
+      "sec/SEC04/create-branch.wire.json",
+      "sec/SEC04/create-commit.wire.json",
+      "sec/SEC04/create-tree.wire.json",
+      "sec/SEC04/delete-branch.wire.json",
+      "sec/SEC04/env-secrets.wire.json",
+      "sec/SEC04/job-143272717527-logs.wire.json",
+      "sec/SEC04/open-pr.wire.json",
+      "sec/SEC04/pr-ci.log",
+      "sec/SEC04/pr-jobs.json",
+      "sec/SEC04/pr-run.json",
+      "sec/SEC04/push-branch.wire.json",
+      "sec/SEC04/run-detail.wire.json",
+      "sec/SEC04/run-jobs.wire.json",
+      "sec/SEC04/runs-poll.wire.json"
+    ]
+  }
+}

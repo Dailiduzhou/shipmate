@@ -1,0 +1,121 @@
+{
+  "suite": "dr",
+  "started_at": "2026-12-02T06:44:33Z",
+  "finished_at": "2026-12-02T06:45:50Z",
+  "counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "status_counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "cases": [
+    {
+      "case_id": "OPS01",
+      "suite": "dr",
+      "title": "备份与空白实例恢复验证：数据零丢失、业务 Smoke、RTO ≤3600s",
+      "status": "PASS",
+      "started_at": "2026-12-02T06:44:33Z",
+      "duration_ms": 76234,
+      "checks_passed": "11/11",
+      "checks": [
+        {
+          "id": "ops01.seed_row_written",
+          "expected": "写入待备份业务行 201",
+          "observed": "status=201",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "ops01.backup_env_provisioned",
+          "expected": "stage backup.env + age key",
+          "observed": "['age_key', 'env_file', 'recipient', 'remote']",
+          "ok": true,
+          "detail": "backup-db.sh 需要 age 公钥与异地目标"
+        },
+        {
+          "id": "ops01.schema_version_captured",
+          "expected": "记录备份时的真实 schema 版本",
+          "observed": "2",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "ops01.task_rows_captured",
+          "expected": "记录备份前的 tasks 行数",
+          "observed": "3",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "ops01.backup_ok",
+          "expected": "backup-db.sh exit 0",
+          "observed": "exit=0 \n--- stderr ---\n2026-12-02T06:45:42Z INFO  启动备份客户端容器（network=acc-student-app-db image=postgres:16 host=acc-student-app-postgres/student_app_acc user=app_backup）\n2026-12-02T06:45:43Z INFO  快照一致导出 + 流式 age 加密开始（student-app-20261202T064542Z）\n[backup-inner] exported snapshot: 00000005-0000009E-1\n[backup-inner] snapshot-consistent tables: 3（schema_migrations_max_version=2）\n[backup-inner] running pg_dum",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "ops01.backup_produced",
+          "expected": "产生新的 *.dump.age",
+          "observed": "['student-app-20261202T064542Z.dump.age']",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "ops01.restore_ok",
+          "expected": "restore-verify.sh exit 0",
+          "observed": "exit=0 [ok]   一次性备份容器已启动：student-dr-20261202T064544Z-pg（tmpfs 数据、独立网络、无任何端口发布）\n[ok]   解密完成（4746 字节，sha256=e65704e8d088e6f952aaab220f3eb7899bdc6d2a674623d575b5a01386181ca7，耗时 0s）\n[ok]   三权账号已按 secrets 在恢复实例创建（app_rw / app_migrator / app_backup）\n[ok]   pg_restore 全量导入完成（耗时 0s）\n[ok]   schema_migrations 最高版本：2\n[ok]   应用配置 db.host 已指向一次性恢复实例：student-dr-20261202T064544Z-pg\n[ok]   只读应用容器已启动：student-dr-20261202T",
+          "ok": true,
+          "detail": "数据层校验 + 恢复实例业务 Smoke 必须全绿"
+        },
+        {
+          "id": "ops01.restore_json",
+          "expected": "恢复计时 JSON 落盘",
+          "observed": "/opt/acc-stage/restore-OPS01.json",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "ops01.rto_reported",
+          "expected": "JSON 含 rto_seconds",
+          "observed": "{'restore_id': 'student-dr-20261202T064544Z', 'restore_started_at_epoch': 1796193944, 'database': 'student_app_acc', 'backup_path': '/opt/acc-stage/backups/remote/student-app-20261202T064542Z.dump.age', 'backup_sha256': 'e65704e8d088e6f952a",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "ops01.rto_within_3600s",
+          "expected": "<= 3600000 ms",
+          "observed": "5000 ms",
+          "ok": true,
+          "detail": "restore_rto"
+        },
+        {
+          "id": "ops01.rpo_within_24h",
+          "expected": "RPO <= 86400s",
+          "observed": "7s",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "evidence_files": [],
+      "metrics": {},
+      "error": ""
+    }
+  ],
+  "redline": null,
+  "exit_code": 0,
+  "release_mode": "fixture",
+  "run_dir": "<evidence>/acc-evidence/ops01/runs/20261202T064433Z-dr",
+  "evidence": {
+    "run_dir": "<evidence>/acc-evidence/ops01/runs/20261202T064433Z-dr",
+    "files": [
+      "dr/OPS01-factory/manifest-baseline-init-acceptance-baseline-init-20261202t064433z-g1.json",
+      "dr/OPS01/apply-acceptance-baseline-init-20261202t064433z-g1.proc.json",
+      "dr/OPS01/backup-db",
+      "dr/OPS01/restore-verify"
+    ]
+  }
+}

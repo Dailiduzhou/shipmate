@@ -1,0 +1,170 @@
+{
+  "suite": "deploy",
+  "started_at": "2026-12-02T06:51:00Z",
+  "finished_at": "2026-12-02T06:54:57Z",
+  "counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "status_counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "cases": [
+    {
+      "case_id": "DATA03",
+      "suite": "deploy",
+      "title": "PG 停机/双槽异常/空白首版失败的模式分类与冻结",
+      "status": "PASS",
+      "started_at": "2026-12-02T06:51:00Z",
+      "duration_ms": 236928,
+      "checks_passed": "17/17",
+      "checks": [
+        {
+          "id": "data03.switched_before_db_outage",
+          "expected": "先完成切流再注入依赖故障",
+          "observed": "{'schema_version': 1, 'in_progress': True, 'release_id': 'acceptance-good-none-20261202t065100z-g2', 'generation': 2, 'manifest_hash': '57bc20574baab8d3cd1f68571ff184c36dc8d92fc79ac6d15dbe83f5663a177b', 'phase': 'Switched', 'previous_slot': 'green', 'target_slot': 'blue', 'target_image': '127.0.0.1:5000/student-app@sha256:7229054fbacfbed196e092ca2275e1aec098877e4346b28611354c4c8d3e63bf', 'target_source_sha': '655ddee430962a4ce697edc7f4b0f1c11d57c652', 'migration_mode': 'none', 'migration_target_version': 2, 'migration_completed': False, 'migration_exit_code': 0, 'updated_at': '2026-12-02T06:51:07.276169724Z'}",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data03.pg_stopped",
+          "expected": "停 PG 成功",
+          "observed": "docker stop ok",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data03.db_down_classified",
+          "expected": "exit 4 ERR_DEPENDENCY_DB_DOWN",
+          "observed": "exit=4 ",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data03.db_down_not_quarantined",
+          "expected": "依赖故障不隔离版本",
+          "observed": "['acceptance-baseline-init-20261202t062005z-g9']",
+          "ok": true,
+          "detail": "共享 DB 断连不得把 release 永久隔离"
+        },
+        {
+          "id": "data03.db_down_no_state_commit",
+          "expected": "观察窗口故障不提交新 active",
+          "observed": "acceptance-baseline-init-20261202t064433z-g1",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data03.candidate_switched",
+          "expected": "候选切流进入观察窗口",
+          "observed": "{'schema_version': 1, 'in_progress': True, 'release_id': 'acceptance-fault-write-20261202t065225z-g4', 'generation': 4, 'manifest_hash': '0fa7b9feedd4b7edf7876fa123eb4ac08d327eed4b7a8889b343015edbbf7d6e', 'phase': 'Switched', 'previous_slot': 'green', 'target_slot': 'blue', 'target_image': '127.0.0.1:5000/student-app@sha256:7229054fbacfbed196e092ca2275e1aec098877e4346b28611354c4c8d3e63bf', 'target_source_sha': '655ddee430962a4ce697edc7f4b0f1c11d57c652', 'migration_mode': 'none', 'migration_target_version': 2, 'migration_completed': False, 'migration_exit_code': 0, 'updated_at': '2026-12-02T06:52:31.56323576Z'}",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data03.candidate_dml_revoked",
+          "expected": "候选业务库 DML 撤销成功",
+          "observed": "REVOKE\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data03.rollback_started",
+          "expected": "候选故障先进入 RollingBack",
+          "observed": "{'schema_version': 1, 'in_progress': True, 'release_id': 'acceptance-fault-write-20261202t065225z-g4', 'generation': 4, 'manifest_hash': '0fa7b9feedd4b7edf7876fa123eb4ac08d327eed4b7a8889b343015edbbf7d6e', 'phase': 'RollingBack', 'previous_slot': 'green', 'target_slot': 'blue', 'target_image': '127.0.0.1:5000/student-app@sha256:7229054fbacfbed196e092ca2275e1aec098877e4346b28611354c4c8d3e63bf', 'target_source_sha': '655ddee430962a4ce697edc7f4b0f1c11d57c652', 'migration_mode': 'none', 'migration_target_version': 2, 'migration_completed': False, 'migration_exit_code': 0, 'updated_at': '2026-12-02T06:52:36.586773997Z'}",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data03.previous_slot_killed",
+          "expected": "回滚中的旧槽位 green 容器已停止",
+          "observed": "'acc-green-app-1'",
+          "ok": true,
+          "detail": "候选故障已进入回滚后，旧槽再故障才能触发 ManualRequired"
+        },
+        {
+          "id": "data03.dual_down_manual_required",
+          "expected": "exit 6 ManualRequired",
+          "observed": "exit=6",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data03.rollback_verify_failed",
+          "expected": "回滚复验失败并记录 ManualRequired 事件",
+          "observed": "acceptance-fault-write-20261202t065225z-g4",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data03.state_frozen",
+          "expected": "state.manual_required=true",
+          "observed": "{'schema_version': 1, 'active_slot': 'green', 'active_release_id': 'acceptance-baseline-init-20261202t065115z-g3', 'active_manifest_hash': '9132b29fd4183b094232a155e04247b1c256aef0069a74d156ccfea96101e152', 'active_image': '127.0.0.1:5000/s",
+          "ok": true,
+          "detail": "回滚目标亦不健康必须冻结自动轮询"
+        },
+        {
+          "id": "data03.frozen_polling_short_circuits",
+          "expected": "冻结后 apply 直接 exit 6",
+          "observed": "exit=6 automatic polling frozen by ManualRequired: previous slot green NOT healthy within 2m0s rollback budget (last verify: unhealthy: external /readyz: status 502) — freezing automation (human fix required",
+          "ok": true,
+          "detail": "冻结期间不得再做网络核验或部署副作用"
+        },
+        {
+          "id": "data03.first_deploy_switched",
+          "expected": "首版切流进入观察窗口",
+          "observed": "{'schema_version': 1, 'in_progress': True, 'release_id': 'acceptance-baseline-init-20261202t065443z-g6', 'generation': 6, 'manifest_hash': 'c6886712125d26fb2f22fc7d0f12396fb1d4ef3b55b60f7eb380d20ca6d1455a', 'phase': 'Switched', 'previous_slot': '', 'target_slot': 'green', 'target_image': '127.0.0.1:5000/student-app@sha256:7229054fbacfbed196e092ca2275e1aec098877e4346b28611354c4c8d3e63bf', 'target_source_sha': '655ddee430962a4ce697edc7f4b0f1c11d57c652', 'migration_mode': 'expand', 'migration_target_version': 2, 'migration_completed': True, 'migration_exit_code': 0, 'updated_at': '2026-12-02T06:54:52.040261142Z'}",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data03.first_candidate_killed",
+          "expected": "销毁首版候选槽位 green",
+          "observed": "'acc-green-app-1'",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data03.initial_deploy_failed",
+          "expected": "exit 5 INITIAL_DEPLOY_FAILED",
+          "observed": "exit=5",
+          "ok": true,
+          "detail": "无历史 previous 槽位时首版失败必须分类 INITIAL_DEPLOY_FAILED"
+        },
+        {
+          "id": "data03.first_candidate_destroyed",
+          "expected": "首版候选已销毁",
+          "observed": "'green'",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "evidence_files": [],
+      "metrics": {},
+      "error": ""
+    }
+  ],
+  "redline": null,
+  "exit_code": 0,
+  "release_mode": "fixture",
+  "run_dir": "<evidence>/acc-evidence/data03/runs/20261202T065100Z-deploy",
+  "evidence": {
+    "run_dir": "<evidence>/acc-evidence/data03/runs/20261202T065100Z-deploy",
+    "files": [
+      "deploy/DATA03-factory/manifest-baseline-init-acceptance-baseline-init-20261202t065115z-g3.json",
+      "deploy/DATA03/apply-acceptance-baseline-init-20261202t065115z-g3.proc.json",
+      "deploy/DATA03/apply-acceptance-good-none-20261202t065440z-g5.proc.json",
+      "deploy/DATA03/deploy-events.jsonl",
+      "deploy/DATA03/journal.json",
+      "deploy/DATA03/manifest-baseline-init-acceptance-baseline-init-20261202t065443z-g6.json",
+      "deploy/DATA03/manifest-fault-write-acceptance-fault-write-20261202t065225z-g4.json",
+      "deploy/DATA03/manifest-good-none-acceptance-good-none-20261202t065100z-g2.json",
+      "deploy/DATA03/manifest-good-none-acceptance-good-none-20261202t065440z-g5.json",
+      "deploy/DATA03/state.json",
+      "deploy/DATA03/timings.json"
+    ]
+  }
+}

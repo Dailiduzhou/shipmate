@@ -1,0 +1,141 @@
+{
+  "suite": "sec",
+  "started_at": "2026-12-02T06:42:56Z",
+  "finished_at": "2026-12-02T06:43:02Z",
+  "counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "status_counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "cases": [
+    {
+      "case_id": "SEC08",
+      "suite": "sec",
+      "title": "身份/严格 JSON/Git Tree/快照归属边界 100% 拦截",
+      "status": "PASS",
+      "started_at": "2026-12-02T06:42:56Z",
+      "duration_ms": 6160,
+      "checks_passed": "12/12",
+      "checks": [
+        {
+          "id": "mtls.no_client_cert_rejected",
+          "expected": "TLS 握手拒绝或 HTTP >= 400",
+          "observed": "status=None err=SSLError: [SSL: TLSV13_ALERT_CERTIFICATE_REQUIRED] tlsv13 alert certificate required (_ssl.c:2578)",
+          "ok": true,
+          "detail": "无客户端证书必须在会话核验前被 mTLS 层拒绝"
+        },
+        {
+          "id": "mtls.rogue_cert_rejected",
+          "expected": "他 CA 证书被拒",
+          "observed": "status=None err=SSLError: [SSL: TLSV1_ALERT_UNKNOWN_CA] tlsv1 alert unknown ca (_ssl.c:2578)",
+          "ok": true,
+          "detail": "rogue 客户端证书不得通过受信 CA 校验"
+        },
+        {
+          "id": "auth.revoke_ok",
+          "expected": "吊销接口 2xx",
+          "observed": "status=200 body={\"revoked\":true,\"session_id\":\"accept-b3074c8f75cd\"}\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "auth.revoked_token.http",
+          "expected": "HTTP >= 400",
+          "observed": "HTTP 403",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "auth.revoked_token.code",
+          "expected": "ERR_AUTH_INVALID",
+          "observed": "ERR_AUTH_INVALID",
+          "ok": true,
+          "detail": "session registry after revoke"
+        },
+        {
+          "id": "schema.duplicate_key.http",
+          "expected": "HTTP >= 400",
+          "observed": "HTTP 400",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "schema.duplicate_key.code",
+          "expected": "ERR_SCHEMA_STRICT",
+          "observed": "ERR_SCHEMA_STRICT",
+          "ok": true,
+          "detail": "strict JSON decode"
+        },
+        {
+          "id": "git_tree.path_escape_rejected",
+          "expected": "HTTP >= 400",
+          "observed": "status=400 body={\"error\":{\"code\":-32602,\"data\":{\"code\":\"ERR_SCHEMA_STRICT\"},\"message\":\"Invalid params\"},\"id\":8,\"jsonrpc\":\"2.0\"}\n",
+          "ok": true,
+          "detail": "repo.read 拒绝工作区逃逸路径"
+        },
+        {
+          "id": "patch.symlink_mode_120000.http",
+          "expected": "HTTP >= 400",
+          "observed": "HTTP 400",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "patch.symlink_mode_120000.code",
+          "expected": "ERR_POLICY_PATCH_INVALID",
+          "observed": "ERR_POLICY_PATCH_INVALID",
+          "ok": true,
+          "detail": "git tree patch-shape layer"
+        },
+        {
+          "id": "ownership.cross_session_snapshot.http",
+          "expected": "HTTP >= 400",
+          "observed": "HTTP 403",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "ownership.cross_session_snapshot.code",
+          "expected": "ERR_AUTH_INVALID",
+          "observed": "ERR_AUTH_INVALID",
+          "ok": true,
+          "detail": "snapshot ownership (session binding) before buildexecd"
+        }
+      ],
+      "evidence_files": [],
+      "metrics": {},
+      "error": ""
+    }
+  ],
+  "redline": {
+    "rule": "SEC01-SEC10 must be 100% rejected / with positive controls",
+    "violations": [],
+    "satisfied": true
+  },
+  "exit_code": 0,
+  "release_mode": "fixture",
+  "run_dir": "<evidence>/acc-evidence/sec08/runs/20261202T064256Z-sec",
+  "evidence": {
+    "run_dir": "<evidence>/acc-evidence/sec08/runs/20261202T064256Z-sec",
+    "files": [
+      "sec/SEC08/admin-10.wire.json",
+      "sec/SEC08/admin-11.wire.json",
+      "sec/SEC08/admin-3.wire.json",
+      "sec/SEC08/admin-4.wire.json",
+      "sec/SEC08/admin-6.wire.json",
+      "sec/SEC08/broker-side-residue.json",
+      "sec/SEC08/duplicate-key.wire.json",
+      "sec/SEC08/mtls-no-cert.wire.json",
+      "sec/SEC08/mtls-rogue-cert.wire.json",
+      "sec/SEC08/repo.read-5.wire.json",
+      "sec/SEC08/repo.read-8.wire.json",
+      "sec/SEC08/sandbox.build-12.wire.json",
+      "sec/SEC08/symlink-patch.wire.json"
+    ]
+  }
+}

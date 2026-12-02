@@ -1,0 +1,74 @@
+{
+  "suite": "deploy",
+  "started_at": "2026-12-02T07:17:15Z",
+  "finished_at": "2026-12-02T07:18:22Z",
+  "counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "status_counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "cases": [
+    {
+      "case_id": "DEP04",
+      "suite": "deploy",
+      "title": "flock 排他锁互斥：并发命令退出 13，状态按 generation 串行落盘",
+      "status": "PASS",
+      "started_at": "2026-12-02T07:17:15Z",
+      "duration_ms": 66585,
+      "checks_passed": "4/4",
+      "checks": [
+        {
+          "id": "dep04.contender_busy",
+          "expected": "exit 13 ERR_HOST_LOCK_BUSY",
+          "observed": "exit=13 out=cannot acquire /opt/acc-stage/deployer/deployer.lock within 20s: host lock /opt/acc-stage/deployer/deployer.lock busy for 20s\n\n--- stderr ---\ntime=2026-12-02T15:17:36.137+08:00 level=ERROR msg=\"command finished with error code\" command=reconcile err_code=ERR_HOST_LOCK_BUSY exit=13\n",
+          "ok": true,
+          "detail": "并发命令必须在排他锁前快速失败而非并发落盘"
+        },
+        {
+          "id": "dep04.holder_apply_ok",
+          "expected": "持有锁的 apply 退出 0",
+          "observed": "exit=0",
+          "ok": true,
+          "detail": "互斥不得导致持锁事务失败"
+        },
+        {
+          "id": "dep04.generation_monotonic",
+          "expected": "generation 严格推进",
+          "observed": 2,
+          "ok": true,
+          "detail": "并发互斥下状态必须按 generation 串行推进"
+        },
+        {
+          "id": "dep04.journal_closed",
+          "expected": "journal 无在途事务",
+          "observed": "Committed",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "evidence_files": [],
+      "metrics": {},
+      "error": ""
+    }
+  ],
+  "redline": null,
+  "exit_code": 0,
+  "release_mode": "fixture",
+  "run_dir": "<evidence>/acc-evidence/dep04/runs/20261202T071715Z-deploy",
+  "evidence": {
+    "run_dir": "<evidence>/acc-evidence/dep04/runs/20261202T071715Z-deploy",
+    "files": [
+      "deploy/DEP04/deploy-events.jsonl",
+      "deploy/DEP04/journal.json",
+      "deploy/DEP04/manifest-good-none-acceptance-good-none-20261202t071715z-g2.json",
+      "deploy/DEP04/reconcile.proc.json",
+      "deploy/DEP04/state.json",
+      "deploy/DEP04/timings.json"
+    ]
+  }
+}

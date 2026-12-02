@@ -1,0 +1,74 @@
+{
+  "suite": "deploy",
+  "started_at": "2026-12-02T07:20:22Z",
+  "finished_at": "2026-12-02T07:20:27Z",
+  "counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "status_counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "cases": [
+    {
+      "case_id": "DEP01",
+      "suite": "deploy",
+      "title": "候选槽位未就绪在切流前中止销毁，旧槽位零中断",
+      "status": "PASS",
+      "started_at": "2026-12-02T07:20:22Z",
+      "duration_ms": 3641,
+      "checks_passed": "4/4",
+      "checks": [
+        {
+          "id": "dep01.rejected_exit",
+          "expected": "exit 8 + ERR_CANDIDATE_REJECTED",
+          "observed": "exit 8 candidate slot failed to start: docker [compose -f /opt/student-app/templates/compose.slot.yaml -p acc-blue up -d --wait --wait-timeout 120]: exit status 1\n\n--- stderr ---\ntime=2026-12-02T15:20:26.182+08:00 level=ERROR msg=\"command finished",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep01.active_unchanged",
+          "expected": "active 未翻转",
+          "observed": "state={'schema_version': 1, 'active_slot': 'green', 'active_release_id': 'acceptance-good-none-20261202t071832z-g4', 'active_manifest_hash': '1c8745b83268b46f06943db13136324790c9651ec3702f082db49230090f7359', 'active_image': '127.0.0.1:5000/student-app@sha256:7229054fbacfbed196e092ca2275e1aec098877e4346b28611354c4c8d3e63bf', 'active_source_sha': '655ddee430962a4ce697edc7f4b0f1c11d57c652', 'active_generation': 4, 'previous_slot': '', 'previous_release_id': '', 'previous_manifest_hash': '', 'previous_image': '', 'previous_source_sha': '', 'previous_generation': 0, 'applied_schema_version': 2, 'last_successful_generation': 4, 'last_etag': 'a2f78b320d04762e5252e0c400d36da8a2bd4507630e4131303c2f1101aec04d', 'last_polled_release_id': 'acceptance-fault-readyz-20261202t072023z-g5', 'failed_release_ids': ['acceptance-baseline-init-20261202t065443z-g6', 'acceptance-fault-write-20261202t071628z-g2', 'acceptance-fault-write-20261202t071943z-g5', 'acceptance-fault-readyz-20261202t072023z-g5'], 'manual_required': False, 'manual_required_reason': '', 'updated_at': '2026-12-02T07:20:26.178153904Z'}",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep01.candidate_destroyed",
+          "expected": "槽位 blue 无候选容器",
+          "observed": "None",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep01.zero_loadgen_errors",
+          "expected": "0 错误",
+          "observed": "0: []",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "evidence_files": [],
+      "metrics": {},
+      "error": ""
+    }
+  ],
+  "redline": null,
+  "exit_code": 0,
+  "release_mode": "fixture",
+  "run_dir": "<evidence>/acc-evidence/dep01/runs/20261202T072022Z-deploy",
+  "evidence": {
+    "run_dir": "<evidence>/acc-evidence/dep01/runs/20261202T072022Z-deploy",
+    "files": [
+      "deploy/DEP01/apply-acceptance-fault-readyz-20261202t072023z-g5.proc.json",
+      "deploy/DEP01/deploy-events.jsonl",
+      "deploy/DEP01/journal.json",
+      "deploy/DEP01/manifest-fault-readyz-acceptance-fault-readyz-20261202t072023z-g5.json",
+      "deploy/DEP01/state.json",
+      "deploy/DEP01/timings.json"
+    ]
+  }
+}

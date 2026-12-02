@@ -27,7 +27,8 @@ const (
 const (
 	ErrCodeCandidateRejected   = "ERR_CANDIDATE_REJECTED"    // 切流前候选未就绪，已中止并清理
 	ErrCodeCandidateRolledBack = "ERR_CANDIDATE_ROLLED_BACK" // 切流后候选故障，已自动回退 N-1
-	ErrCodePreflightFailed     = "ERR_PREFLIGHT_FAILED"      // 端口占用/磁盘余量/镜像拉取预检失败
+	ErrCodePreflightFailed     = "ERR_PREFLIGHT_FAILED"      // 端口占用/磁盘余量预检失败
+	ErrCodeImagePullFailed     = "ERR_IMAGE_PULL_FAILED"     // 镜像拉取失败（独立于预检分类）
 	ErrCodeBackupGateFailed    = "ERR_BACKUP_GATE_FAILED"    // 发布前快速备份门禁失败
 	ErrCodeMigrationFailed     = "ERR_MIGRATION_FAILED"      // 迁移容器以未知退出码失败
 	ErrCodeManifestFetchFailed = "ERR_MANIFEST_FETCH_FAILED" // 清单拉取（含抖动退避重试）失败
@@ -70,7 +71,7 @@ func ExitCodeOf(code string) int {
 		return 7
 	case ErrCodeCandidateRejected:
 		return 8
-	case ErrCodePreflightFailed:
+	case ErrCodePreflightFailed, ErrCodeImagePullFailed:
 		return 9
 	case ErrCodeBackupGateFailed:
 		return 10

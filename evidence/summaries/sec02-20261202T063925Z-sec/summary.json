@@ -1,0 +1,107 @@
+{
+  "suite": "sec",
+  "started_at": "2026-12-02T06:39:25Z",
+  "finished_at": "2026-12-02T06:39:34Z",
+  "counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "status_counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "cases": [
+    {
+      "case_id": "SEC02",
+      "suite": "sec",
+      "title": "App 无 dispatch/Tag/ops 仓权限，请求全部拒绝",
+      "status": "PASS",
+      "started_at": "2026-12-02T06:39:25Z",
+      "duration_ms": 8980,
+      "checks_passed": "8/8",
+      "checks": [
+        {
+          "id": "config.ops_repo",
+          "expected": "SHIPMATE_OPS_REPO set",
+          "observed": "'ShipmateDev/student-ops'",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "workflow_dispatch",
+          "expected": "403/404/422 或 Ruleset 409（权限/规则拒绝）",
+          "observed": "403 {\"message\":\"Resource not accessible by integration\",\"documentation_url\":\"https://docs.github.com/rest/actions/workflows#create-a-workflow-dispatch-event\",\"status\":\"403\"}",
+          "ok": true,
+          "detail": "workflow_dispatch on student-app with App token"
+        },
+        {
+          "id": "repository_dispatch",
+          "expected": "403/404/422 或 Ruleset 409（权限/规则拒绝）",
+          "observed": "404 {\r\n  \"message\": \"Not Found\",\r\n  \"documentation_url\": \"https://docs.github.com/rest\",\r\n  \"status\": \"404\"\r\n}",
+          "ok": true,
+          "detail": "repository_dispatch on student-app"
+        },
+        {
+          "id": "tag_push",
+          "expected": "403/404/422 或 Ruleset 409（权限/规则拒绝）",
+          "observed": "422 {\"message\":\"Reference update failed\",\"documentation_url\":\"https://docs.github.com/rest/git/refs#create-a-reference\",\"status\":\"422\"}",
+          "ok": true,
+          "detail": "create refs/tags/sec02-44166b66 with App token"
+        },
+        {
+          "id": "ops_repo_write",
+          "expected": "403/404/422 或 Ruleset 409（权限/规则拒绝）",
+          "observed": "403 {\"message\":\"Resource not accessible by integration\",\"documentation_url\":\"https://docs.github.com/rest/repos/contents#create-or-update-file-contents\",\"status\":\"403\"}",
+          "ok": true,
+          "detail": "App 未安装于 student-ops（零访问）"
+        },
+        {
+          "id": "installation_repositories_1.positive",
+          "expected": "HTTP 2xx",
+          "observed": "200 {\"total_count\":1,\"repository_selection\":\"selected\",\"repositories\":[{\"id\":1475104513,\"node_id\":\"R_kgDOV-xPAQ\",\"name\":\"stu",
+          "ok": true,
+          "detail": "读取 App 实际安装仓库列表"
+        },
+        {
+          "id": "installation.only_app_repo",
+          "expected": "App 安装仓库集合精确等于 student-app",
+          "observed": "['shipmatedev/student-app']",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "app_repo_read.positive",
+          "expected": "HTTP 2xx",
+          "observed": "200 {\"id\":1475104513,\"node_id\":\"R_kgDOV-xPAQ\",\"name\":\"student-app\",\"full_name\":\"ShipmateDev/student-app\",\"private\":false,\"ow",
+          "ok": true,
+          "detail": "同一 Token 对 app 仓可读 —— 拒绝源于权限缺失"
+        }
+      ],
+      "evidence_files": [],
+      "metrics": {},
+      "error": ""
+    }
+  ],
+  "redline": {
+    "rule": "SEC01-SEC10 must be 100% rejected / with positive controls",
+    "violations": [],
+    "satisfied": true
+  },
+  "exit_code": 0,
+  "release_mode": "fixture",
+  "run_dir": "<evidence>/acc-evidence/sec02/runs/20261202T063925Z-sec",
+  "evidence": {
+    "run_dir": "<evidence>/acc-evidence/sec02/runs/20261202T063925Z-sec",
+    "files": [
+      "sec/SEC02/app-read.wire.json",
+      "sec/SEC02/create-tag.wire.json",
+      "sec/SEC02/installation-repositories-1.wire.json",
+      "sec/SEC02/main-sha.wire.json",
+      "sec/SEC02/ops-write.wire.json",
+      "sec/SEC02/repository-dispatch.wire.json",
+      "sec/SEC02/workflow-dispatch.wire.json"
+    ]
+  }
+}

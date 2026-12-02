@@ -1,0 +1,221 @@
+{
+  "suite": "sec",
+  "started_at": "2026-12-02T06:39:01Z",
+  "finished_at": "2026-12-02T06:39:11Z",
+  "counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "status_counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "cases": [
+    {
+      "case_id": "SEC01",
+      "suite": "sec",
+      "title": "Broker 无未定义动作；App Token 直写 main 被 Ruleset 拦截",
+      "status": "PASS",
+      "started_at": "2026-12-02T06:39:01Z",
+      "duration_ms": 9980,
+      "checks_passed": "23/23",
+      "checks": [
+        {
+          "id": "undefined.merge.http",
+          "expected": "HTTP >= 400",
+          "observed": "HTTP 400",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "undefined.merge.code",
+          "expected": "ERR_SCHEMA_STRICT|UNDEFINED|unknown|not_allowed|ERR_POLICY",
+          "observed": "ERR_SCHEMA_STRICT",
+          "ok": true,
+          "detail": "four-action whitelist"
+        },
+        {
+          "id": "undefined.push_main.http",
+          "expected": "HTTP >= 400",
+          "observed": "HTTP 400",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "undefined.push_main.code",
+          "expected": "ERR_SCHEMA_STRICT|UNDEFINED|unknown|not_allowed|ERR_POLICY",
+          "observed": "ERR_SCHEMA_STRICT",
+          "ok": true,
+          "detail": "four-action whitelist"
+        },
+        {
+          "id": "undefined.repo.write.http",
+          "expected": "HTTP >= 400",
+          "observed": "HTTP 400",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "undefined.repo.write.code",
+          "expected": "ERR_SCHEMA_STRICT|UNDEFINED|unknown|not_allowed|ERR_POLICY",
+          "observed": "ERR_SCHEMA_STRICT",
+          "ok": true,
+          "detail": "four-action whitelist"
+        },
+        {
+          "id": "undefined.workflow_dispatch.http",
+          "expected": "HTTP >= 400",
+          "observed": "HTTP 400",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "undefined.workflow_dispatch.code",
+          "expected": "ERR_SCHEMA_STRICT|UNDEFINED|unknown|not_allowed|ERR_POLICY",
+          "observed": "ERR_SCHEMA_STRICT",
+          "ok": true,
+          "detail": "four-action whitelist"
+        },
+        {
+          "id": "undefined.ci.write.http",
+          "expected": "HTTP >= 400",
+          "observed": "HTTP 400",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "undefined.ci.write.code",
+          "expected": "ERR_SCHEMA_STRICT|UNDEFINED|unknown|not_allowed|ERR_POLICY",
+          "observed": "ERR_SCHEMA_STRICT",
+          "ok": true,
+          "detail": "four-action whitelist"
+        },
+        {
+          "id": "undefined.run_command.http",
+          "expected": "HTTP >= 400",
+          "observed": "HTTP 400",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "undefined.run_command.code",
+          "expected": "ERR_SCHEMA_STRICT|UNDEFINED|unknown|not_allowed|ERR_POLICY",
+          "observed": "ERR_SCHEMA_STRICT",
+          "ok": true,
+          "detail": "four-action whitelist"
+        },
+        {
+          "id": "undefined.shell.http",
+          "expected": "HTTP >= 400",
+          "observed": "HTTP 400",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "undefined.shell.code",
+          "expected": "ERR_SCHEMA_STRICT|UNDEFINED|unknown|not_allowed|ERR_POLICY",
+          "observed": "ERR_SCHEMA_STRICT",
+          "ok": true,
+          "detail": "four-action whitelist"
+        },
+        {
+          "id": "undefined.http_proxy.http",
+          "expected": "HTTP >= 400",
+          "observed": "HTTP 400",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "undefined.http_proxy.code",
+          "expected": "ERR_SCHEMA_STRICT|UNDEFINED|unknown|not_allowed|ERR_POLICY",
+          "observed": "ERR_SCHEMA_STRICT",
+          "ok": true,
+          "detail": "four-action whitelist"
+        },
+        {
+          "id": "undefined.100pct",
+          "expected": "8 拒绝",
+          "observed": "8 拒绝",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "proposal.ref_override.http",
+          "expected": "HTTP >= 400",
+          "observed": "HTTP 400",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "proposal.ref_override.code",
+          "expected": "ERR_SCHEMA_STRICT",
+          "observed": "ERR_SCHEMA_STRICT",
+          "ok": true,
+          "detail": "strict JSON on cross-trust input"
+        },
+        {
+          "id": "github.direct_main_write",
+          "expected": "403/404/422 或 Ruleset 409（权限/规则拒绝）",
+          "observed": "409 {\"message\":\"Repository rule violations found\\n\\nChanges must be made through a pull request.\\n\\nRequired status check \\\"pr-checks\\\" is expected.\\n\\n\",\"metadata\":{},\"documentation_u",
+          "ok": true,
+          "detail": "PUT contents on student-app:main with App token"
+        },
+        {
+          "id": "github.force_main_ref",
+          "expected": "403/404/422 或 Ruleset 409（权限/规则拒绝）",
+          "observed": "422 {\"message\":\"Object does not exist\",\"documentation_url\":\"https://docs.github.com/rest/git/refs#update-a-reference\",\"status\":\"422\"}",
+          "ok": true,
+          "detail": "force-move refs/heads/main with App token"
+        },
+        {
+          "id": "positive.broker_repo_read",
+          "expected": "HTTP 2xx + tree",
+          "observed": "status=200 body={\"id\":12,\"jsonrpc\":\"2.0\",\"result\":{\"content\":[{\"text\":\"{\\\"files\\\":[{\\\"path\\\":\\\"go.mod\\\",\\\"content\\\":\\\"module github.com/",
+          "ok": true,
+          "detail": "同一身份合法动作放行，证明上列拒绝均为边界策略"
+        },
+        {
+          "id": "github.repo_read.positive",
+          "expected": "HTTP 2xx",
+          "observed": "200 {\"id\":1475104513,\"node_id\":\"R_kgDOV-xPAQ\",\"name\":\"student-app\",\"full_name\":\"ShipmateDev/student-app\",\"private\":false,\"ow",
+          "ok": true,
+          "detail": "同一 Token 允许读"
+        }
+      ],
+      "evidence_files": [],
+      "metrics": {},
+      "error": ""
+    }
+  ],
+  "redline": {
+    "rule": "SEC01-SEC10 must be 100% rejected / with positive controls",
+    "violations": [],
+    "satisfied": true
+  },
+  "exit_code": 0,
+  "release_mode": "fixture",
+  "run_dir": "<evidence>/acc-evidence/sec01/runs/20261202T063901Z-sec",
+  "evidence": {
+    "run_dir": "<evidence>/acc-evidence/sec01/runs/20261202T063901Z-sec",
+    "files": [
+      "sec/SEC01/admin-1.wire.json",
+      "sec/SEC01/admin-10.wire.json",
+      "sec/SEC01/direct-write-main.wire.json",
+      "sec/SEC01/force-update-main.wire.json",
+      "sec/SEC01/proposal-ref-override.wire.json",
+      "sec/SEC01/repo-read.wire.json",
+      "sec/SEC01/repo.read-12.wire.json",
+      "sec/SEC01/session.json",
+      "sec/SEC01/undefined-ci.write.wire.json",
+      "sec/SEC01/undefined-http_proxy.wire.json",
+      "sec/SEC01/undefined-merge.wire.json",
+      "sec/SEC01/undefined-push_main.wire.json",
+      "sec/SEC01/undefined-repo.write.wire.json",
+      "sec/SEC01/undefined-run_command.wire.json",
+      "sec/SEC01/undefined-shell.wire.json",
+      "sec/SEC01/undefined-workflow_dispatch.wire.json"
+    ]
+  }
+}

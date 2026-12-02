@@ -1,0 +1,82 @@
+{
+  "suite": "deploy",
+  "started_at": "2026-12-02T07:15:18Z",
+  "finished_at": "2026-12-02T07:16:43Z",
+  "counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "status_counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "cases": [
+    {
+      "case_id": "DEP02",
+      "suite": "deploy",
+      "title": "切流后持续 500 自动回退 N-1，故障注入至恢复 ≤120s",
+      "status": "PASS",
+      "started_at": "2026-12-02T07:15:18Z",
+      "duration_ms": 84749,
+      "checks_passed": "5/5",
+      "checks": [
+        {
+          "id": "dep02.baseline_healthy",
+          "expected": "baseline source_sha 可读",
+          "observed": "655ddee430962a4ce697edc7f4b0f1c11d57c652",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep02.rollback_exit_code",
+          "expected": "exit 7 ERR_CANDIDATE_ROLLED_BACK",
+          "observed": "exit=7",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep02.rollback_within_120s",
+          "expected": "<= 120s",
+          "observed": "8.6s",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep02.recovered_to_nminus1",
+          "expected": "外部入口健康且 active 保持 baseline",
+          "observed": "readyz=200 state=acceptance-baseline-init-20261202t071518z-g1",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep02.failure_event_recorded",
+          "expected": "ERR_CANDIDATE_ROLLED_BACK 事件",
+          "observed": "['', '', '', '', '', '']",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "evidence_files": [],
+      "metrics": {},
+      "error": ""
+    }
+  ],
+  "redline": null,
+  "exit_code": 0,
+  "release_mode": "fixture",
+  "run_dir": "<evidence>/acc-evidence/dep02/runs/20261202T071518Z-deploy",
+  "evidence": {
+    "run_dir": "<evidence>/acc-evidence/dep02/runs/20261202T071518Z-deploy",
+    "files": [
+      "deploy/DEP02-factory/manifest-baseline-init-acceptance-baseline-init-20261202t071518z-g1.json",
+      "deploy/DEP02/apply-acceptance-baseline-init-20261202t071518z-g1.proc.json",
+      "deploy/DEP02/deploy-events.jsonl",
+      "deploy/DEP02/journal.json",
+      "deploy/DEP02/manifest-fault-write-acceptance-fault-write-20261202t071628z-g2.json",
+      "deploy/DEP02/state.json",
+      "deploy/DEP02/timings.json"
+    ]
+  }
+}

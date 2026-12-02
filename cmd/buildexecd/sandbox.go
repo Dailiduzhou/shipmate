@@ -309,6 +309,14 @@ func (p *sandboxPlane) handleCreate(w http.ResponseWriter, r *http.Request) {
 	inst, err := p.prov.Create(r.Context(), sandbox.SandboxSpec{
 		SessionID: sessionID, Template: template,
 	})
+	if errors.Is(err, sandbox.ErrQueueFull) {
+		// 容量满：先回收超阈值空闲实例（正常退出/异常退出/用例中断遗留），
+		// 再重试一次；仍满才返回 503 ERR_SANDBOX_CAPACITY。
+		_, _ = p.prov.ReapStale(time.Now(), 10*time.Minute)
+		inst, err = p.prov.Create(r.Context(), sandbox.SandboxSpec{
+			SessionID: sessionID, Template: template,
+		})
+	}
 	if err != nil {
 		p.reject(w, sessionID, actionSandboxCreate, err)
 		return

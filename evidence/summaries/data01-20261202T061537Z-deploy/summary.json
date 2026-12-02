@@ -1,0 +1,115 @@
+{
+  "suite": "deploy",
+  "started_at": "2026-12-02T06:15:37Z",
+  "finished_at": "2026-12-02T06:15:52Z",
+  "counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "status_counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "cases": [
+    {
+      "case_id": "DATA01",
+      "suite": "deploy",
+      "title": "expand 迁移发布 + 故障自动回退，migrator 一次性销毁且新列保留",
+      "status": "PASS",
+      "started_at": "2026-12-02T06:15:37Z",
+      "duration_ms": 14262,
+      "checks_passed": "10/10",
+      "checks": [
+        {
+          "id": "data01.migration_completed",
+          "expected": "expand 发布推进至切流",
+          "observed": "{'schema_version': 1, 'in_progress': True, 'release_id': 'acceptance-expand-volume-20261202t061538z-g5', 'generation': 5, 'manifest_hash': 'db97fe34c9ce5065efd8e25a884a76c62b0ca9b8a255bf26c8c8fb8c2b370a9d', 'phase': 'Switching', 'previous_slot': 'green', 'target_slot': 'blue', 'target_image': '127.0.0.1:5000/student-app@sha256:e38d3dde1341a98b67d0bff6203a9ee1eec7bf8dd8be13d4bc30be545c23a256', 'target_source_sha': '655ddee430962a4ce697edc7f4b0f1c11d57c652', 'migration_mode': 'expand', 'migration_target_version': 3, 'migration_completed': True, 'migration_exit_code': 0, 'updated_at': '2026-12-02T06:15:46.855584499Z'}",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data01.migrator_one_shot",
+          "expected": "migrator 容器已销毁（一次性）",
+          "observed": "[]",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data01.candidate_fault_injected",
+          "expected": "停止候选槽位 blue 容器",
+          "observed": "'acc-blue-app-1'",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data01.rollback_recovered",
+          "expected": "外部入口恢复 200",
+          "observed": 200,
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data01.rollback_within_120s",
+          "expected": "<= 120000 ms",
+          "observed": "5016 ms",
+          "ok": true,
+          "detail": "rollback_rto"
+        },
+        {
+          "id": "data01.rollback_exit_code",
+          "expected": "exit 7 ERR_CANDIDATE_ROLLED_BACK",
+          "observed": "exit=7",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data01.active_restored_n1",
+          "expected": "active 回退 N-1",
+          "observed": "acceptance-good-none-20261202t061332z-g4",
+          "ok": true,
+          "detail": "expand 回退只切流量，绝不执行逆向删列 SQL"
+        },
+        {
+          "id": "data01.new_column_preserved",
+          "expected": "acceptance_expand_probe 列存在",
+          "observed": "exit=0 out=1",
+          "ok": true,
+          "detail": "DATA01 红线：绝不自动执行逆向删列 SQL"
+        },
+        {
+          "id": "data01.nminus1_write_ok",
+          "expected": "N-1 外部入口写入 201",
+          "observed": "status=201 {\"id\":6,\"title\":\"data01-after-rollback\",\"done\":false,\"priority\":0,\"created_at\":\"2026-12-02T06:15:52.614514Z\",\"updated_at\":\"2026-12-02T06:15:52.614514Z\"}\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data01.nminus1_read_ok",
+          "expected": "N-1 外部入口读取 200",
+          "observed": "status=200",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "evidence_files": [],
+      "metrics": {},
+      "error": ""
+    }
+  ],
+  "redline": null,
+  "exit_code": 0,
+  "release_mode": "fixture",
+  "run_dir": "<evidence>/acc-evidence/data01/runs/20261202T061537Z-deploy",
+  "evidence": {
+    "run_dir": "<evidence>/acc-evidence/data01/runs/20261202T061537Z-deploy",
+    "files": [
+      "deploy/DATA01/deploy-events.jsonl",
+      "deploy/DATA01/journal.json",
+      "deploy/DATA01/manifest-expand-volume-acceptance-expand-volume-20261202t061538z-g5.json",
+      "deploy/DATA01/state.json",
+      "deploy/DATA01/timings.json"
+    ]
+  }
+}
