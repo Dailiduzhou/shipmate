@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from harness.docker_cli import container_started_at
+from harness.docker_cli import container_for_port, container_started_at
 
 CASE = {
     "id": "DEP06",
@@ -30,7 +30,8 @@ def run_case(ctx) -> None:
                     "第一次 apply exit 0", f"exit {first.exit_code} {first.combined()[:200]}")
 
     active = sc.active_slot()
-    container = f"student-app-{active}-app-1" if active else ""
+    # 按验收侧槽位端口反查容器：不能写死生产工程名，否则隔离改造后断言会指向生产容器（假绿）。
+    container = container_for_port(ctx.cfg.slot_ports[active]) if active else ""
     started_before = container_started_at(container) if container else ""
     source_before = sc.external_source_sha()
     second = sc.apply(release, ctx.res.case_id)

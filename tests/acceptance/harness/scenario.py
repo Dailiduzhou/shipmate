@@ -2,8 +2,9 @@
 
 Everything here consumes the deployer exactly as production does:
 `deployer apply|rollback|reconcile|status` as a host process, blue/green
-slots on :18080/:18081, the Caddy external entry, the WAL journal/state
-files and `deploy-events.jsonl` — no side doors into the deployer.
+slots on the configured slot ports (acceptance :28080/:28081), the Caddy
+external entry, the WAL journal/state files and `deploy-events.jsonl` — no
+side doors into the deployer.
 """
 
 from __future__ import annotations
