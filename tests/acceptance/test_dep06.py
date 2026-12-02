@@ -18,7 +18,8 @@ SPEC.loader.exec_module(dep06)
 
 
 class Dep06EvidenceTest(unittest.TestCase):
-    def _run_case(self, started_at: str, source_shas=None):
+    def _run_case(self, started_at, source_shas=None):
+        """started_at 传字符串时前后一致；传 (before, after) 元组可模拟容器被重建。"""
         checks = []
 
         class Result:
@@ -43,10 +44,14 @@ class Dep06EvidenceTest(unittest.TestCase):
             factory=SimpleNamespace(mint=mock.Mock(return_value={})),
             res=Result(),
         )
+        if isinstance(started_at, tuple):
+            started_at_mock = mock.Mock(side_effect=list(started_at))
+        else:
+            started_at_mock = mock.Mock(return_value=started_at)
         with mock.patch.object(dep06, "container_for_port",
                                return_value="acc-blue-app-1") as by_port, \
                 mock.patch.object(dep06, "container_started_at",
-                                  return_value=started_at) as inspect:
+                                  started_at_mock) as inspect:
             dep06.run_case(ctx)
         self.assertEqual(by_port.call_args_list[0].args[0], 28080)
         self.assertEqual(inspect.call_args_list[0].args[0], "acc-blue-app-1")
@@ -60,6 +65,11 @@ class Dep06EvidenceTest(unittest.TestCase):
         checks = self._run_case("2026-11-27T00:00:00Z")
         self.assertTrue(checks["dep06.container_untouched"])
         self.assertTrue(checks["dep06.source_sha_unchanged"])
+
+    def test_changed_started_at_fails(self):
+        checks = self._run_case(
+            ("2026-12-02T09:06:58Z", "2026-12-02T09:20:00Z"))
+        self.assertFalse(checks["dep06.container_untouched"])
 
     def test_changed_source_sha_fails(self):
         checks = self._run_case(
