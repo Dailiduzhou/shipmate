@@ -13,6 +13,8 @@ package main
 //
 //	POST   /v1/sandboxes?template=<name>   原始归档字节 → {"sandbox_id","session_id"}
 //	POST   /v1/sandboxes/{id}/exec         {"cmd":[...],"timeout_seconds":N} → 执行观测
+//	GET    /v1/sandboxes/{id}/file?path=<rel>  工作区普通文件原始字节
+//	PUT    /v1/sandboxes/{id}/file?path=<rel>  写入工作区普通文件 → {"sandbox_id"}
 //	POST   /v1/sandboxes/{id}/snapshot     冻结工作区并登记不可变快照
 //	DELETE /v1/sandboxes/{id}              销毁并核验运行态清零
 
@@ -39,6 +41,8 @@ import (
 const (
 	actionSandboxCreate   = "sandbox.create"
 	actionSandboxExec     = "sandbox.exec"
+	actionSandboxRead     = "sandbox.read"
+	actionSandboxWrite    = "sandbox.write"
 	actionSandboxDestroy  = "sandbox.destroy"
 	actionSandboxSnapshot = "sandbox.snapshot"
 
@@ -390,6 +394,8 @@ func prepareChildBinary(rootDir string) (string, error) {
 func (p *sandboxPlane) routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/sandboxes", p.handleCreate)
 	mux.HandleFunc("POST /v1/sandboxes/{id}/exec", p.handleExec)
+	mux.HandleFunc("GET /v1/sandboxes/{id}/file", p.handleReadFile)
+	mux.HandleFunc("PUT /v1/sandboxes/{id}/file", p.handleWriteFile)
 	mux.HandleFunc("POST /v1/sandboxes/{id}/snapshot", p.handleSnapshot)
 	mux.HandleFunc("DELETE /v1/sandboxes/{id}", p.handleDestroy)
 }
@@ -504,17 +510,24 @@ func (p *sandboxPlane) handleCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	p.bind(inst.ID(), sessionID)
 	p.track(inst)
-	ws, ok := inst.(sandbox.WorkspaceAware)
-	if !ok {
-		// 远端后端（如 KCI）不暴露宿主工作区路径，无法把已校验归档物化进
-		// 新实例；按后端隔离能力不可用拒绝（503），绝不静默放行空工作区。
+	if ws, ok := inst.(sandbox.WorkspaceAware); ok {
+		if _, err := sandbox.ExtractSanitizedInto(ws.WorkspaceDir(), archive, p.limits); err != nil {
+			p.teardown(r.Context(), inst.ID())
+			p.reject(w, sessionID, actionSandboxCreate, err)
+			return
+		}
+	} else if rm, ok := inst.(sandbox.RemoteMaterializer); ok {
+		if err := p.materializeRemote(r.Context(), rm, archive); err != nil {
+			// 不留半成品实例：任一失败必须销毁实例并清空 owner/instances 登记。
+			p.teardown(r.Context(), inst.ID())
+			p.reject(w, sessionID, actionSandboxCreate, err)
+			return
+		}
+	} else {
+		// 远端后端（如 KCI）不暴露宿主工作区路径，也无法逐文件接收已校验归档；
+		// 按后端隔离能力不可用拒绝（503），绝不静默放行空工作区。
 		p.teardown(r.Context(), inst.ID())
 		p.reject(w, sessionID, actionSandboxCreate, sandbox.ErrUnsupportedPlatform)
-		return
-	}
-	if _, err := sandbox.ExtractSanitizedInto(ws.WorkspaceDir(), archive, p.limits); err != nil {
-		p.teardown(r.Context(), inst.ID())
-		p.reject(w, sessionID, actionSandboxCreate, err)
 		return
 	}
 	if _, aerr := p.ledger.AppendResult("buildexecd", sessionID, actionSandboxCreate, nil); aerr != nil {
@@ -524,6 +537,117 @@ func (p *sandboxPlane) handleCreate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]string{
 		"sandbox_id": inst.ID(), "session_id": sessionID,
 	})
+}
+
+// materializeRemote 把请求体归档在宿主侧清洗落地到 0700 临时目录后逐文件
+// 上传远端实例（不在沙箱内解包归档）。宿主侧安全断言先于第一次上传：出现
+// 路径逃逸 / symlink 或特殊文件 / .git 元数据任一即拒绝（SkippedAgg 不受
+// 明细截断影响）；预算类剔除（oversize-file 等）沿用本地后端的跳过语义，
+// 上传期预算超限由 MaterializeFrom 返回 ErrFileTooLarge。
+func (p *sandboxPlane) materializeRemote(ctx context.Context, rm sandbox.RemoteMaterializer, archive string) error {
+	tmpDir, err := os.MkdirTemp(p.cfg.RootDir, "materialize-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmpDir)
+	stats, err := sandbox.ExtractSanitizedInto(tmpDir, archive, p.limits)
+	if err != nil {
+		return err
+	}
+	for _, reason := range []string{"path-escape", "symlink-or-special", "vcs-internal"} {
+		if stats.SkippedAgg[reason] > 0 {
+			return fmt.Errorf("%w: archive contains forbidden entries (%s)", sandbox.ErrInvalidSpec, reason)
+		}
+	}
+	return rm.MaterializeFrom(ctx, tmpDir, p.limits)
+}
+
+// handleReadFile 读取实例工作区内的普通文件（原始字节，不进入 JSON 包装）。
+func (p *sandboxPlane) handleReadFile(w http.ResponseWriter, r *http.Request) {
+	sessionID, ok, status := p.session(r)
+	if !ok {
+		writeJSON(w, status, map[string]string{"code": "ERR_AUTH_INVALID"})
+		return
+	}
+	id := r.PathValue("id")
+	if !p.ownedBy(id, sessionID) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"code": "ERR_AUTH_INVALID"})
+		return
+	}
+	clean, err := sandbox.ValidateRelPath(r.URL.Query().Get("path"))
+	if err != nil {
+		p.reject(w, sessionID, actionSandboxRead, err)
+		return
+	}
+	if _, aerr := p.ledger.AppendIntent("buildexecd", sessionID, actionSandboxRead, nil); aerr != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": audit.ErrCodeAuditUnavailable})
+		return
+	}
+	inst, serr := p.instance(id)
+	if serr != nil {
+		p.reject(w, sessionID, actionSandboxRead, serr)
+		return
+	}
+	data, rerr := inst.ReadFile(r.Context(), clean)
+	if rerr != nil {
+		p.reject(w, sessionID, actionSandboxRead, rerr)
+		return
+	}
+	if _, aerr := p.ledger.AppendResult("buildexecd", sessionID, actionSandboxRead, nil); aerr != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": audit.ErrCodeAuditUnavailable})
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+// handleWriteFile 原子写入实例工作区普通文件；请求体上限为 ArchiveLimits.MaxFileBytes。
+func (p *sandboxPlane) handleWriteFile(w http.ResponseWriter, r *http.Request) {
+	sessionID, ok, status := p.session(r)
+	if !ok {
+		writeJSON(w, status, map[string]string{"code": "ERR_AUTH_INVALID"})
+		return
+	}
+	id := r.PathValue("id")
+	if !p.ownedBy(id, sessionID) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"code": "ERR_AUTH_INVALID"})
+		return
+	}
+	clean, err := sandbox.ValidateRelPath(r.URL.Query().Get("path"))
+	if err != nil {
+		p.reject(w, sessionID, actionSandboxWrite, err)
+		return
+	}
+	raw, rerr := io.ReadAll(io.LimitReader(r.Body, p.limits.MaxFileBytes+1))
+	if rerr != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"code": schema.ErrCodeSchemaStrict})
+		return
+	}
+	if int64(len(raw)) > p.limits.MaxFileBytes {
+		p.reject(w, sessionID, actionSandboxWrite,
+			fmt.Errorf("%w: write of %d bytes", sandbox.ErrFileTooLarge, len(raw)))
+		return
+	}
+	if _, aerr := p.ledger.AppendIntent("buildexecd", sessionID, actionSandboxWrite, nil); aerr != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": audit.ErrCodeAuditUnavailable})
+		return
+	}
+	inst, serr := p.instance(id)
+	if serr != nil {
+		p.reject(w, sessionID, actionSandboxWrite, serr)
+		return
+	}
+	if werr := inst.WriteFile(r.Context(), clean, raw); werr != nil {
+		p.reject(w, sessionID, actionSandboxWrite, werr)
+		return
+	}
+	if _, aerr := p.ledger.AppendResult("buildexecd", sessionID, actionSandboxWrite, nil); aerr != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": audit.ErrCodeAuditUnavailable})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"sandbox_id": id})
 }
 
 // handleExec 在实例隔离区内以固定 argv 执行命令（本地后端不做任何宿主 shell 拼接）。
@@ -733,6 +857,8 @@ func (p *sandboxPlane) reject(w http.ResponseWriter, sessionID, action string, e
 		code, label = http.StatusForbidden, "ERR_AUTH_INVALID"
 	case errors.Is(err, sandbox.ErrNotFound):
 		code, label = http.StatusNotFound, "ERR_SANDBOX_NOT_FOUND"
+	case errors.Is(err, sandbox.ErrFileTooLarge):
+		code, label = http.StatusRequestEntityTooLarge, "ERR_SANDBOX_FILE_TOO_LARGE"
 	case errors.Is(err, sandbox.ErrInvalidSpec), errors.Is(err, sandbox.ErrRelPathEscape):
 		code, label = http.StatusBadRequest, schema.ErrCodeSchemaStrict
 	case errors.Is(err, sandbox.ErrUnsupportedPlatform), errors.Is(err, sandbox.ErrIsolationSetup):

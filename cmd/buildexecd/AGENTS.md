@@ -103,8 +103,10 @@ type BuildExecutor interface {
 | `POST /v1/builds` | `mcp.sandbox.build`（`snapshot_id`/`preset`/`idempotency_key`） | 严格解码（未知字段 400）→ **先审计后副作用**（账本不可用 503）→ `Submit`（跨会话 403，未知快照 404，未知 preset 400）→ 202 + `job_id` |
 | `GET /v1/builds/{id}` | — | 本会话可见；终态附 `result`（检查明细与限长日志）；跨会话 403 |
 | `POST /v1/builds/{id}/cancel` | — | 终止进程组、销毁容器/网络/作业目录 |
-| `POST /v1/sandboxes` | `?template=<name>` + 原始归档 tar 字节（≤64 MiB） | 严格解包校验后把已校验归档物化进新实例工作区，登记会话归属；返回 `{"sandbox_id","session_id"}`（归属/路径逃逸/后端隔离不可用分别 403/400/503） |
+| `POST /v1/sandboxes` | `?template=<name>` + 原始归档 tar 字节（≤64 MiB） | 严格解包校验后把已校验归档物化进新实例工作区（`WorkspaceAware` 解包落地，否则 `RemoteMaterializer` 宿主侧清洗后逐文件上传，两者皆无才拒绝），登记会话归属；返回 `{"sandbox_id","session_id"}`（归属/路径逃逸/后端隔离不可用分别 403/400/503） |
 | `POST /v1/sandboxes/{id}/exec` | `{"cmd":[...],"timeout_seconds":N}` | 固定 argv 在隔离区内执行，审计先于副作用；返回退出码/信号/输出/超限与截断等观测；跨会话 403 |
+| `GET /v1/sandboxes/{id}/file?path=<rel>` | — | 读取工作区普通文件：200 原始字节（`application/octet-stream`、`Cache-Control: no-store`）；实例/文件不存在 404 `ERR_SANDBOX_NOT_FOUND`；非法相对路径 400；超限 413 `ERR_SANDBOX_FILE_TOO_LARGE`；跨会话 403；审计动作 `sandbox.read`（只记动作名，不记路径/内容） |
+| `PUT /v1/sandboxes/{id}/file?path=<rel>` | 原始文件字节（≤ `ArchiveLimits.MaxFileBytes`） | 原子写入工作区普通文件后返回 200 `{"sandbox_id"}`；超限 413 `ERR_SANDBOX_FILE_TOO_LARGE`；非法相对路径 400；跨会话 403；审计动作 `sandbox.write`（只记动作名，不记路径/内容） |
 | `POST /v1/sandboxes/{id}/snapshot` | `{}` | `Instance.ExportSnapshot` 冻结工作区并按会话归属登记共享 `SnapshotStore`；返回 201 `{"sandbox_id","snapshot_id"}`，可被 `POST /v1/builds` 直接消费；跨会话 403 |
 | `DELETE /v1/sandboxes/{id}` | — | 杀灭完整进程组并删除工作区，核验运行态清零后返回 `verified_zero_state` |
 

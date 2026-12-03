@@ -260,8 +260,10 @@ func newServer(cfg config, log *slog.Logger) (*server, error) {
 			"snapshot_id": {Kind: audit.FieldDigest},
 			"preset":      {Kind: audit.FieldEnum, Values: []string{cfg.presetName}},
 		},
-		// 沙箱面只记录动作名与对象标识；argv/stdout 绝不入链。
+		// 沙箱面只记录动作名与对象标识；argv/stdout/文件路径与内容绝不入链。
 		actionSandboxCreate:   {},
+		actionSandboxRead:     {},
+		actionSandboxWrite:    {},
 		actionSandboxExec:     {},
 		actionSandboxSnapshot: {},
 		actionSandboxDestroy:  {},
