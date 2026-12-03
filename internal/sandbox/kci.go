@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -473,6 +475,60 @@ func (k *kciInstance) ReadFile(ctx context.Context, relPath string) ([]byte, err
 
 func (k *kciInstance) WriteFile(ctx context.Context, relPath string, data []byte) error {
 	return k.client.WriteFile(ctx, k.id, relPath, data)
+}
+
+// compile-time: KCI 实例经逐文件上传承担远程物化契约（不暴露宿主工作区路径）。
+var _ RemoteMaterializer = (*kciInstance)(nil)
+
+// MaterializeFrom 把宿主侧已清洗目录逐文件上传到远端实例（WalkDir 字典序，
+// 不在沙箱内解包归档）。只接受普通文件；预算超限返回 ErrFileTooLarge
+// （与本地后端同错误类型），上传失败以 ErrIsolationSetup 包裹。
+func (k *kciInstance) MaterializeFrom(ctx context.Context, srcDir string, limits ArchiveLimits) error {
+	if limits.MaxTotalBytes <= 0 {
+		limits = DefaultArchiveLimits()
+	}
+	var fileCount, totalBytes int64
+	return filepath.WalkDir(srcDir, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%w: %s", ErrNotRegularFile, path)
+		}
+		rel, err := filepath.Rel(srcDir, path)
+		if err != nil {
+			return err
+		}
+		clean, err := ValidateRelPath(filepath.ToSlash(rel))
+		if err != nil {
+			return err
+		}
+		switch {
+		case info.Size() > limits.MaxFileBytes:
+			return fmt.Errorf("%w: %s is %d bytes", ErrFileTooLarge, clean, info.Size())
+		case fileCount >= limits.MaxFileCount:
+			return fmt.Errorf("%w: %s exceeds file count cap %d", ErrFileTooLarge, clean, limits.MaxFileCount)
+		case totalBytes+info.Size() > limits.MaxTotalBytes:
+			return fmt.Errorf("%w: %s exceeds total cap %d", ErrFileTooLarge, clean, limits.MaxTotalBytes)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if err := k.client.WriteFile(ctx, k.id, clean, data); err != nil {
+			return fmt.Errorf("%w: kci materialize %s: %v", ErrIsolationSetup, clean, err)
+		}
+		fileCount++
+		totalBytes += info.Size()
+		return nil
+	})
 }
 
 // ExportSnapshot 拉取远端原始归档流并经 SanitizeTarStream 重建为确定性归档
