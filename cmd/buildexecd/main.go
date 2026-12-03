@@ -112,8 +112,9 @@ func (c config) validate() error {
 
 func loadConfig(args []string) (config, error) {
 	var cfg config
-	// Flag.Var 会在出现 -sandbox-template 时直接写入 map，必须先实体化。
+	// Flag.Var 会在出现 -sandbox-template / -kci-template 时直接写入 map，必须先实体化。
 	cfg.sandbox.Templates = sandboxTemplateFlag{}
+	cfg.sandbox.KCITemplates = kciTemplateFlag{}
 	fs := flag.NewFlagSet("buildexecd", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.Usage = func() {}
@@ -132,11 +133,15 @@ func loadConfig(args []string) (config, error) {
 	fs.StringVar(&cfg.buildkitBinary, "buildkitd", "buildkitd", "buildkitd binary")
 	fs.StringVar(&cfg.buildctlBinary, "buildctl", "buildctl", "buildctl binary")
 	fs.StringVar(&cfg.dockerBinary, "docker", "docker", "docker binary")
-	fs.StringVar(&cfg.sandbox.Backend, "sandbox-backend", "local", "sandbox backend (only local is wired)")
+	fs.StringVar(&cfg.sandbox.Backend, "sandbox-backend", "local", "sandbox backend (local|kci)")
 	fs.StringVar(&cfg.sandbox.RootDir, "sandbox-root", "", "sandbox provider root dir")
 	fs.Var(&cfg.sandbox.Templates, "sandbox-template", "sandbox template name=src1,src2 (repeatable)")
 	fs.IntVar(&cfg.sandbox.MaxInstances, "sandbox-max-instances", 8, "max concurrent sandbox instances")
 	fs.DurationVar(&cfg.sandbox.DefaultTTL, "sandbox-ttl", 4*time.Hour, "idle sandbox instance TTL")
+	fs.StringVar(&cfg.sandbox.KCIBaseURL, "kci-base-url", "", "KCI control-plane base URL (kci backend)")
+	fs.StringVar(&cfg.sandbox.KCITokenFile, "kci-token-file", "", "0400 file holding the KCI API token (kci backend)")
+	fs.Var(&cfg.sandbox.KCITemplates, "kci-template", "kci template name=allowed1,allowed2 (repeatable)")
+	fs.IntVar(&cfg.sandbox.KCIPrewarm, "kci-prewarm", 0, "prewarm pool size at startup (kci backend)")
 	fs.StringVar(&cfg.egressListen, "egress-listen", "", "loopback host:port for the restricted predownload proxy")
 	fs.Var(&cfg.egressAllowedHosts, "egress-allow-host", "allowed package source hostname (repeatable)")
 	// 宿主内存仅 ~1.9G，256MiB 单响应风险过大；64MiB 为受限内存宿主默认。
@@ -255,8 +260,10 @@ func newServer(cfg config, log *slog.Logger) (*server, error) {
 			"snapshot_id": {Kind: audit.FieldDigest},
 			"preset":      {Kind: audit.FieldEnum, Values: []string{cfg.presetName}},
 		},
-		// 沙箱面只记录动作名与对象标识；argv/stdout 绝不入链。
+		// 沙箱面只记录动作名与对象标识；argv/stdout/文件路径与内容绝不入链。
 		actionSandboxCreate:   {},
+		actionSandboxRead:     {},
+		actionSandboxWrite:    {},
 		actionSandboxExec:     {},
 		actionSandboxSnapshot: {},
 		actionSandboxDestroy:  {},
@@ -282,6 +289,9 @@ func newServer(cfg config, log *slog.Logger) (*server, error) {
 	if err != nil {
 		ledger.Close()
 		return nil, err
+	}
+	if cfg.sandbox.Backend == "kci" {
+		log.Info("sandbox backend kci: no local idle reap; instance recycling is owned by the platform TTL")
 	}
 	return &server{cfg: cfg, log: log, store: store, ex: ex, sb: sb, ledger: ledger, tokens: tokens, snapshotLimits: snapLimits}, nil
 }

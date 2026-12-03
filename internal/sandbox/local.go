@@ -99,10 +99,12 @@ type localInstance struct {
 	prov      *LocalProvider
 }
 
-// compile-time: 本地后端完整实现工厂、孤儿自愈与工作区目录暴露契约。
+// compile-time: 本地后端完整实现工厂、孤儿自愈、快速/周期回收与工作区目录暴露契约。
 var (
 	_ SandboxProvider = (*LocalProvider)(nil)
 	_ Reconciler      = (*LocalProvider)(nil)
+	_ StaleReaper     = (*LocalProvider)(nil)
+	_ IdleReaper      = (*LocalProvider)(nil)
 	_ Instance        = (*localInstance)(nil)
 	_ WorkspaceAware  = (*localInstance)(nil)
 )

@@ -954,10 +954,46 @@ class Stage:
         if "buildexecd" in self.daemons:
             return
         # Production entry (cmd/buildexecd/AGENTS.md §5) takes trust-face config
-        # from CLI flags; -sandbox-root and -sandbox-template are mandatory.
+        # from CLI flags. -sandbox-root is mandatory for every backend; the
+        # backend-specific knobs (local: template source dir; kci: base URL,
+        # 0400 token file, pinned platform templates) are pre-checked here so an
+        # unprovisioned environment yields EnvNotProvisioned (exit 77), never a
+        # daemon that dies on a missing flag.
         bx = self.cfg.buildexecd
-        if not Path(bx.template_src).is_dir():
-            raise EnvNotProvisioned("buildexecd sandbox template directory missing", "SHIPMATE_BUILDEXECD_TEMPLATE_SRC")
+        backend = (bx.backend or "local").strip().lower()
+        if backend not in ("local", "kci"):
+            raise EnvNotProvisioned(
+                f"buildexecd unsupported sandbox backend {backend!r} (want local|kci)",
+                "SHIPMATE_BUILDEXECD_BACKEND")
+        if backend == "local":
+            if not Path(bx.template_src).is_dir():
+                raise EnvNotProvisioned("buildexecd sandbox template directory missing",
+                                        "SHIPMATE_BUILDEXECD_TEMPLATE_SRC")
+        else:
+            if not bx.kci_base_url.strip():
+                raise EnvNotProvisioned(
+                    "buildexecd kci backend requires the control-plane base URL",
+                    "SHIPMATE_KCI_BASE_URL")
+            token_path = Path(bx.kci_token_file)
+            if str(token_path) in ("", "."):
+                raise EnvNotProvisioned(
+                    "buildexecd kci backend requires a token file",
+                    "SHIPMATE_KCI_TOKEN_FILE")
+            if not token_path.is_file():
+                raise EnvNotProvisioned(
+                    f"buildexecd kci token file {token_path} missing",
+                    "SHIPMATE_KCI_TOKEN_FILE")
+            # Mirrors loadKCITokenFile on the daemon side: mode exactly 0400 and
+            # owned by the running user, otherwise startup is refused anyway.
+            st = token_path.stat()
+            if (st.st_mode & 0o777) != 0o400 or st.st_uid != os.getuid():
+                raise EnvNotProvisioned(
+                    f"buildexecd kci token file {token_path} must be 0400 owned by the current user",
+                    "SHIPMATE_KCI_TOKEN_FILE")
+            if not bx.kci_templates:
+                raise EnvNotProvisioned(
+                    "buildexecd kci templates not pinned (no -kci-template entries)",
+                    "SHIPMATE_KCI_TEMPLATE")
         for d in (bx.state_dir, bx.audit_dir, bx.sandbox_root):
             d.mkdir(parents=True, exist_ok=True)
         self._ensure_buildexecd_sessions_file()
@@ -968,10 +1004,20 @@ class Stage:
             "-state", str(bx.state_dir),
             "-audit", str(bx.audit_dir),
             "-preset", bx.preset,
-            "-sandbox-backend", "local",
+            "-sandbox-backend", backend,
             "-sandbox-root", str(bx.sandbox_root),
-            "-sandbox-template", f"{bx.template_name}={bx.template_src}",
         ]
+        if backend == "local":
+            args += ["-sandbox-template", f"{bx.template_name}={bx.template_src}"]
+        else:
+            args += [
+                "-kci-base-url", bx.kci_base_url,
+                "-kci-token-file", str(token_path),
+            ]
+            for entry in bx.kci_templates:
+                args += ["-kci-template", entry]
+            if bx.kci_prewarm > 0:
+                args += ["-kci-prewarm", str(bx.kci_prewarm)]
         if bx.postgres_ref:
             args += ["-postgres-ref", bx.postgres_ref]
         if bx.migrations_sha256:

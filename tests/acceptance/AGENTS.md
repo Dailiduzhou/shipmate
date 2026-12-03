@@ -32,6 +32,10 @@ python3 tests/acceptance/run.py --suite sec --case SEC08     # 单用例
   `SHIPMATE_DEPLOYER_LOCK` 必须指到 stage 目录内，否则宿主 fixture 不会写入；
 - 需要守护端二进制的用例会先 `go build ./cmd/<name>` 从仓库源码真实构建一次；
 - `broker` 探活走 TCP；`buildexecd` 探活和 HTTP 均走 `SHIPMATE_BUILDEXECD_SOCKET` 指向的 Unix socket，Bearer 凭据来自 `SHIPMATE_BUILDEXECD_SESSIONS` 或显式会话令牌。buildexecd 使用 `/v1/sandboxes`、`/v1/builds`，按 `job.status` 和内嵌 `result` 读取终态；SUT 已监听却返回错误线格式属于 FAIL，而非环境缺口；
+- **buildexecd 后端由 `SHIPMATE_BUILDEXECD_BACKEND` 选择**（`local` 默认 / `kci`，其它值 77 且不回落）。
+  `kci` 模式装配 `-kci-base-url`（`SHIPMATE_KCI_BASE_URL`）、`-kci-token-file`（`SHIPMATE_KCI_TOKEN_FILE`，预检 0400 且属主为当前用户）、
+  逐个 `-kci-template`（`SHIPMATE_KCI_TEMPLATE`，分号分隔多条，如 `default=<template-a>`）与 `-kci-prewarm`（`SHIPMATE_KCI_PREWARM`，>0 才传）；
+  缺任一 knob 即 `EnvNotProvisioned`（退出码 `77`），点名缺失变量；`-sandbox-root` 两种后端均必填；
 - `cases/` 内重复用例 ID 拒绝发现；执行顺序由 `CASE['order']`（缺省 1000）决定，再有状态副作用的用例（DATA01 expand）必须显式排在后；
 - `evidence` 套件把历史 run 的 `summary.json` 汇总到 `<out>/packs/<UTC>/summary.json`，并用 `harness/jcs.py` 复核发现的审计链；任一处不通过即退出 `1`；
 - 用例异常一律落 `traceback.txt` 证据并置 ERROR（禁止静默吞错）。

@@ -27,6 +27,11 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_list(name: str, sep: str = ";") -> tuple[str, ...]:
+    raw = os.environ.get(name, "")
+    return tuple(part.strip() for part in raw.split(sep) if part.strip())
+
+
 def _env_bool(name: str, default: bool = False) -> bool:
     v = os.environ.get(name)
     if v is None or v == "":
@@ -88,9 +93,14 @@ class BuildexecdConfig:
     session_token: str = ""               # Bearer token for the same session (>=16 chars)
     state_dir: Path = Path("")            # -state
     audit_dir: Path = Path("")            # -audit
-    sandbox_root: Path = Path("")         # -sandbox-root (required)
-    template_name: str = "default"        # -sandbox-template <name>=<src,...>
-    template_src: str = ""                # absolute host path backing the template
+    sandbox_root: Path = Path("")         # -sandbox-root (required in both backends)
+    template_name: str = "default"        # -sandbox-template <name>=<src,...> (local backend only)
+    template_src: str = ""                # absolute host path backing the template (local backend only)
+    backend: str = "local"                # -sandbox-backend (local|kci)
+    kci_base_url: str = ""                # -kci-base-url (kci backend)
+    kci_token_file: Path = Path("")       # -kci-token-file, mode 0400 owned by the daemon user (kci backend)
+    kci_templates: tuple[str, ...] = ()   # -kci-template entries, e.g. "default=<template-a>"; ';'-separated in SHIPMATE_KCI_TEMPLATE
+    kci_prewarm: int = 0                  # -kci-prewarm (0 = no prewarm pool)
     preset: str = "student-app"           # -preset (single wired preset in this build)
     postgres_ref: str = ""                # -postgres-ref (digest-pinned contract DB image)
     migrations_sha256: str = ""           # -migrations-sha256
@@ -239,6 +249,11 @@ class Config:
             template_name=_env("SHIPMATE_BUILDEXECD_TEMPLATE_NAME", "default"),
             template_src=_env("SHIPMATE_BUILDEXECD_TEMPLATE_SRC",
                               str(buildexecd_state / "sandbox-template")),
+            backend=_env("SHIPMATE_BUILDEXECD_BACKEND", "local"),
+            kci_base_url=_env("SHIPMATE_KCI_BASE_URL", ""),
+            kci_token_file=Path(_env("SHIPMATE_KCI_TOKEN_FILE", "")),
+            kci_templates=_env_list("SHIPMATE_KCI_TEMPLATE", ";"),
+            kci_prewarm=_env_int("SHIPMATE_KCI_PREWARM", 0),
             preset=_env("SHIPMATE_BUILDEXECD_PRESET", "student-app"),
             postgres_ref=_env("SHIPMATE_BUILDEXECD_POSTGRES_REF", ""),
             migrations_sha256=_env("SHIPMATE_BUILDEXECD_MIGRATIONS_SHA256", ""),
