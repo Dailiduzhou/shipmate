@@ -212,7 +212,23 @@ type WorkspaceAware interface {
 	WorkspaceDir() string
 }
 
+// RemoteMaterializer 表示实例接受守护端把宿主侧已清洗目录逐文件写入
+// （远端后端不暴露宿主工作区路径，不在沙箱内解包归档）。
+type RemoteMaterializer interface {
+	MaterializeFrom(ctx context.Context, srcDir string, limits ArchiveLimits) error
+}
+
 // Reconciler 由支持孤儿自愈的后端实现；守护进程启动与周期回收时必须调用。
 type Reconciler interface {
 	Reconcile(ctx context.Context) (ReapReport, error)
+}
+
+// StaleReaper 由支持按空闲阈值快速回收的后端实现（本地受控隔离后端）。
+type StaleReaper interface {
+	ReapStale(now time.Time, threshold time.Duration) (ReapReport, error)
+}
+
+// IdleReaper 由支持按实例 TTL 周期回收的后端实现（本地受控隔离后端）。
+type IdleReaper interface {
+	ReapIdle(now time.Time) (ReapReport, error)
 }

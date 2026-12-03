@@ -13,6 +13,9 @@ package main
 //
 //	POST   /v1/sandboxes?template=<name>   原始归档字节 → {"sandbox_id","session_id"}
 //	POST   /v1/sandboxes/{id}/exec         {"cmd":[...],"timeout_seconds":N} → 执行观测
+//	GET    /v1/sandboxes/{id}/file?path=<rel>  工作区普通文件原始字节
+//	PUT    /v1/sandboxes/{id}/file?path=<rel>  写入工作区普通文件 → {"sandbox_id"}
+//	POST   /v1/sandboxes/{id}/snapshot     冻结工作区并登记不可变快照
 //	DELETE /v1/sandboxes/{id}              销毁并核验运行态清零
 
 import (
@@ -26,6 +29,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Dailiduzhou/shipmate/internal/audit"
@@ -37,6 +41,8 @@ import (
 const (
 	actionSandboxCreate   = "sandbox.create"
 	actionSandboxExec     = "sandbox.exec"
+	actionSandboxRead     = "sandbox.read"
+	actionSandboxWrite    = "sandbox.write"
 	actionSandboxDestroy  = "sandbox.destroy"
 	actionSandboxSnapshot = "sandbox.snapshot"
 
@@ -75,6 +81,67 @@ func (f sandboxTemplateFlag) Set(value string) error {
 	return nil
 }
 
+// kciTemplateFlag 收集可重复的 `-kci-template name=allow1,allow2` 配置：
+// name 为对外暴露的模板名，值为允许下发 KCI 控制面的平台模板名。
+type kciTemplateFlag map[string][]string
+
+func (f kciTemplateFlag) String() string {
+	names := make([]string, 0, len(f))
+	for name := range f {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	parts := make([]string, 0, len(names))
+	for _, name := range names {
+		parts = append(parts, name+"="+strings.Join(f[name], ","))
+	}
+	return strings.Join(parts, ";")
+}
+
+func (f kciTemplateFlag) Set(value string) error {
+	name, allowed, ok := strings.Cut(value, "=")
+	if !ok || name == "" || allowed == "" {
+		return errors.New("kci template must be name=allow1,allow2")
+	}
+	values := strings.Split(allowed, ",")
+	for _, v := range values {
+		if v == "" {
+			return errors.New("kci template allowed values must be non-empty")
+		}
+	}
+	f[name] = values
+	return nil
+}
+
+// kciTemplate 返回该暴露模板名对应的平台模板名（即发给 KCI 控制面的 template）。
+func (c sandboxConfig) kciTemplate(name string) (string, bool) {
+	values, ok := c.KCITemplates[name]
+	if !ok || len(values) == 0 {
+		return "", false
+	}
+	return values[0], true
+}
+
+// kciAllowlist 返回全部暴露模板的平台模板名并集（KCIConfig.TemplateAllowlist）。
+func (c sandboxConfig) kciAllowlist() []string {
+	names := make([]string, 0, len(c.KCITemplates))
+	for name := range c.KCITemplates {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var allow []string
+	seen := map[string]bool{}
+	for _, name := range names {
+		for _, v := range c.KCITemplates[name] {
+			if !seen[v] {
+				seen[v] = true
+				allow = append(allow, v)
+			}
+		}
+	}
+	return allow
+}
+
 // sandboxConfig 为隔离工作区控制面配置（信任面字段无默认值）。
 type sandboxConfig struct {
 	Backend                string
@@ -85,6 +152,10 @@ type sandboxConfig struct {
 	Budget                 sandbox.ExecBudget
 	EgressAllowHosts       []string
 	EgressMaxResponseBytes int64
+	KCIBaseURL             string
+	KCITokenFile           string
+	KCITemplates           kciTemplateFlag
+	KCIPrewarm             int
 }
 
 // fillDefaults 只补工程常量；模板与根目录由部署方显式给出。
@@ -104,11 +175,17 @@ func (c *sandboxConfig) fillDefaults() {
 }
 
 func (c sandboxConfig) validate() error {
-	if c.Backend != "local" {
-		// KCI 后端由受信调度器在同一 SandboxProvider 接缝上注入；本构建只
-		// 装配本地受控隔离后端，绝不静默降级为其它实现。
-		return errors.New("sandbox backend " + c.Backend + " not wired in this build (supported: local)")
+	switch c.Backend {
+	case "local":
+		return c.validateLocal()
+	case "kci":
+		return c.validateKCI()
+	default:
+		return errors.New("sandbox backend " + c.Backend + " not supported (supported: local, kci)")
 	}
+}
+
+func (c sandboxConfig) validateLocal() error {
 	if c.RootDir == "" {
 		return errors.New("sandbox root dir is required")
 	}
@@ -128,19 +205,65 @@ func (c sandboxConfig) validate() error {
 	return nil
 }
 
+func (c sandboxConfig) validateKCI() error {
+	// RootDir 是远程物化临时目录基座；模板值是平台模板名而非宿主路径。
+	if c.RootDir == "" {
+		return errors.New("sandbox root dir is required")
+	}
+	if c.KCIBaseURL == "" {
+		return errors.New("sandbox backend kci requires -kci-base-url")
+	}
+	if c.KCITokenFile == "" {
+		return errors.New("sandbox backend kci requires -kci-token-file")
+	}
+	if len(c.KCITemplates) == 0 {
+		return errors.New("sandbox backend kci requires at least one -kci-template name=allow1,allow2")
+	}
+	return nil
+}
+
+// loadKCITokenFile 从 0400、属主为运行用户的文件读取 KCI API token：
+// token 值只经文件进入进程内存，绝不经过 argv、日志或审计。
+func loadKCITokenFile(path string) (string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	if perm := info.Mode().Perm(); perm != 0o400 {
+		return "", fmt.Errorf("kci token file %s mode %04o, want 0400", path, perm)
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Getuid() {
+		return "", fmt.Errorf("kci token file %s must be owned by the buildexecd user", path)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	token := strings.TrimSpace(string(raw))
+	if token == "" {
+		return "", fmt.Errorf("kci token file %s is empty", path)
+	}
+	return token, nil
+}
+
 // sandboxPlane 是隔离工作区控制面的装配体。
 //
-// backend 在本构建固定为 local：prov 具体类型为 *sandbox.LocalProvider，
-// 绝不静默降级为其它实现；KCI 后端由受信调度器在同一 SandboxProvider 接缝注入。
+// 后端经 SandboxProvider 接口装配（local / kci）；ReapStale / ReapIdle 为
+// 可选能力：KCI 侧回收由平台 TTL 负责，缺失时容量拒绝直接落 503、周期
+// 空闲回收跳过，绝不静默降级为其它实现。
 type sandboxPlane struct {
 	cfg    sandboxConfig
-	prov   *sandbox.LocalProvider
+	prov   sandbox.SandboxProvider
+	rec    sandbox.Reconciler
+	stale  sandbox.StaleReaper
+	idle   sandbox.IdleReaper
 	limits sandbox.ArchiveLimits
 	ledger *audit.Ledger
 	tokens map[string]string
 
-	mu    sync.Mutex
-	owner map[string]string // sandbox_id → session_id
+	mu        sync.Mutex
+	owner     map[string]string           // sandbox_id → session_id
+	instances map[string]sandbox.Instance // sandbox_id → 在册实例
 }
 
 func newSandboxPlane(cfg sandboxConfig, store *sandbox.SnapshotStore,
@@ -152,9 +275,28 @@ func newSandboxPlane(cfg sandboxConfig, store *sandbox.SnapshotStore,
 	if err := os.MkdirAll(cfg.RootDir, 0o700); err != nil {
 		return nil, err
 	}
+	p := &sandboxPlane{
+		cfg: cfg, ledger: ledger, tokens: tokens,
+		owner: map[string]string{}, instances: map[string]sandbox.Instance{},
+	}
+	switch cfg.Backend {
+	case "local":
+		if err := p.initLocal(store); err != nil {
+			return nil, err
+		}
+	case "kci":
+		if err := p.initKCI(store); err != nil {
+			return nil, err
+		}
+	}
+	return p, nil
+}
+
+func (p *sandboxPlane) initLocal(store *sandbox.SnapshotStore) error {
+	cfg := p.cfg
 	childBin, err := prepareChildBinary(cfg.RootDir)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	provCfg := sandbox.DefaultLocalProviderConfig(cfg.RootDir)
 	provCfg.Templates = map[string][]string(cfg.Templates)
@@ -167,18 +309,53 @@ func newSandboxPlane(cfg sandboxConfig, store *sandbox.SnapshotStore,
 			MaxResponseBytes: cfg.EgressMaxResponseBytes,
 		})
 		if err != nil {
-			return nil, err
+			return err
 		}
 		provCfg.EgressHandler = egressHandler
 	}
 	prov, err := sandbox.NewLocalProvider(provCfg, store)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	return &sandboxPlane{
-		cfg: cfg, prov: prov, limits: provCfg.SnapshotLimits,
-		ledger: ledger, tokens: tokens, owner: map[string]string{},
-	}, nil
+	p.prov, p.rec, p.stale, p.idle = prov, prov, prov, prov
+	p.limits = provCfg.SnapshotLimits
+	return nil
+}
+
+func (p *sandboxPlane) initKCI(store *sandbox.SnapshotStore) error {
+	cfg := p.cfg
+	token, err := loadKCITokenFile(cfg.KCITokenFile)
+	if err != nil {
+		return err
+	}
+	limits := sandbox.DefaultArchiveLimits()
+	prov, err := sandbox.NewKCIProvider(sandbox.KCIConfig{
+		BaseURL:           cfg.KCIBaseURL,
+		APIToken:          token,
+		TemplateAllowlist: cfg.kciAllowlist(),
+		MaxFileBytes:      limits.MaxFileBytes,
+		ExecTimeoutMax:    cfg.Budget.WallClock,
+	}, store)
+	if err != nil {
+		return err
+	}
+	p.prov, p.rec, p.limits = prov, prov, limits
+	if cfg.KCIPrewarm > 0 {
+		name := "default"
+		if _, ok := cfg.KCITemplates[name]; !ok {
+			keys := make([]string, 0, len(cfg.KCITemplates))
+			for k := range cfg.KCITemplates {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			name = keys[0]
+		}
+		template, _ := cfg.kciTemplate(name)
+		if err := prov.Prewarm(context.Background(), cfg.KCIPrewarm, template, "buildexecd-prewarm"); err != nil {
+			return fmt.Errorf("kci prewarm: %w", err)
+		}
+	}
+	return nil
 }
 
 // prepareChildBinary 在 state 根目录落一份不含文件能力 xattr 的自身副本，供
@@ -217,6 +394,8 @@ func prepareChildBinary(rootDir string) (string, error) {
 func (p *sandboxPlane) routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/sandboxes", p.handleCreate)
 	mux.HandleFunc("POST /v1/sandboxes/{id}/exec", p.handleExec)
+	mux.HandleFunc("GET /v1/sandboxes/{id}/file", p.handleReadFile)
+	mux.HandleFunc("PUT /v1/sandboxes/{id}/file", p.handleWriteFile)
 	mux.HandleFunc("POST /v1/sandboxes/{id}/snapshot", p.handleSnapshot)
 	mux.HandleFunc("DELETE /v1/sandboxes/{id}", p.handleDestroy)
 }
@@ -284,6 +463,15 @@ func (p *sandboxPlane) handleCreate(w http.ResponseWriter, r *http.Request) {
 	if template == "" {
 		template = defaultSandboxTemplate
 	}
+	if p.cfg.Backend == "kci" {
+		resolved, ok := p.cfg.kciTemplate(template)
+		if !ok {
+			p.reject(w, sessionID, actionSandboxCreate,
+				fmt.Errorf("%w: template %q not allowlisted", sandbox.ErrInvalidSpec, template))
+			return
+		}
+		template = resolved
+	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxSnapshotBytes+1))
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"code": schema.ErrCodeSchemaStrict})
@@ -306,35 +494,40 @@ func (p *sandboxPlane) handleCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	inst, err := p.prov.Create(r.Context(), sandbox.SandboxSpec{
-		SessionID: sessionID, Template: template,
-	})
-	if errors.Is(err, sandbox.ErrQueueFull) {
+	// TTL 随 spec 下发远端：KCI 平台按该窗口回收实例。
+	spec := sandbox.SandboxSpec{SessionID: sessionID, Template: template, TTL: p.cfg.DefaultTTL}
+	inst, err := p.prov.Create(r.Context(), spec)
+	if errors.Is(err, sandbox.ErrQueueFull) && p.stale != nil {
 		// 容量满：先回收超阈值空闲实例（正常退出/异常退出/用例中断遗留），
-		// 再重试一次；仍满才返回 503 ERR_SANDBOX_CAPACITY。
-		_, _ = p.prov.ReapStale(time.Now(), 10*time.Minute)
-		inst, err = p.prov.Create(r.Context(), sandbox.SandboxSpec{
-			SessionID: sessionID, Template: template,
-		})
+		// 再重试一次；后端无 StaleReaper 时不重试，直接落 503 ERR_SANDBOX_CAPACITY。
+		rep, _ := p.stale.ReapStale(time.Now(), 10*time.Minute)
+		p.forget(rep.DestroyedInstanceIDs)
+		inst, err = p.prov.Create(r.Context(), spec)
 	}
 	if err != nil {
 		p.reject(w, sessionID, actionSandboxCreate, err)
 		return
 	}
 	p.bind(inst.ID(), sessionID)
-	ws, ok := inst.(sandbox.WorkspaceAware)
-	if !ok {
-		// 远端后端（如 KCI）不暴露宿主工作区路径，无法把已校验归档物化进
-		// 新实例；按后端隔离能力不可用拒绝（503），绝不静默放行空工作区。
-		_, _ = p.prov.Destroy(context.WithoutCancel(r.Context()), inst.ID())
-		p.unbind(inst.ID())
+	p.track(inst)
+	if ws, ok := inst.(sandbox.WorkspaceAware); ok {
+		if _, err := sandbox.ExtractSanitizedInto(ws.WorkspaceDir(), archive, p.limits); err != nil {
+			p.teardown(r.Context(), inst.ID())
+			p.reject(w, sessionID, actionSandboxCreate, err)
+			return
+		}
+	} else if rm, ok := inst.(sandbox.RemoteMaterializer); ok {
+		if err := p.materializeRemote(r.Context(), rm, archive); err != nil {
+			// 不留半成品实例：任一失败必须销毁实例并清空 owner/instances 登记。
+			p.teardown(r.Context(), inst.ID())
+			p.reject(w, sessionID, actionSandboxCreate, err)
+			return
+		}
+	} else {
+		// 远端后端（如 KCI）不暴露宿主工作区路径，也无法逐文件接收已校验归档；
+		// 按后端隔离能力不可用拒绝（503），绝不静默放行空工作区。
+		p.teardown(r.Context(), inst.ID())
 		p.reject(w, sessionID, actionSandboxCreate, sandbox.ErrUnsupportedPlatform)
-		return
-	}
-	if _, err := sandbox.ExtractSanitizedInto(ws.WorkspaceDir(), archive, p.limits); err != nil {
-		_, _ = p.prov.Destroy(context.WithoutCancel(r.Context()), inst.ID())
-		p.unbind(inst.ID())
-		p.reject(w, sessionID, actionSandboxCreate, err)
 		return
 	}
 	if _, aerr := p.ledger.AppendResult("buildexecd", sessionID, actionSandboxCreate, nil); aerr != nil {
@@ -344,6 +537,117 @@ func (p *sandboxPlane) handleCreate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]string{
 		"sandbox_id": inst.ID(), "session_id": sessionID,
 	})
+}
+
+// materializeRemote 把请求体归档在宿主侧清洗落地到 0700 临时目录后逐文件
+// 上传远端实例（不在沙箱内解包归档）。宿主侧安全断言先于第一次上传：出现
+// 路径逃逸 / symlink 或特殊文件 / .git 元数据任一即拒绝（SkippedAgg 不受
+// 明细截断影响）；预算类剔除（oversize-file 等）沿用本地后端的跳过语义，
+// 上传期预算超限由 MaterializeFrom 返回 ErrFileTooLarge。
+func (p *sandboxPlane) materializeRemote(ctx context.Context, rm sandbox.RemoteMaterializer, archive string) error {
+	tmpDir, err := os.MkdirTemp(p.cfg.RootDir, "materialize-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmpDir)
+	stats, err := sandbox.ExtractSanitizedInto(tmpDir, archive, p.limits)
+	if err != nil {
+		return err
+	}
+	for _, reason := range []string{"path-escape", "symlink-or-special", "vcs-internal"} {
+		if stats.SkippedAgg[reason] > 0 {
+			return fmt.Errorf("%w: archive contains forbidden entries (%s)", sandbox.ErrInvalidSpec, reason)
+		}
+	}
+	return rm.MaterializeFrom(ctx, tmpDir, p.limits)
+}
+
+// handleReadFile 读取实例工作区内的普通文件（原始字节，不进入 JSON 包装）。
+func (p *sandboxPlane) handleReadFile(w http.ResponseWriter, r *http.Request) {
+	sessionID, ok, status := p.session(r)
+	if !ok {
+		writeJSON(w, status, map[string]string{"code": "ERR_AUTH_INVALID"})
+		return
+	}
+	id := r.PathValue("id")
+	if !p.ownedBy(id, sessionID) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"code": "ERR_AUTH_INVALID"})
+		return
+	}
+	clean, err := sandbox.ValidateRelPath(r.URL.Query().Get("path"))
+	if err != nil {
+		p.reject(w, sessionID, actionSandboxRead, err)
+		return
+	}
+	if _, aerr := p.ledger.AppendIntent("buildexecd", sessionID, actionSandboxRead, nil); aerr != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": audit.ErrCodeAuditUnavailable})
+		return
+	}
+	inst, serr := p.instance(id)
+	if serr != nil {
+		p.reject(w, sessionID, actionSandboxRead, serr)
+		return
+	}
+	data, rerr := inst.ReadFile(r.Context(), clean)
+	if rerr != nil {
+		p.reject(w, sessionID, actionSandboxRead, rerr)
+		return
+	}
+	if _, aerr := p.ledger.AppendResult("buildexecd", sessionID, actionSandboxRead, nil); aerr != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": audit.ErrCodeAuditUnavailable})
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+// handleWriteFile 原子写入实例工作区普通文件；请求体上限为 ArchiveLimits.MaxFileBytes。
+func (p *sandboxPlane) handleWriteFile(w http.ResponseWriter, r *http.Request) {
+	sessionID, ok, status := p.session(r)
+	if !ok {
+		writeJSON(w, status, map[string]string{"code": "ERR_AUTH_INVALID"})
+		return
+	}
+	id := r.PathValue("id")
+	if !p.ownedBy(id, sessionID) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"code": "ERR_AUTH_INVALID"})
+		return
+	}
+	clean, err := sandbox.ValidateRelPath(r.URL.Query().Get("path"))
+	if err != nil {
+		p.reject(w, sessionID, actionSandboxWrite, err)
+		return
+	}
+	raw, rerr := io.ReadAll(io.LimitReader(r.Body, p.limits.MaxFileBytes+1))
+	if rerr != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"code": schema.ErrCodeSchemaStrict})
+		return
+	}
+	if int64(len(raw)) > p.limits.MaxFileBytes {
+		p.reject(w, sessionID, actionSandboxWrite,
+			fmt.Errorf("%w: write of %d bytes", sandbox.ErrFileTooLarge, len(raw)))
+		return
+	}
+	if _, aerr := p.ledger.AppendIntent("buildexecd", sessionID, actionSandboxWrite, nil); aerr != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": audit.ErrCodeAuditUnavailable})
+		return
+	}
+	inst, serr := p.instance(id)
+	if serr != nil {
+		p.reject(w, sessionID, actionSandboxWrite, serr)
+		return
+	}
+	if werr := inst.WriteFile(r.Context(), clean, raw); werr != nil {
+		p.reject(w, sessionID, actionSandboxWrite, werr)
+		return
+	}
+	if _, aerr := p.ledger.AppendResult("buildexecd", sessionID, actionSandboxWrite, nil); aerr != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": audit.ErrCodeAuditUnavailable})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"sandbox_id": id})
 }
 
 // handleExec 在实例隔离区内以固定 argv 执行命令（本地后端不做任何宿主 shell 拼接）。
@@ -464,6 +768,7 @@ func (p *sandboxPlane) handleDestroy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.unbind(id)
+	p.untrack(id)
 	if _, aerr := p.ledger.AppendResult("buildexecd", sessionID, actionSandboxDestroy, nil); aerr != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": audit.ErrCodeAuditUnavailable})
 		return
@@ -475,13 +780,40 @@ func (p *sandboxPlane) handleDestroy(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (p *sandboxPlane) instance(id string) (sandbox.Instance, error) {
-	return p.prov.Instance(id)
+// track / untrack 维护平面自持实例注册表：KCI 后端不提供按 id 查实例，
+// exec / snapshot 只能落在本地登记过的实例上。
+func (p *sandboxPlane) track(inst sandbox.Instance) {
+	p.mu.Lock()
+	p.instances[inst.ID()] = inst
+	p.mu.Unlock()
 }
 
-// reconcile 回收异常中断遗留的孤儿实例目录，并同步实例归属表。
+func (p *sandboxPlane) untrack(id string) {
+	p.mu.Lock()
+	delete(p.instances, id)
+	p.mu.Unlock()
+}
+
+// teardown 销毁拒绝路径上已创建的实例并清空平面登记（不留半成品实例）。
+func (p *sandboxPlane) teardown(ctx context.Context, id string) {
+	_, _ = p.prov.Destroy(context.WithoutCancel(ctx), id)
+	p.unbind(id)
+	p.untrack(id)
+}
+
+func (p *sandboxPlane) instance(id string) (sandbox.Instance, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	inst, ok := p.instances[id]
+	if !ok {
+		return nil, fmt.Errorf("%w: instance %s", sandbox.ErrNotFound, id)
+	}
+	return inst, nil
+}
+
+// reconcile 回收异常中断遗留的孤儿实例目录，并同步实例归属与登记表。
 func (p *sandboxPlane) reconcile(ctx context.Context) (sandbox.ReapReport, error) {
-	rep, err := p.prov.Reconcile(ctx)
+	rep, err := p.rec.Reconcile(ctx)
 	if err != nil {
 		return rep, err
 	}
@@ -489,9 +821,13 @@ func (p *sandboxPlane) reconcile(ctx context.Context) (sandbox.ReapReport, error
 	return rep, nil
 }
 
-// reapIdle 回收空闲超过 TTL 的实例，并同步实例归属表。
+// reapIdle 回收空闲超过 TTL 的实例，并同步实例归属与登记表；后端无
+// IdleReaper 时返回空报告（回收由平台 TTL 负责，调用方跳过）。
 func (p *sandboxPlane) reapIdle(now time.Time) (sandbox.ReapReport, error) {
-	rep, err := p.prov.ReapIdle(now)
+	if p.idle == nil {
+		return sandbox.ReapReport{}, nil
+	}
+	rep, err := p.idle.ReapIdle(now)
 	if err != nil {
 		return rep, err
 	}
@@ -506,6 +842,7 @@ func (p *sandboxPlane) forget(ids []string) {
 	p.mu.Lock()
 	for _, id := range ids {
 		delete(p.owner, id)
+		delete(p.instances, id)
 	}
 	p.mu.Unlock()
 }
@@ -520,6 +857,8 @@ func (p *sandboxPlane) reject(w http.ResponseWriter, sessionID, action string, e
 		code, label = http.StatusForbidden, "ERR_AUTH_INVALID"
 	case errors.Is(err, sandbox.ErrNotFound):
 		code, label = http.StatusNotFound, "ERR_SANDBOX_NOT_FOUND"
+	case errors.Is(err, sandbox.ErrFileTooLarge):
+		code, label = http.StatusRequestEntityTooLarge, "ERR_SANDBOX_FILE_TOO_LARGE"
 	case errors.Is(err, sandbox.ErrInvalidSpec), errors.Is(err, sandbox.ErrRelPathEscape):
 		code, label = http.StatusBadRequest, schema.ErrCodeSchemaStrict
 	case errors.Is(err, sandbox.ErrUnsupportedPlatform), errors.Is(err, sandbox.ErrIsolationSetup):
