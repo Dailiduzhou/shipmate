@@ -163,7 +163,9 @@ func (c *KCIClient) Exec(ctx context.Context, id string, argv []string, budget E
 	}
 	resp, err := DecodeStrict[kciExecResp](bytes.NewReader(raw), 8<<20, "kci.exec")
 	if err != nil {
-		return ExecResult{}, err
+		// 超限/畸形 exec 响应属于数据面损坏：同时保留 ErrSnapshotCorrupt
+		// 与 DecodeStrict 自带的 ErrSchemaStrict 两条 errors.Is 链。
+		return ExecResult{}, fmt.Errorf("%w: %w", ErrSnapshotCorrupt, err)
 	}
 	out, derr := base64.StdEncoding.DecodeString(resp.StdoutB64)
 	if derr != nil {
@@ -319,9 +321,18 @@ func (c *KCIClient) postJSON(ctx context.Context, path string, payload []byte) (
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		return nil, fmt.Errorf("kci %s: http %d %s", path, resp.StatusCode, sanitizeLine(string(raw)))
+		return nil, fmt.Errorf("kci %s: http %d %s", path, resp.StatusCode, c.sanitizeErrBody(string(raw)))
 	}
 	return raw, nil
+}
+
+// sanitizeErrBody 先字面量打码 API token 再走行清洗：控制面 5xx 响应体可能
+// 回显 Authorization 头，token 绝不进入返回错误文本。
+func (c *KCIClient) sanitizeErrBody(s string) string {
+	if c.cfg.APIToken != "" {
+		s = strings.ReplaceAll(s, c.cfg.APIToken, "[REDACTED]")
+	}
+	return sanitizeLine(s)
 }
 
 func drainClose(rc io.ReadCloser) {
