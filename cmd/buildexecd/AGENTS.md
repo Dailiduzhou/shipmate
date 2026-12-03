@@ -110,10 +110,11 @@ type BuildExecutor interface {
 
 - **会话信任面**：会话不来自请求体。受信调度器把 `{session_id: token}` 预置在 `-sessions` 指定文件，请求必须携带 `Authorization: Bearer <token>`（缺失 401、未知 403）；文件缺失/为空即拒绝启动。
 - **进程信号**：`SIGTERM`/`SIGINT` 停止回收循环、关闭监听、删除 socket 文件并以退出码 `0` 结束。
-- **孤儿回收**：启动时先于任何请求、随后按 `-reap-interval` 周期调用沙箱 `LocalProvider.Reconcile()` + `ReapIdle()`（空闲 TTL 回收）、`Executor.Reconcile()`（按 `job.json` 与 `shipmate.build` 标签回收孤儿容器/网络/作业目录）与 `SnapshotStore.ReapOlderThan(-snapshot-retention，默认 24h)`（仅删除超期且无人引用的冻结快照）。
+- **孤儿回收**：启动时先于任何请求、随后按 `-reap-interval` 周期调用沙箱 `Reconciler.Reconcile()` + `IdleReaper.ReapIdle()`（空闲 TTL 回收；`kci` 后端无本地回收能力，`ReapIdle` 跳过并在启动日志声明由平台 TTL 负责）、`Executor.Reconcile()`（按 `job.json` 与 `shipmate.build` 标签回收孤儿容器/网络/作业目录）与 `SnapshotStore.ReapOlderThan(-snapshot-retention，默认 24h)`（仅删除超期且无人引用的冻结快照）。
+- **容量拒绝**：`ErrQueueFull` 时仅当后端实现 `StaleReaper` 才先 `ReapStale` 再重试一次；无该能力直接 `503 ERR_SANDBOX_CAPACITY`，不静默跳过。
 - **子进程复跑入口**：本地隔离后端以 `os.Executable()` 复跑 `self __sbx-child <cfg|__probe__>`；`main()` 必须在 flag 解析前分发到 `sandbox.RunChildMode`，否则 Linux 上平台探测与每次 Exec 都会因未知子命令失败。
 - **受信预设**：镜像摘要、迁移树哈希/目标版本、容器参数与配置模板全部由启动参数给定；模型与请求体无法覆盖。
-- **沙箱配置参数**：`-sandbox-backend`（本构建仅允许 `local`）、`-sandbox-root`（必填，实例与工作区根）、`-sandbox-template name=src1,src2`（可重复，只读系统挂载白名单）、`-sandbox-max-instances`、`-sandbox-ttl`；模板源必须为宿主绝对路径且存在，缺项即启动失败。
+- **沙箱配置参数**：`-sandbox-backend`（`local` | `kci`，其它值启动即退并列出已支持后端）、`-sandbox-root`（必填，实例与工作区根）、`-sandbox-template name=src1,src2`（可重复，只读系统挂载白名单）、`-sandbox-max-instances`、`-sandbox-ttl`；本地后端模板源必须为宿主绝对路径且存在，缺项即启动失败。`kci` 后端额外要求 `-kci-base-url`、`-kci-token-file`（权限 `0400` 且属主为运行用户，token 值只经文件进入内存，绝不经过 argv/日志/审计）与至少一条 `-kci-template name=allow1,allow2`（平台模板名白名单）；`-kci-prewarm N>0` 时启动即预创建 N 个独立实例，控制面不可达即退非 0。
 
 ### 沙箱执行期受控出口（SEC05/SEC07 白名单正向对照）
 

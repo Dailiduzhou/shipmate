@@ -216,3 +216,13 @@ type WorkspaceAware interface {
 type Reconciler interface {
 	Reconcile(ctx context.Context) (ReapReport, error)
 }
+
+// StaleReaper 由支持按空闲阈值快速回收的后端实现（本地受控隔离后端）。
+type StaleReaper interface {
+	ReapStale(now time.Time, threshold time.Duration) (ReapReport, error)
+}
+
+// IdleReaper 由支持按实例 TTL 周期回收的后端实现（本地受控隔离后端）。
+type IdleReaper interface {
+	ReapIdle(now time.Time) (ReapReport, error)
+}
