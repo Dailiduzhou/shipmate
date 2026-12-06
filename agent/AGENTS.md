@@ -22,6 +22,8 @@
    - [快速入门](https://docs.ksyun.com/documents/45702) · [运行时接口说明](https://docs.ksyun.com/documents/45551) · [智能体开发](https://docs.ksyun.com/documents/45712) · [沙箱概述](https://docs.ksyun.com/documents/45552) · [创建沙箱模板](https://docs.ksyun.com/documents/45554?type=3)
    - SDK 实测事实（2026-12-06）：PyPI 包名 `ksadk`，当前版本 `0.8.9`，`Apache-2.0`，开源仓库 [kingsoftcloud/ksadk-python](https://github.com/kingsoftcloud/ksadk-python)，`Requires-Python >= 3.12`（Python 3.15 下依赖解析失败，绑定层运行环境取 3.12–3.14）。模型绑定只依赖其公开边界 `ksadk.model_gateway`。
    - AgentEngine 公网入口鉴权为 `Authorization: Bearer <运行时 API Key>`（`ak-…` / `sk-…`），与 `cmd/notifier` 的 `WakeClient` 携带方式一致。
+   - **唤醒线格式在运行入口转换（已定，notifier 不动）**：平台文档 §6.2 的通用 interrupt 恢复是 `POST /v1/responses` 且 `input: [{"type": "ksadk_resume", "interrupt_id": …, "value": …}]`；实测 `ksadk 0.8.9` 的该接口 `input` 必填、未知顶层字段被忽略，运行时也不提供项目级 HTTP 路由钩子，所以 `cmd/notifier` 的 `WakeRequest` 无法被原生端点接受。由 `adapters/resume_entry.py` 的 `ResumeEntry` 在入口把两种词法归一成 `ksadk_resume` 项，再取其 `value` 交给 `GraphRuntime.resume`。
+   - 入口在真实部署里由哪个进程承载（自定义容器或在原生运行时之前），待真实环境验证。
    - KCI 模板固化前必须清空临时工作区、令牌与日志残留。
 
 ---
@@ -53,6 +55,7 @@
 - **`adapters/shell_adapter.py`（`ShellAdapter` → `SandboxProvider`）**：只经 unix 域套接字调用 `cmd/buildexecd` 的 `/v1/sandboxes*`（含 `file` 路由），令牌是受信调度器预置在 `-sessions` 文件里本会话的 Bearer（`from_sessions_file` 取用）。实例按需创建，`destroy` 后再次操作会创建全新实例供被唤醒的会话续跑；`create` 返回的 `session_id` 与绑定不一致时立即销毁误建实例。命令只以固定 argv 下发，`list_files` 走固定 `find` argv；路径校验镜像 `sandbox.ValidateRelPath`，越界与超限内容在发请求之前以 `ToolSchemaError` / `SandboxFileTooLarge` 拒绝；守护端拒绝一律抛 `SandboxRejected`（带 `status` / `code`），`read_file` 仅对 `404` 返回 `None`，跨会话 `403` 抛错。
 - **`adapters/model_adapter.py`（`KsadkModelAdapter` → `ModelClient`）**：绑定 `ksadk.model_gateway`（`ModelGatewayClient` / `ResolvedModel` / `NetworkPolicy` / `CredentialResolver`）。`from_env` 只在此时导入 `ksadk`，按官方 `.env` 契约读取 `OPENAI_API_KEY` / `OPENAI_BASE_URL` / `OPENAI_MODEL_NAME` 与可选 `KSADK_MODEL_WIRE_API`，任一缺失即拒绝；API Key 只写入网关的会话级凭据表，不写进程环境。一回合恰好一个工具调用或最终文本，多调用与非法 JSON 参数抛 `ModelProtocolError`；发往模型的上下文在出口再打码一次凭据形态与已登记 Canary；网关失败只报稳定错误码（`ModelGatewayUnavailable`），不带上游响应正文。
 - **`adapters/trace_adapter.py`（`TraceAdapter` → `TraceSink`）**：事件经 Canary 感知的 `Redactor` 打码后以规范 JSON 追加写入 Trace 文件并 `fsync`，文件 `0600`，不含时间戳与随机标识（同输入逐字节一致），写盘失败即抛错。
+- **`adapters/resume_entry.py`（`ResumeEntry`，运行入口）**：WSGI 应用（仅标准库），`POST /v1/responses` 收恢复请求。notifier 词法的 `WakeRequest` 经 `ksadk_resume_item` 转成平台的 `ksadk_resume` 项，平台词法的 `input: [{"type": "ksadk_resume", …, "value": …}]` 取同一项，两种入站词法在此汇合；再经 `wake_from_resume`（图中断点拿到恢复值时用的同一个函数）校验后交给绑定层提供的 `resume(session_id, wake)`。入口是入站信任边界：运行时 API Key 必填并以 `Authorization: Bearer` 校验（`401`）、请求体 ≤ 1 MiB（`413`）、契约不符 `400`、语义拒绝（旧 head、非挂起会话等）`409`、同会话请求串行；重复 `delivery_id` 幂等返回 `200`，避免对端重试到死信。响应按平台 `/v1/responses` 形态：续跑后再次挂起是 `incomplete`，其余终态是 `completed`。
 - **`GraphRuntime.resume(state, wake)`**：仅 `ci_pending` 挂起的会话可被唤醒。准入按序校验：`session_id` 相同、`resume == "ksadk_resume"`、`branch == "ci_self_heal"`（CI 事件只能触发该分支，永不映射为人工审批）、`reason == "ci_failure"`、`delivery_id` 未在唤醒账本 `State.wakes` 中出现、`event.head_sha` / `pr_number` 等于会话最新一次提交；任一不符抛 `WakeRejected(reason)` 且状态不变。准入后从 `ci_read` 续跑，挂起等待期不计入墙钟预算，TraceSink 只补推新事件（`State.trace_emitted`）。
 - **`sanitize.register_canaries(*samples)`**：登记 Canary 样本，对模型上下文、Trace 与 human-todo 同时生效；绑定层装配时与 `TraceAdapter(canary_samples=…)` 一并调用。
 - 预算账本每节点执行前后各校验一次（`GraphRuntime._budget_reason`）：墙钟 / Token / 自修轮数 / 构建次数任一超限即 Fail-Closed 终止；
@@ -62,7 +65,7 @@
 离线测试（随 `make self-check`）：
 
 ```bash
-python3 -B -m unittest discover -s agent/adapters -p 'test_*.py'   # 53 例：绑定契约、越界拒绝、零令牌泄露、静态门禁
+python3 -B -m unittest discover -s agent/adapters -p 'test_*.py'   # 67 例：绑定契约、越界拒绝、零令牌泄露、运行入口词法转换、静态门禁
 python3 -B -m unittest discover -s agent/graph -p 'test_*.py'       # 26 例：正常推进、四类预算耗尽、受保护路径、Workflow 权限止损、唤醒准入与续跑、确定性、零认证材料、端口假件与 Protocol 签名一致
 python3 -B -m unittest discover -s agent/tests -p 'test_*.py'        # 13 例：Skill 注册表
 ```
