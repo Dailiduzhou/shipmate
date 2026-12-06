@@ -6,16 +6,21 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import unittest
 
 from agent.adapters.ports import (
+    BrokerClient,
+    BuildExecutor,
     BuildOutcome,
     CiStatus,
     ExecResult,
+    ModelClient,
     ModelTurn,
     PolicyProtectedPath,
     ProposalSubmitResult,
+    SandboxProvider,
     ToolCall,
 )
 from agent.graph import (
@@ -67,15 +72,15 @@ class FakeModel:
 
 class FakeSandbox:
     def __init__(self, snapshot_id="snap-0001"):
-        self.files: dict[str, bytes] = {}
+        self.files: dict[str, str] = {}
         self.snapshot_id = snapshot_id
         self.snapshots = 0
         self.destroyed = False
-        self.executed: list[str] = []
+        self.executed: list[list[str]] = []
 
-    def exec_command(self, command, timeout_s):
-        self.executed.append(command)
-        return ExecResult(exit_code=0, output="", truncated=False)
+    def exec_command(self, argv, timeout_s, max_output_bytes):
+        self.executed.append(list(argv))
+        return ExecResult(exit_code=0, stdout="", truncated=False)
 
     def read_file(self, rel_path):
         return self.files.get(rel_path)
@@ -83,8 +88,8 @@ class FakeSandbox:
     def write_file(self, rel_path, content):
         self.files[rel_path] = content
 
-    def list_files(self, rel_dir="."):
-        return tuple(sorted(self.files))
+    def list_files(self, rel_path="."):
+        return sorted(self.files)
 
     def export_snapshot(self):
         self.snapshots += 1
@@ -437,6 +442,30 @@ class HumanTodoFileTest(unittest.TestCase):
             write_human_todo(path, text)
             with open(path, encoding="utf-8") as fh:
                 self.assertEqual(fh.read(), text)
+
+
+class PortConformanceTest(unittest.TestCase):
+    """端口假件必须满足 Protocol 的方法签名：漂移在这里失败，而不是等到图第一次调用。"""
+
+    def test_fakes_bind_every_port_method_with_the_protocol_parameters(self):
+        for protocol, fake in ((SandboxProvider, FakeSandbox()), (ModelClient, FakeModel([])),
+                               (BuildExecutor, FakeBuilder([])), (BrokerClient, FakeBroker())):
+            for name in (n for n in dir(protocol) if not n.startswith("_")):
+                # Protocol 上取到的是未绑定函数（含 self）；按形参名对假件的已绑定方法做关键字绑定。
+                keywords = {p for p in inspect.signature(getattr(protocol, name)).parameters
+                            if p != "self"}
+                with self.subTest(port=protocol.__name__, method=name):
+                    inspect.signature(getattr(fake, name)).bind(**dict.fromkeys(keywords))
+
+    def test_sandbox_fake_executes_and_lists_without_crashing(self):
+        sandbox = FakeSandbox()
+        sandbox.write_file("b.txt", "1")
+        sandbox.write_file("a.txt", "2")
+
+        self.assertEqual(sandbox.list_files(), ["a.txt", "b.txt"])
+        self.assertEqual(sandbox.exec_command(["find", ".", "-type", "f"], 5, 64),
+                         ExecResult(exit_code=0, stdout="", truncated=False))
+        self.assertEqual(sandbox.executed, [["find", ".", "-type", "f"]])
 
 
 if __name__ == "__main__":
