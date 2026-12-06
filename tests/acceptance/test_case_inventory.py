@@ -16,7 +16,7 @@ import run
 
 EXPECTED = {
     "sec": {f"SEC{i:02d}" for i in range(1, 11)},
-    "deploy": {f"DEP{i:02d}" for i in range(1, 8)}
+    "deploy": {f"DEP{i:02d}" for i in range(1, 9)}
     | {f"DATA{i:02d}" for i in range(1, 4)},
     "dr": {"OPS01", "OPS02"},
 }

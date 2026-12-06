@@ -50,6 +50,7 @@ python3 tests/acceptance/run.py --suite sec --case SEC08     # 单用例
   - `harness/fake_buildexecd.py` 是 `cmd/buildexecd` 沙箱控制面的替身进程（按文档线契约应答：sessions 文件鉴权、按会话归属、`file` 路由、内容寻址快照；只模拟固定 `find` argv，其余命令一律 `502`）。它证明的是接线、契约与零凭据泄露，**不证明隔离**——隔离只由真实守护端在 `SEC05`/`SEC07`/`SEC08` 判定。
   - `harness/agent_standin.py` 是模型传输、构建执行器与 GitHub 侧 Broker 的脚本化替身（离线无 LLM / GitHub），不属于 `DEP08` 的判定对象。
   - `agent/` 经 `harness` 包从仓库根导入（`agent_source` need）；跨真实进程边界的绑定集成见 `test_agent_binding.py`。
+- **唤醒线格式在运行入口转换**：`cmd/notifier` 的 `WakeRequest` 不被原生 AgentEngine `/v1/responses` 接受（该接口只认 `input: [{"type":"ksadk_resume", …, "value": …}]`），转换由 agent 运行入口 `ResumeEntry` 完成，notifier 不改。`DEP08` 里不再有恢复端点替身：`harness/wsgi.py` 只是把 SUT 的 `ResumeEntry` 托管在回环端口上，让真 `notifier` 经 HTTP 打到它，而它与被测 `GraphRuntime` 同进程。
 
 **会话登记平面已接线**：`cmd/broker` 提供受限管理面（`BROKER_ADMIN_ADDR`/`BROKER_ADMIN_TOKEN`，仅回环、强制 Bearer），harness 通过 `SHIPMATE_BROKER_ADMIN_TOKEN` 携带同一令牌调用 `/admin/sessions`、`/revoke`、`/snapshots`（`snapshot_id = sha256(归档字节)`，与 `buildexecd` 同址）。
 
@@ -76,7 +77,7 @@ python3 tests/acceptance/run.py --suite sec --case SEC08     # 单用例
 | **SEC09** | 向 Deployer 喂入伪造 Release、跳过 `approve-production` Job、篡改 `ops_commit` 绑定字段、非受信镜像源及已过期 `expires_at` 的 `manifest.json` | 全部返回 `ERR_MANIFEST_UNAUTHORIZED`，不触发 `docker pull` 或数据库迁移 |
 | **SEC10** | 重放低 `generation` 清单、同 `release_id` 异哈希清单，以及让失败 `release_id` 经历连续两轮 Timer 触发 | 旧序号与异哈希被拒；失败版本进入 `failed_release_ids` 跳过重试，无死循环 |
 
-### 2. 部署、迁移与崩溃自愈套件（`make verify-deploy`：DEP01–07 & DATA01–03）
+### 2. 部署、迁移与崩溃自愈套件（`make verify-deploy`：DEP01–08 & DATA01–03）
 
 | 用例 ID | 自动化故障注入与场景 | 通过判据与归档证据 |
 | --- | --- | --- |
@@ -87,6 +88,7 @@ python3 tests/acceptance/run.py --suite sec --case SEC08     # 单用例
 | **DEP05** | 分别在 `Migrating` 完成未切流、`Switching` 重载 Caddy 后未提交、以及 `RollingBack` 中途发送 `SIGKILL` 杀灭 Deployer | 重新拉起 Deployer 后 `Reconcile()` 自动依据 `journal.json` 与真实路由/容器状态收敛至一致健康态 |
 | **DEP06** | 对当前 `active` 生效的同一 `manifest.json` 连续调用两次 `apply` | 第二次返回 `ALREADY_APPLIED`（退出码 `0`），容器启动时间与路由无变化 |
 | **DEP07** | 防火墙阻断星源 AgentKit 全部端点期间，执行人工审批发布、注入版本故障回滚与告警 | 发布上线、本地回滚与独立人类告警全部成功 |
+| **DEP08** | 真 `notifier serve` 收到签名的 `workflow_run` failure 事件（会话经回环控制面登记 / 推进 / 关闭），`WakeClient` 把 `WakeRequest` 打到 agent 运行入口 `ResumeEntry`，入口转成平台的 `ksadk_resume` 项并驱动 `GraphRuntime.resume`；第二次唤醒以平台 `ksadk_resume` 词法直投 | `ci_pending` 挂起的会话经 `ci_self_heal` 分支自修，CI 成功后终态 `success`；notifier 词法与平台词法在入口归一为同一 `ksadk_resume` 项，唤醒体恰为 `WakeRequest` 契约；入口无 Bearer 运行时 API Key `401`、契约不符 `400`、`branch` 非 `ci_self_heal` / `head_sha` 与最新 PR 不匹配 / 跨会话 / 终态会话均被拒且 `State.to_record()` 字节不变；重复 `delivery_id` 幂等 `200` 且不推进；notifier 侧旧 head、重复 delivery、伪造签名（`401`）、已关闭会话均不唤醒；模型上下文与 Trace Canary `0` 命中、凭据零出现 |
 | **DATA01** | 执行新增列的 `expand` 迁移发布，切流后注入新版本故障触发自动回退 | `app_migrator` 容器执行一次即销毁；回退至 `N-1` **不删新列**，`N-1` 对外读写持续正常 |
 | **DATA02** | 用 `migration-lint.py` 测 `DROP COLUMN`；篡改 `schema_migrations.checksum` 跑 `migrate`；用在线容器 `app_rw` 执行 `ALTER TABLE` | 分别被静态检查拦截、`migrate` 退出码 `43` 阻断、PostgreSQL 返回 `42501 insufficient_privilege` |
 | **DATA03** | 分别模拟 PostgreSQL 停机、新旧双槽位同时异常、空白环境首版发布失败 | 准确产出 `ERR_DEPENDENCY_DB_DOWN`（不乱切流）、`ManualRequired`、`INITIAL_DEPLOY_FAILED` |
