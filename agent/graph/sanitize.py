@@ -14,6 +14,13 @@ from agent.adapters.redact import Redactor
 _REDACTOR = Redactor()
 
 
+def register_canaries(*samples: str) -> None:
+    """登记 Canary 样本（``make verify-sec`` 注入样本零命中判定）：对模型上下文、
+    Trace 与 human-todo 同时生效；绑定层在装配时调用一次，幂等。"""
+    global _REDACTOR
+    _REDACTOR = Redactor(tuple(dict.fromkeys((*_REDACTOR.canary_samples, *samples))))
+
+
 def sanitize(value):
     """递归打码所有字符串后返回同构结构（同一输入 → 同一输出）。"""
     return _REDACTOR.scrub_value(value)
@@ -30,4 +37,4 @@ def _dumps(value) -> str:
     return str(value)
 
 
-__all__ = ["sanitize", "scan_hits"]
+__all__ = ["register_canaries", "sanitize", "scan_hits"]

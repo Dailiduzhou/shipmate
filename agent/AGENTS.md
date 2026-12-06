@@ -48,11 +48,13 @@
 
 当前实现为纯标准库的可测试骨架（`agent/graph/{state,runtime,nodes,ports,human_todo,sanitize}.py`），全部外部能力经 `agent/adapters/ports.py` 的 Protocol 注入（`ModelClient` / `SandboxProvider` / `BuildExecutor` / `BrokerClient` / `TraceSink`），不 import `langgraph`/`ksadk`；接入星源 AgentEngine 时由平台绑定层替换端口实现，节点函数与预算账本语义不变。
 
+- **`GraphRuntime.resume(state, wake)`**：仅 `ci_pending` 挂起的会话可被唤醒。准入按序校验：`session_id` 相同、`resume == "ksadk_resume"`、`branch == "ci_self_heal"`（CI 事件只能触发该分支，永不映射为人工审批）、`reason == "ci_failure"`、`delivery_id` 未在唤醒账本 `State.wakes` 中出现、`event.head_sha` / `pr_number` 等于会话最新一次提交；任一不符抛 `WakeRejected(reason)` 且状态不变。准入后从 `ci_read` 续跑，挂起等待期不计入墙钟预算，TraceSink 只补推新事件（`State.trace_emitted`）。
+- **`sanitize.register_canaries(*samples)`**：登记 Canary 样本，对模型上下文、Trace 与 human-todo 同时生效；绑定层装配时与 `TraceAdapter(canary_samples=…)` 一并调用。
 - 预算账本每节点执行前后各校验一次（`GraphRuntime._budget_reason`）：墙钟 / Token / 自修轮数 / 构建次数任一超限即 Fail-Closed 终止；
 - 失败终态统一走 `_finalize`：销毁沙箱、渲染 `human-todo.md`、把每个脱敏事件推送 `TraceSink`（与 `State.trace` 逐条一致）；
 - `State.to_record()` 是持久化 Checkpoint 载荷，**不含 diff 正文与认证材料**（diff 只写入沙箱 `proposal.diff`）。
 
-离线测试：`python3 -B -m unittest discover -s agent/graph -p 'test_*.py'` 与 `-s agent/skills`（共 28 例：正常推进、四类预算耗尽、受保护路径错误透传、Workflow 权限止损、CI pending 交接、确定性、上下文/Trace/human-todo 零认证材料）。
+离线测试：`python3 -B -m unittest discover -s agent/graph -p 'test_*.py'`（26 例：正常推进、四类预算耗尽、受保护路径、Workflow 权限止损、唤醒准入与续跑、确定性、零认证材料、端口假件与 Protocol 签名一致）与 `-s agent/skills`（13 例）。
 
 ### 3. `agent/skills/`：经审查只读流程规程
 - 首版固化两个纯文本只读 Skill：`containerize-go-http`（对齐 `student-app` 多阶段加固、三探针、`SIGTERM`、`expand` 迁移规范）与 `fix-ci-failure`（消费 `ci.read` 诊断并在沙箱修复编译/Lint/单测/迁移兼容报错，严禁弱化测试断言）。

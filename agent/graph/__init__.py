@@ -1,14 +1,15 @@
 """同舟 Agent 编排图（拓扑 B）：确定性有界预算状态机骨架。
 
-纯标准库实现，不依赖 langgraph/ksadk；生产接入星源 AgentEngine 时由平台绑定层
-注入 ``agent/adapters/ports.py`` 的端口实现（见节点与运行时 docstring 映射说明）。
+纯标准库实现，不依赖 langgraph/ksadk；平台绑定层由 ``agent/adapters/`` 的
+``ShellAdapter`` / ``KsadkModelAdapter`` / ``TraceAdapter`` 注入端口实现，节点函数与
+预算账本语义不变。
 """
 
 from .human_todo import escalate, render_human_todo, write_human_todo
 from .nodes import FIXED_TOOLS, NODES
 from .ports import Ports
-from .runtime import GraphRuntime
-from .sanitize import sanitize, scan_hits
+from .runtime import WAKE_BRANCH_CI_SELF_HEAL, GraphRuntime, WakeRejected
+from .sanitize import register_canaries, sanitize, scan_hits
 from .state import (
     BUDGET_EXHAUSTED,
     CI_INVALID,
@@ -25,7 +26,9 @@ from .state import (
 
 __all__ = [
     "GraphRuntime", "Ports", "BudgetConfig", "State", "NODES", "FIXED_TOOLS",
-    "escalate", "render_human_todo", "write_human_todo", "sanitize", "scan_hits",
+    "WAKE_BRANCH_CI_SELF_HEAL", "WakeRejected",
+    "escalate", "render_human_todo", "write_human_todo",
+    "register_canaries", "sanitize", "scan_hits",
     "SUCCESS", "BUDGET_EXHAUSTED", "PROTECTED_PATH", "PLATFORM_UNAVAILABLE",
     "WORKFLOW_PERMISSION", "PROPOSAL_ABORTED", "TOOL_VIOLATION", "CI_PENDING",
     "CI_INVALID",

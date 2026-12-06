@@ -1,8 +1,8 @@
 """编排状态与硬性预算账本（拓扑 B，agent/AGENTS.md §三.2）。
 
 状态即持久化 Checkpoint 载荷：预算账本字段（``rounds_used`` / ``builds_used`` /
-``tokens_used`` / ``started_mono``）随 State 落盘，模型不可修改；同一输入 + 同一
-确定性端口假件 → 字节级一致输出（``to_record`` 键序固定）。
+``tokens_used`` / ``started_mono``）与唤醒账本（``wakes``）随 State 落盘，模型不可修改；
+同一输入 + 确定性端口假件 → 字节级一致输出（``to_record`` 键序固定）。
 """
 
 from __future__ import annotations
@@ -76,6 +76,9 @@ class State:
     build_results: list = field(default_factory=list)
     ci_results: list = field(default_factory=list)
 
+    # 唤醒账本：已处理的 ksadk_resume ``delivery_id``（重复投递不再推进状态机）
+    wakes: list = field(default_factory=list)
+
     # 只读预算账本
     rounds_used: int = 0      # 已消耗 CI 自修轮数（ci_read 失败后进入 propose 时 +1）
     builds_used: int = 0      # 已消耗 sandbox.build 次数
@@ -86,6 +89,8 @@ class State:
     # 模型可见上下文与 Trace（均经 Redactor 脱敏，0 认证材料）
     context: dict = field(default_factory=dict)
     trace: list = field(default_factory=list)
+    # 已推送 TraceSink 的事件数（恢复 Checkpoint 时不重复推送既有事件）
+    trace_emitted: int = 0
     visited_phases: list = field(default_factory=list)
 
     # 终止记录
@@ -122,6 +127,7 @@ class State:
             "build_results": list(self.build_results),
             "ci_results": list(self.ci_results),
             "protected_paths": list(self.protected_paths),
+            "wakes": list(self.wakes),
             "escalation_detail": self.escalation_detail,
             "context": self.context,
             "trace": self.trace,
