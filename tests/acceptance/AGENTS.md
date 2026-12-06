@@ -46,6 +46,10 @@ python3 tests/acceptance/run.py --suite sec --case SEC08     # 单用例
 - **宿主策略只有一处生成点** `harness/hostpolicy.py`（严格键集 + 正数 id + 真实 `scripts/backup-db.sh` sha256）；
   `make stage` 写入的 stage 模板/配置/secret（`0444`）与 `backup.env`（含 `STATE_DIR`）只服务于单机姿态，
   生产路径由 `scripts/bootstrap.sh` 安装。
+- **harness 自有的替身只在离线闭环用例里出现，且各自文件头写明替的是什么**：
+  - `harness/fake_buildexecd.py` 是 `cmd/buildexecd` 沙箱控制面的替身进程（按文档线契约应答：sessions 文件鉴权、按会话归属、`file` 路由、内容寻址快照；只模拟固定 `find` argv，其余命令一律 `502`）。它证明的是接线、契约与零凭据泄露，**不证明隔离**——隔离只由真实守护端在 `SEC05`/`SEC07`/`SEC08` 判定。
+  - `harness/agent_standin.py` 是模型传输、构建执行器与 GitHub 侧 Broker 的脚本化替身（离线无 LLM / GitHub），不属于 `DEP08` 的判定对象。
+  - `agent/` 经 `harness` 包从仓库根导入（`agent_source` need）；跨真实进程边界的绑定集成见 `test_agent_binding.py`。
 
 **会话登记平面已接线**：`cmd/broker` 提供受限管理面（`BROKER_ADMIN_ADDR`/`BROKER_ADMIN_TOKEN`，仅回环、强制 Bearer），harness 通过 `SHIPMATE_BROKER_ADMIN_TOKEN` 携带同一令牌调用 `/admin/sessions`、`/revoke`、`/snapshots`（`snapshot_id = sha256(归档字节)`，与 `buildexecd` 同址）。
 
