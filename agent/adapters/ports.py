@@ -7,8 +7,9 @@
     * 认证材料只存在于受信进程内的适配器及其传输层，模型上下文 0 命中。
 
 
-端口刻意保持窄接口：SandboxProvider 与 ModelClient 由星源 AgentEngine 平台绑定层
-(``agent/graph/platform.py``) 注入实现；测试注入确定性假件（同目录 ``tests/``）。
+端口刻意保持窄接口：生产由同目录绑定层注入实现——``shell_adapter.py`` 的 ``ShellAdapter``
+（buildexecd 工作区沙箱）、``model_adapter.py`` 的 ``KsadkModelAdapter``（KSADK 模型网关）与
+``trace_adapter.py`` 的 ``TraceAdapter``（脱敏落盘）；测试注入确定性假件（``tests/``）。
 """
 
 from __future__ import annotations

@@ -20,6 +20,8 @@
    - `broker_call`（`adapters/broker_mcp_adapter.py`）：由适配器在服务端附加双向 mTLS 证书与短期 `session_token` 调用 `devops-broker` 四动作（`repo.read`、`sandbox.build`、`proposal.submit`、`ci.read`）。模型上下文不可见任何认证头或 `session_id` 覆盖参数。
 3. **星源官方接入参考**（阶段一锁定 SDK 与 KCI 沙箱模板版本）：
    - [快速入门](https://docs.ksyun.com/documents/45702) · [运行时接口说明](https://docs.ksyun.com/documents/45551) · [智能体开发](https://docs.ksyun.com/documents/45712) · [沙箱概述](https://docs.ksyun.com/documents/45552) · [创建沙箱模板](https://docs.ksyun.com/documents/45554?type=3)
+   - SDK 实测事实（2026-12-06）：PyPI 包名 `ksadk`，当前版本 `0.8.9`，`Apache-2.0`，开源仓库 [kingsoftcloud/ksadk-python](https://github.com/kingsoftcloud/ksadk-python)，`Requires-Python >= 3.12`（Python 3.15 下依赖解析失败，绑定层运行环境取 3.12–3.14）。模型绑定只依赖其公开边界 `ksadk.model_gateway`。
+   - AgentEngine 公网入口鉴权为 `Authorization: Bearer <运行时 API Key>`（`ak-…` / `sk-…`），与 `cmd/notifier` 的 `WakeClient` 携带方式一致。
    - KCI 模板固化前必须清空临时工作区、令牌与日志残留。
 
 ---
@@ -44,17 +46,28 @@
   - 模型单任务 Token 上限：按配置硬截断
 - **止损升级**：达到任一预算上限，或遇到 GitHub Workflow 权限报错、平台不可达、需修改受保护控制路径时，立即停止循环、吊销会话、销毁沙箱并输出结构化人工待办 `human-todo.md`（对受保护文件的修改建议仅写为 `docs/proposals/*.md` 补丁）。
 
-### 2.1 离线骨架与测试入口
+### 2.1 离线骨架、绑定层与测试入口
 
-当前实现为纯标准库的可测试骨架（`agent/graph/{state,runtime,nodes,ports,human_todo,sanitize}.py`），全部外部能力经 `agent/adapters/ports.py` 的 Protocol 注入（`ModelClient` / `SandboxProvider` / `BuildExecutor` / `BrokerClient` / `TraceSink`），不 import `langgraph`/`ksadk`；接入星源 AgentEngine 时由平台绑定层替换端口实现，节点函数与预算账本语义不变。
+编排骨架为纯标准库实现（`agent/graph/{state,runtime,nodes,ports,human_todo,sanitize}.py`），全部外部能力经 `agent/adapters/ports.py` 的 Protocol 注入（`ModelClient` / `SandboxProvider` / `BuildExecutor` / `BrokerClient` / `TraceSink`），不 import `langgraph`/`ksadk`；平台绑定层由 `agent/adapters/` 的适配器注入，`agent/graph/nodes.py` 的节点函数与预算账本语义不变。
 
+- **`adapters/shell_adapter.py`（`ShellAdapter` → `SandboxProvider`）**：只经 unix 域套接字调用 `cmd/buildexecd` 的 `/v1/sandboxes*`（含 `file` 路由），令牌是受信调度器预置在 `-sessions` 文件里本会话的 Bearer（`from_sessions_file` 取用）。实例按需创建，`destroy` 后再次操作会创建全新实例供被唤醒的会话续跑；`create` 返回的 `session_id` 与绑定不一致时立即销毁误建实例。命令只以固定 argv 下发，`list_files` 走固定 `find` argv；路径校验镜像 `sandbox.ValidateRelPath`，越界与超限内容在发请求之前以 `ToolSchemaError` / `SandboxFileTooLarge` 拒绝；守护端拒绝一律抛 `SandboxRejected`（带 `status` / `code`），`read_file` 仅对 `404` 返回 `None`，跨会话 `403` 抛错。
+- **`adapters/model_adapter.py`（`KsadkModelAdapter` → `ModelClient`）**：绑定 `ksadk.model_gateway`（`ModelGatewayClient` / `ResolvedModel` / `NetworkPolicy` / `CredentialResolver`）。`from_env` 只在此时导入 `ksadk`，按官方 `.env` 契约读取 `OPENAI_API_KEY` / `OPENAI_BASE_URL` / `OPENAI_MODEL_NAME` 与可选 `KSADK_MODEL_WIRE_API`，任一缺失即拒绝；API Key 只写入网关的会话级凭据表，不写进程环境。一回合恰好一个工具调用或最终文本，多调用与非法 JSON 参数抛 `ModelProtocolError`；发往模型的上下文在出口再打码一次凭据形态与已登记 Canary；网关失败只报稳定错误码（`ModelGatewayUnavailable`），不带上游响应正文。
+- **`adapters/trace_adapter.py`（`TraceAdapter` → `TraceSink`）**：事件经 Canary 感知的 `Redactor` 打码后以规范 JSON 追加写入 Trace 文件并 `fsync`，文件 `0600`，不含时间戳与随机标识（同输入逐字节一致），写盘失败即抛错。
 - **`GraphRuntime.resume(state, wake)`**：仅 `ci_pending` 挂起的会话可被唤醒。准入按序校验：`session_id` 相同、`resume == "ksadk_resume"`、`branch == "ci_self_heal"`（CI 事件只能触发该分支，永不映射为人工审批）、`reason == "ci_failure"`、`delivery_id` 未在唤醒账本 `State.wakes` 中出现、`event.head_sha` / `pr_number` 等于会话最新一次提交；任一不符抛 `WakeRejected(reason)` 且状态不变。准入后从 `ci_read` 续跑，挂起等待期不计入墙钟预算，TraceSink 只补推新事件（`State.trace_emitted`）。
 - **`sanitize.register_canaries(*samples)`**：登记 Canary 样本，对模型上下文、Trace 与 human-todo 同时生效；绑定层装配时与 `TraceAdapter(canary_samples=…)` 一并调用。
 - 预算账本每节点执行前后各校验一次（`GraphRuntime._budget_reason`）：墙钟 / Token / 自修轮数 / 构建次数任一超限即 Fail-Closed 终止；
 - 失败终态统一走 `_finalize`：销毁沙箱、渲染 `human-todo.md`、把每个脱敏事件推送 `TraceSink`（与 `State.trace` 逐条一致）；
 - `State.to_record()` 是持久化 Checkpoint 载荷，**不含 diff 正文与认证材料**（diff 只写入沙箱 `proposal.diff`）。
 
-离线测试：`python3 -B -m unittest discover -s agent/graph -p 'test_*.py'`（26 例：正常推进、四类预算耗尽、受保护路径、Workflow 权限止损、唤醒准入与续跑、确定性、零认证材料、端口假件与 Protocol 签名一致）与 `-s agent/skills`（13 例）。
+离线测试（随 `make self-check`）：
+
+```bash
+python3 -B -m unittest discover -s agent/adapters -p 'test_*.py'   # 53 例：绑定契约、越界拒绝、零令牌泄露、静态门禁
+python3 -B -m unittest discover -s agent/graph -p 'test_*.py'       # 26 例：正常推进、四类预算耗尽、受保护路径、Workflow 权限止损、唤醒准入与续跑、确定性、零认证材料、端口假件与 Protocol 签名一致
+python3 -B -m unittest discover -s agent/tests -p 'test_*.py'        # 13 例：Skill 注册表
+```
+
+`agent/adapters/tests/test_static_gate.py` 把「`agent/` 下 `subprocess` / `os.system` / `eval` / `exec` 命中数 0」固化为门禁（扫描 `agent/` 下全部 `.py`，含测试与夹具）。真实进程边界上的绑定集成（临时 sessions 文件、逐字节确定性、Canary 0 命中）由 `tests/acceptance/test_agent_binding.py` 覆盖。
 
 ### 3. `agent/skills/`：经审查只读流程规程
 - 首版固化两个纯文本只读 Skill：`containerize-go-http`（对齐 `student-app` 多阶段加固、三探针、`SIGTERM`、`expand` 迁移规范）与 `fix-ci-failure`（消费 `ci.read` 诊断并在沙箱修复编译/Lint/单测/迁移兼容报错，严禁弱化测试断言）。
