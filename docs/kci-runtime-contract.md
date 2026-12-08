@@ -56,3 +56,43 @@ JSON 操作直接复用原 REST JSON 结果。`read_file` 与 `export` 的原始
 - `read`、`write` 的文件路径必须位于 `HOME`；agent 通过目录文件描述符、`O_NOFOLLOW` 和同目录原子替换落实边界。`write` 只接受 base64 内容。
 - agent 只校验 argv 的形状，不维护命令白名单；具体命令是否允许由调用方负责。`agent_id` 与 `task_id` 是随机标识，agent 端点按这两个标识匹配在线通道与在途任务。
 - `export` 在 reverse 模式下先通过 exec 枚举 `HOME` 下的普通文件，再逐文件排队读取并生成 tar；`delete` 销毁沙箱并清除反向绑定。
+
+## 部署落地（2026-12-08 实测）
+
+| 组件 | 位置 | 说明 |
+| --- | --- | --- |
+| 沙箱模板 | `13763f74-c8c9-4975-acf5-1fedbc9a5f08` | 自定义工具模板，镜像 `hub.kce.ksyun.com/shipmate/kci-agent:v3` |
+| 反向 agent 镜像 | `kci-agent:v3` | `python:3.12-slim` + `useradd -u 1000 -d /home/dev`，内置 `BRIDGE_URL` |
+| 桥镜像 | `kci-bridge:v11` | 同时提供 `/agent/*`、`/invocations` 与 `/v1/sandboxes*` |
+| 桥部署 | ks `/etc/systemd/system/kci-bridge.service` | `docker run --env-file /etc/kci-bridge/bridge.env`，8080->8000 |
+| 桥配置 | ks `/etc/kci-bridge/bridge.env`（0600） | `BRIDGE_TOKEN`、`KCI_TEMPLATE_ID`、`KCI_API_KEY`、`EXEC_MODE=reverse` |
+
+ks 侧端口放行：云防火墙 8080 已开，系统 `ufw allow 8080/tcp`。
+
+buildexecd 对应参数：
+
+```bash
+-sandbox-backend kci \
+-kci-base-url http://<bridge-host>:8080 \
+-kci-token-file /etc/shipmate/kci-token \   # 0400，内容为 BRIDGE_TOKEN
+-kci-template shipmate=13763f74-c8c9-4975-acf5-1fedbc9a5f08 \
+-kci-sandbox-home /home/dev \
+-kci-sandbox-uid 1000
+```
+
+### 实测证据
+
+`internal/sandbox/kci_live_test.go`（`KCI_LIVE=1 KCI_TOKEN=...`）真机结果：
+
+```
+instance=9c3e58d0-55a8-48d3-9a3f-0e4dfb97c01a
+exec stdout="uid=1000(dev) gid=1000(dev) groups=1000(dev)\n" exit=0
+observe uid=1000 gid=1000 egress="denied" docker_absent=true violations=[]
+PASS（60.14s，含冷启动）
+```
+
+### 与官方路径的差异
+
+- 数据面**不走 envd**：`cn-beijing-6.instance.sandbox.ksyun.com` 在 ks 与平台运行时内均 `gaierror`，e2b SDK 只能建/删沙箱，`exec`/文件读写不可用；反向通道是当前环境下唯一可用的执行路径。
+- 未做镜像二次改造：自定义镜像从 `python:3.12-slim` 起，不继承 `sandbox-entrypoint.sh`，因此沙箱内没有官方 envd/ksadk；本项目不需要它们。
+- 模板绑定按 hello FIFO，单并发创建场景成立；并发创建需平台提供沙箱身份注入（`envVars` 已在控制面记录，但未验证是否进入容器环境）。
