@@ -351,6 +351,17 @@ class BridgeTest(unittest.TestCase):
                 release.set()
                 self.assertEqual(first.result(2).status_code, 200)
 
+    def test_runtime_unexpected_failure_is_502(self):
+        operation = {
+            "op": "exec",
+            "sandbox_id": "sbx-1",
+            "argv": ["true"],
+            "session_id": "runtime-session",
+        }
+        with mock.patch.object(bridge, "_exec", side_effect=RuntimeError("failed")):
+            response = self.client.post("/invocations", json=operation)
+        self.assertEqual(response.status_code, 502)
+
 
 if __name__ == "__main__":
     unittest.main()

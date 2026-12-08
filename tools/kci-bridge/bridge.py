@@ -413,6 +413,8 @@ def invocations() -> Any:
             response = app.make_response(_dispatch(operation))
         except ValueError as exc:
             return _runtime_envelope({"error": str(exc)}, session_id), 400
+        except Exception:  # noqa: BLE001 - 运行时失败统一映射为 502
+            return _runtime_envelope({"error": "operation failed"}, session_id), 502
         try:
             response.direct_passthrough = False
             raw = response.get_data()
