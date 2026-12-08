@@ -220,10 +220,10 @@ func (c *KCIClient) Exec(ctx context.Context, id string, argv []string, budget E
 	}
 	responseLimit := (budget.OutputCapBytes*4+2)/3 + 64<<10
 	if responseLimit < 8<<20 {
-		responseLimit = 8<<20
+		responseLimit = 8 << 20
 	}
 	if responseLimit > 64<<20 {
-		responseLimit = 64<<20
+		responseLimit = 64 << 20
 	}
 	resp, err := DecodeStrict[kciExecResp](bytes.NewReader(raw), responseLimit, "kci.exec")
 	if err != nil {

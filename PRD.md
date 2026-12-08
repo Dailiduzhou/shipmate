@@ -166,6 +166,7 @@ flowchart LR
 
 1. **`SandboxProvider`（代码编辑工作区）**：
    - 首版主线基于星源 **KCI 沙箱**实现标准契约，使用非特权专用 UID，不挂载宿主 `HOME`、`~/.ssh`、云配置、Docker Socket 或 `SSH_AUTH_SOCK`，不注入平台/模型/GitHub/生产环境变量，**默认禁止一切外网与内网出站连接**。
+   - `-kci-egress-policy` 默认 `denied`；反向 agent 回连部署显式使用 `allowed-by-design`，该模式不套用 SEC07 出网拒绝判据。
    - `ExportSnapshot()` 冻结工作区写入，剔除符号链接、特殊设备与超限文件，生成确定性归档与 SHA256 `snapshot_id`。
 2. **`BuildExecutor`（独立构建与契约验证器）**：
    - 与工作区沙箱隔离运行（KCI 独立构建实例不满足无特权构建要求时，切换至专用非生产构建节点上的临时轻量 VM，绝不共享宿主 Docker Socket 或开启 `privileged`）。

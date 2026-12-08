@@ -153,6 +153,7 @@ flowchart LR
 - **F01**：真实 GitHub 仓库未获独立审批人点击 Approve 前绝不产出 Release 清单；App Token 直推 `main` 实测被拒。
 - **F02**：无效或缺失客户端证书在 mTLS 握手阶段拒绝；无效或已吊销 `session_token` 在 HTTP 鉴权层返回 401/403；请求体不得覆盖服务端 `session_id`，未知字段返回 400。上下文与 Trace 零认证材料。阶段一的本地传输验证见 [F02 本地用例](tests/acceptance/F02.md)。
 - **F03**：KCI 工具沙箱实测无法读取 Canary 凭据、无法连接生产网与 `169.254.169.254`（附正向可用对照）。
+  `-kci-egress-policy` 默认 `denied`；反向 agent 回连部署显式使用 `allowed-by-design`，其出网拒绝判据另行登记，不记为 SEC07 通过。
 - **F04**：`BuildExecutor` 无宿主 Docker Socket、无 `privileged` 完成多阶段构建与临时库契约测试，销毁后跨任务零残留。
 - **F05**：`image-publish` Job 不执行 `checkout` 完成镜像推送并产出精确 `@sha256:digest`。
 - **F06**：`expand` 迁移由一次性 `app_migrator` 幂等完成，`app_rw` 执行 DDL 被数据库拒绝；切流后注入故障 ≤120s 自动切回 `N-1` 且读写正常。

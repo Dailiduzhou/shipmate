@@ -55,7 +55,7 @@ JSON 操作直接复用原 REST JSON 结果。`read_file` 与 `export` 的原始
 - 每个 agent 同时只允许一个长轮询和一个在途任务；重复轮询或任务结果不匹配返回 409。任务响应在传输中丢失时，agent 下一次轮询携带 `recover=true` 重新获取当前任务；过期在途任务由桥后台回收。exec 等待结果使用请求中的 `budget_seconds`，超时返回 504。
 - `read`、`write` 的文件路径必须位于 agent hello 回报的 `HOME`；reverse 导出也使用该路径，`SANDBOX_HOME` 仅供 envd fallback。agent 通过目录文件描述符、`O_NOFOLLOW` 和同目录原子替换落实边界。`write` 只接受 base64 内容，reverse 单文件读取上限为 40 MiB。
 - agent 只校验 argv 的形状，不维护命令白名单；具体命令是否允许由调用方负责。`agent_id` 与 `task_id` 是随机标识，agent 端点按这两个标识匹配在线通道与在途任务。
-- agent.py 以 uid 1001 运行，exec 与文件任务经 `setpriv --reuid=1000 --regid=1000 --clear-groups` 降权；任务环境显式移除 `AGENT_TOKEN` 与 `BRIDGE_TOKEN`。
+- agent.py 以 uid 1001 运行，exec 与文件任务经 `setpriv --reuid=1000 --regid=1000 --clear-groups` 降权，并清空 inheritable/ambient capabilities 且设置 `no-new-privs`；任务环境显式移除 `AGENT_TOKEN` 与 `BRIDGE_TOKEN`。
 - `export` 在 reverse 模式下先通过 exec 枚举 `HOME` 下的普通文件，再逐文件排队读取并生成 tar；`delete` 销毁沙箱并清除反向绑定。
 - reverse 绑定丢失时返回 503 `reverse agent offline`，不切换到 envd。agent 非 timeout 错误以 502 和脱敏摘要返回。
 

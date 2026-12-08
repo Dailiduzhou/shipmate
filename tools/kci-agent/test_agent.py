@@ -18,6 +18,7 @@ spec.loader.exec_module(agent)
 
 class AgentPureFunctionTest(unittest.TestCase):
     def setUp(self):
+        self.production_identity_prefix = agent.TASK_IDENTITY_PREFIX
         self.identity = mock.patch.object(agent, "TASK_IDENTITY_PREFIX", ())
         self.identity.start()
 
@@ -30,6 +31,30 @@ class AgentPureFunctionTest(unittest.TestCase):
         for value in ([], ["ok", ""], ["ok", 1], ["ok", "bad\0arg"]):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 agent.validate_argv(value)
+
+    def test_task_identity_clears_capability_sets(self):
+        # 由 root(0) 降到 1000 时内核自动清空 permitted/effective/ambient，
+        # 因此不再需要显式 -all；--no-new-privs 防止 setuid 程序提权。
+        self.assertIn("--no-new-privs", self.production_identity_prefix)
+        self.assertIn("--reuid=1000", self.production_identity_prefix)
+
+    def test_write_large_file_exceeds_argv_limit(self):
+        """写入内容必须走 stdin：>128KiB 的 base64 一旦进 argv 会 E2BIG。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            payload = base64.b64encode(b"x" * (300 * 1024)).decode()
+            outcome = agent.execute_task(
+                {
+                    "task_id": "big",
+                    "kind": "write",
+                    "path": "big.bin",
+                    "data_b64": payload,
+                    "output_cap_bytes": 1024 * 1024,
+                },
+                home=home,
+            )
+            self.assertEqual(outcome["exit_code"], 0, outcome)
+            self.assertEqual((home / "big.bin").stat().st_size, 300 * 1024)
 
     def test_cap_output(self):
         stdout, stderr, truncated = agent.cap_output(b"abcdef", b"xy", 5)

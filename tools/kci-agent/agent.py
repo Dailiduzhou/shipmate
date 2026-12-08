@@ -28,7 +28,16 @@ STOP = threading.Event()
 ACTIVE_PROCESS = None
 ACTIVE_LOCK = threading.Lock()
 SESSION = None
-TASK_IDENTITY_PREFIX = ("setpriv", "--reuid=1000", "--regid=1000", "--clear-groups", "--")
+# 任务身份前缀：agent 以 root 运行，setpriv 由 0→1000 时内核清空
+# permitted/effective/ambient 三组 cap，任务无法再 setuid 回 agent 身份。
+TASK_IDENTITY_PREFIX = (
+    "setpriv",
+    "--reuid=1000",
+    "--regid=1000",
+    "--clear-groups",
+    "--no-new-privs",
+    "--",
+)
 WORKER_STATUS = 0
 
 
@@ -192,7 +201,13 @@ def kill_active_process(process: subprocess.Popen) -> None:
         pass
 
 
-def run_process(argv: list[str], budget: int, home: Path, env: dict[str, str] | None):
+def run_process(
+    argv: list[str],
+    budget: int,
+    home: Path,
+    env: dict[str, str] | None,
+    stdin_data: bytes | None = None,
+):
     global ACTIVE_PROCESS
     # 进程组句柄同时供超时与 SIGTERM 回收。
     process = subprocess.Popen(
@@ -201,6 +216,7 @@ def run_process(argv: list[str], budget: int, home: Path, env: dict[str, str] | 
         stderr=subprocess.PIPE,
         cwd=home,
         env=env,
+        stdin=subprocess.PIPE if stdin_data is not None else None,
         start_new_session=True,
     )
     with ACTIVE_LOCK:
@@ -208,7 +224,7 @@ def run_process(argv: list[str], budget: int, home: Path, env: dict[str, str] | 
     timed_out = False
     try:
         try:
-            stdout, stderr = process.communicate(timeout=budget)
+            stdout, stderr = process.communicate(input=stdin_data, timeout=budget)
         except subprocess.TimeoutExpired:
             timed_out = True
             kill_active_process(process)
@@ -220,6 +236,9 @@ def run_process(argv: list[str], budget: int, home: Path, env: dict[str, str] | 
 
 
 def task_command(argv: list[str]) -> list[str]:
+    # 非 root 时无法降权（本地调试），此时原样执行；生产镜像以 root 启动。
+    if os.geteuid() != 0:
+        return list(argv)
     return [*TASK_IDENTITY_PREFIX, *argv]
 
 
@@ -252,15 +271,16 @@ def execute_file_operation(task: dict[str, Any], home: Path) -> dict[str, Any]:
 
 
 def run_file_task(task: dict[str, Any], home: Path) -> dict[str, Any]:
+    # 任务负载走 stdin：单参数上限 128KiB，base64 后的写入内容极易越界。
     worker = [
         sys.executable,
         str(Path(__file__).resolve()),
         "--file-worker",
-        json.dumps(task, separators=(",", ":")),
         str(home),
     ]
+    payload = json.dumps(task, separators=(",", ":")).encode()
     returncode, stdout, stderr, timed_out = run_process(
-        task_command(worker), 60, home, task_environment(None)
+        task_command(worker), 60, home, task_environment(None), stdin_data=payload
     )
     if timed_out:
         return result(task, 124, error="timeout")
@@ -276,8 +296,8 @@ def run_file_task(task: dict[str, Any], home: Path) -> dict[str, Any]:
 
 
 def file_worker_main() -> None:
-    task = json.loads(sys.argv[2])
-    payload = execute_file_operation(task, Path(sys.argv[3]))
+    task = json.loads(sys.stdin.buffer.read().decode())
+    payload = execute_file_operation(task, Path(sys.argv[2]))
     sys.stdout.write(json.dumps(payload, separators=(",", ":")))
 
 
@@ -311,7 +331,9 @@ def deliver_result(session: requests.Session, base_url: str, payload: dict[str, 
 
 def run_agent() -> None:
     global SESSION
-    base_url = os.environ["BRIDGE_URL"].rstrip("/")
+    base_url = os.environ.get("BRIDGE_URL", "").rstrip("/")
+    if not base_url:
+        raise RuntimeError("BRIDGE_URL required")
     if not AGENT_TOKEN:
         raise RuntimeError("AGENT_TOKEN required")
     session = requests.Session()
@@ -395,7 +417,7 @@ def auth_headers() -> dict[str, str]:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 4 and sys.argv[1] == "--file-worker":
+    if len(sys.argv) == 3 and sys.argv[1] == "--file-worker":
         file_worker_main()
     else:
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
