@@ -346,3 +346,35 @@ setsid nohup sudo -u buildexecd /opt/acc-stage/bin/buildexecd \
    反例后果：DEP06 的 StartedAt 断言写死了生产容器名，隔离改造后恒为真，等于什么都没验；
    SEC07 的 `shell.read` 把"文件不存在"记成"策略拒绝"，结论正确但断言语义错误。
    同一条还要求：断言里出现的容器名、端口、库名，一律从 harness 配置取值，不得写死生产值。
+
+## 16. KCI 沙箱后端（可选，2026-12-08 实测）
+
+本机（或验收宿主）要跑 `-sandbox-backend kci` 时：
+
+```bash
+# 1) 桥：需要 docker，或退化为 venv 直跑
+sudo install -d -m 700 /etc/kci-bridge
+sudo tee /etc/kci-bridge/bridge.env >/dev/null <<'EOF'
+BRIDGE_TOKEN=<随机串，0400 落盘给 buildexecd>
+KCI_TEMPLATE_ID=13763f74-c8c9-4975-acf5-1fedbc9a5f08
+KCI_API_KEY=<KCI API Key>
+EXEC_MODE=reverse
+EOF
+sudo chmod 600 /etc/kci-bridge/bridge.env
+tools/kci-bridge/deploy.sh docker start        # 或 native start
+
+# 2) buildexecd 侧令牌（0400，与 BRIDGE_TOKEN 一致）
+sudo install -m 0400 -o buildexecd /dev/null /etc/shipmate/kci-token
+
+# 3) buildexecd 启动参数追加
+#   -sandbox-backend kci -kci-base-url http://<bridge>:8080 \
+#   -kci-token-file /etc/shipmate/kci-token \
+#   -kci-template shipmate=13763f74-c8c9-4975-acf5-1fedbc9a5f08 \
+#   -kci-sandbox-home /home/dev -kci-sandbox-uid 1000
+
+# 4) 验证链路（不消耗验收环境）
+KCI_LIVE=1 KCI_TOKEN=<BRIDGE_TOKEN> go test ./internal/sandbox -run TestKCILiveRoundtrip -v
+```
+
+约束：沙箱必须能回连桥的端口（公网可达或用同一内网）；模板绑定按 hello FIFO，适用于单并发创建。
+envd 数据面在本环境不可达，所以执行走反向通道，不要试图用 e2b SDK 的 `commands.run`。
