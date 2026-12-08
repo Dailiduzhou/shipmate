@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os/exec"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -468,6 +469,14 @@ func TestKCIConfigSandboxDefaults(t *testing.T) {
 	}
 }
 
+func TestKCIProbeScriptSyntax(t *testing.T) {
+	cmd := exec.Command("sh", "-n")
+	cmd.Stdin = strings.NewReader(kciProbeScript)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("sh -n: %v: %s", err, output)
+	}
+}
+
 func TestKCIProviderInjectsProbeAndObservesConfiguredIdentity(t *testing.T) {
 	f := newKCIFake(t)
 	var uploadedPath, uploadedScript string
@@ -515,6 +524,12 @@ func TestKCIProviderInjectsProbeAndObservesConfiguredIdentity(t *testing.T) {
 		if !strings.Contains(uploadedScript, field) {
 			t.Fatalf("probe script missing %s", field)
 		}
+	}
+	if !strings.Contains(uploadedScript, `timeout 1 bash -c "echo > /dev/tcp/203.0.113.1/9999" 2>/dev/null`) {
+		t.Fatalf("probe script missing bounded /dev/tcp egress check")
+	}
+	if !strings.Contains(uploadedScript, "/proc/net/dev") {
+		t.Fatalf("probe script must read interfaces from /proc/net/dev")
 	}
 	obs, err := inst.ObservePolicy(context.Background())
 	if err != nil {

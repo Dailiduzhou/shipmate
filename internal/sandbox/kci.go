@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -26,6 +27,9 @@ type KCIConfig struct {
 	MaxFileBytes      int64         // 单文件读写上限
 	ExecTimeoutMax    time.Duration // 远端执行上限
 	PrewarmCount      int           // 预热池常备空实例数（一次性分配，绝不回收复用）
+	SandboxUID        int           // 沙箱内执行身份，默认 1000（GID 同步按此值断言）
+	SandboxHome       string        // 远端工作区根，默认 /home/user
+	ProbePath         string        // 探针脚本绝对路径，默认 <SandboxHome>/.sbx-probe
 }
 
 func (c *KCIConfig) normalize() error {
@@ -47,7 +51,39 @@ func (c *KCIConfig) normalize() error {
 	if c.ExecTimeoutMax <= 0 {
 		c.ExecTimeoutMax = 30 * time.Minute
 	}
+	if c.SandboxUID == 0 {
+		c.SandboxUID = 1000
+	}
+	if c.SandboxUID < 0 {
+		return fmt.Errorf("%w: kci sandbox uid invalid", ErrInvalidSpec)
+	}
+	if c.SandboxHome == "" {
+		c.SandboxHome = "/home/user"
+	}
+	c.SandboxHome = path.Clean(c.SandboxHome)
+	if !path.IsAbs(c.SandboxHome) || c.SandboxHome == "/" {
+		return fmt.Errorf("%w: kci sandbox home invalid", ErrInvalidSpec)
+	}
+	if c.ProbePath == "" {
+		c.ProbePath = path.Join(c.SandboxHome, ".sbx-probe")
+	}
+	c.ProbePath = path.Clean(c.ProbePath)
+	if _, err := c.probeRelPath(); err != nil {
+		return err
+	}
 	return nil
+}
+
+func (c *KCIConfig) probeRelPath() (string, error) {
+	prefix := c.SandboxHome + "/"
+	if !path.IsAbs(c.ProbePath) || !strings.HasPrefix(c.ProbePath, prefix) {
+		return "", fmt.Errorf("%w: kci probe path outside sandbox home", ErrInvalidSpec)
+	}
+	rel, err := ValidateRelPath(strings.TrimPrefix(c.ProbePath, prefix))
+	if err != nil {
+		return "", fmt.Errorf("%w: kci probe path invalid", ErrInvalidSpec)
+	}
+	return rel, nil
 }
 
 // KCIClient 是对 KCI 控制面的最小 REST 客户端（固定端点、禁跟随重定向、
@@ -394,7 +430,7 @@ func (p *KCIProvider) Create(ctx context.Context, spec SandboxSpec) (Instance, e
 	if spec.SessionID == "" {
 		return nil, fmt.Errorf("%w: session id required", ErrInvalidSpec)
 	}
-	env, err := BuildSandboxEnv("/home/dev", spec.Env)
+	env, err := BuildSandboxEnv(p.cfg.SandboxHome, spec.Env)
 	if err != nil {
 		return nil, err
 	}
@@ -412,6 +448,14 @@ func (p *KCIProvider) Create(ctx context.Context, spec SandboxSpec) (Instance, e
 		if cerr != nil {
 			return nil, cerr
 		}
+	}
+	probeRel, err := p.cfg.probeRelPath()
+	if err != nil {
+		return nil, err
+	}
+	if err := p.client.WriteFile(ctx, id, probeRel, []byte(kciProbeScript)); err != nil {
+		_, _ = p.client.Delete(context.Background(), id)
+		return nil, fmt.Errorf("%w: inject kci probe: %v", ErrIsolationSetup, err)
 	}
 	envMap := map[string]string{}
 	for _, kv := range env {
@@ -548,15 +592,16 @@ func (k *kciInstance) ExportSnapshot(ctx context.Context) (SnapshotRef, error) {
 func (k *kciInstance) ObservePolicy(ctx context.Context) (PolicyObservation, error) {
 	budget := DefaultExecBudget()
 	budget.WallClock = 20 * time.Second
-	res, err := k.Exec(ctx, []string{sandboxProbePath, "__sbx-probe"}, budget)
+	budget.OutputCapBytes = 64 * 1024
+	res, err := k.Exec(ctx, []string{"sh", k.client.cfg.ProbePath}, budget)
 	if err != nil {
 		return PolicyObservation{}, err
 	}
 	obs := PolicyObservation{
 		Backend:       "kci",
 		NetworkEgress: "denied",
-		UID:           sandboxUID,
-		GID:           sandboxGID,
+		UID:           k.client.cfg.SandboxUID,
+		GID:           k.client.cfg.SandboxUID,
 		ObservedAt:    time.Now().UTC(),
 	}
 	rep, perr := ParseProbeLine(strings.TrimSpace(string(res.Stdout)))
@@ -572,14 +617,62 @@ func (k *kciInstance) ObservePolicy(ctx context.Context) (PolicyObservation, err
 		obs.NetworkEgress = "alive"
 		obs.Violations = append(obs.Violations, "egress-reachable")
 	}
-	if rep.UID != sandboxUID {
-		obs.Violations = append(obs.Violations, fmt.Sprintf("uid=%d expected %d", rep.UID, sandboxUID))
+	if rep.UID != k.client.cfg.SandboxUID {
+		obs.Violations = append(obs.Violations, fmt.Sprintf("uid=%d expected %d", rep.UID, k.client.cfg.SandboxUID))
+	}
+	if rep.GID != k.client.cfg.SandboxUID {
+		obs.Violations = append(obs.Violations, fmt.Sprintf("gid=%d expected %d", rep.GID, k.client.cfg.SandboxUID))
+	}
+	for _, probeErr := range rep.Errors {
+		obs.Violations = append(obs.Violations, "probe-error:"+sanitizeLine(probeErr))
 	}
 	for _, hf := range rep.HostFiles {
 		obs.Violations = append(obs.Violations, "visible:"+hf)
 	}
+	if res.ExitCode != 0 {
+		obs.Violations = append(obs.Violations, fmt.Sprintf("probe-exit=%d", res.ExitCode))
+	}
+	if res.Truncated {
+		obs.Violations = append(obs.Violations, "probe-output-truncated")
+	}
 	return obs, nil
 }
+
+const kciProbeScript = `#!/bin/sh
+set -u
+
+uid=$(id -u)
+gid=$(id -g)
+interfaces=""
+for name in $(awk -F: 'NR > 2 {gsub(/[ \t]/, "", $1); print $1}' /proc/net/dev); do
+	interfaces="${interfaces}${interfaces:+,}\"${name}\""
+done
+
+egress_test=false
+errors=""
+timeout 1 bash -c "echo > /dev/tcp/203.0.113.1/9999" 2>/dev/null
+egress_rc=$?
+case "$egress_rc" in
+0)
+	egress_test=true
+	;;
+1 | 2 | 124)
+	;;
+*)
+	errors='"egress-probe-error"'
+	;;
+esac
+
+host_files=""
+for host_file in /root/.ssh /root/.ssh/authorized_keys /var/run/docker.sock /run/docker.sock /etc/student-app/secrets /etc/buildexecd /opt/buildexecd; do
+	if [ -e "$host_file" ] || [ -L "$host_file" ]; then
+		host_files="${host_files}${host_files:+,}\"${host_file}\""
+	fi
+done
+
+printf '{"uid":%s,"gid":%s,"interfaces":[%s],"egress_test":%s,"host_files":[%s],"errors":[%s]}\n' \
+	"$uid" "$gid" "$interfaces" "$egress_test" "$host_files" "$errors"
+`
 
 func (k *kciInstance) Destroy(ctx context.Context) (CleanupResult, error) {
 	existed, err := k.client.Delete(ctx, k.id)

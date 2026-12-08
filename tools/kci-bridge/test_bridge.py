@@ -10,12 +10,23 @@ from pathlib import Path
 from types import SimpleNamespace
 
 
+class FakeFileNotFoundException(Exception):
+    pass
+
+
+class FakeTimeoutException(Exception):
+    pass
+
+
 class FakeFiles:
     def __init__(self):
         self.data = {}
 
     def read(self, path, format="text"):
-        value = self.data[path]
+        try:
+            value = self.data[path]
+        except KeyError as exc:
+            raise FakeFileNotFoundException(path) from exc
         return value if format == "bytes" else value.decode()
 
     def write(self, path, data):
@@ -27,8 +38,8 @@ class FakeCommands:
         self.box = box
         self.calls = []
 
-    def run(self, command, envs=None, timeout=None):
-        self.calls.append((command, envs, timeout))
+    def run(self, command, envs=None, timeout=None, cwd=None):
+        self.calls.append((command, envs, timeout, cwd))
         if self.box.command_error is not None:
             raise self.box.command_error
         if command.startswith("find "):
@@ -69,6 +80,10 @@ class FakeSandbox:
 fake_e2b = types.ModuleType("e2b")
 fake_e2b.Sandbox = FakeSandbox
 sys.modules["e2b"] = fake_e2b
+fake_e2b_exceptions = types.ModuleType("e2b.exceptions")
+fake_e2b_exceptions.FileNotFoundException = FakeFileNotFoundException
+fake_e2b_exceptions.TimeoutException = FakeTimeoutException
+sys.modules["e2b.exceptions"] = fake_e2b_exceptions
 os.environ.update(
     BRIDGE_TOKEN="bridge-test-token",
     KCI_TEMPLATE_ID="template-test",
@@ -143,7 +158,7 @@ class BridgeTest(unittest.TestCase):
         self.assertTrue(payload["truncated"])
         self.assertEqual(
             box.commands.calls,
-            [("'printf' 'a b'", {"HOME": "/home/user"}, 30)],
+            [("'printf' 'a b'", {"HOME": "/home/user"}, 30, "/home/user")],
         )
 
     def test_exec_error_does_not_leak_secrets(self):
