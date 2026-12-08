@@ -96,3 +96,27 @@ PASS（60.14s，含冷启动）
 - 数据面**不走 envd**：`cn-beijing-6.instance.sandbox.ksyun.com` 在 ks 与平台运行时内均 `gaierror`，e2b SDK 只能建/删沙箱，`exec`/文件读写不可用；反向通道是当前环境下唯一可用的执行路径。
 - 未做镜像二次改造：自定义镜像从 `python:3.12-slim` 起，不继承 `sandbox-entrypoint.sh`，因此沙箱内没有官方 envd/ksadk；本项目不需要它们。
 - 模板绑定按 hello FIFO，单并发创建场景成立；并发创建需平台提供沙箱身份注入（`envVars` 已在控制面记录，但未验证是否进入容器环境）。
+
+## 托管到任意宿主（含 mac）
+
+桥不依赖 ks：任何能出网、能被沙箱回连的机器都能跑。仓库自带脚本：
+
+```bash
+# 容器方式（有 docker 的机器；ks 当前即此方式）
+sudo install -d -m 700 /etc/kci-bridge
+sudo tee /etc/kci-bridge/bridge.env >/dev/null <<'EOF'
+BRIDGE_TOKEN=<与 buildexecd 的 kci-token 一致>
+KCI_TEMPLATE_ID=13763f74-c8c9-4975-acf5-1fedbc9a5f08
+KCI_API_KEY=<KCI API Key>
+EXEC_MODE=reverse
+EOF
+sudo chmod 600 /etc/kci-bridge/bridge.env
+tools/kci-bridge/deploy.sh docker start     # 容器带 --restart unless-stopped，随 docker 起
+
+# venv 方式（mac 未装 docker）
+ENV_FILE=$HOME/.config/kci-bridge/bridge.env tools/kci-bridge/deploy.sh native start
+```
+
+换宿主只需两步：在沙箱模板的 agent 镜像里改 `BRIDGE_URL`（或在模板环境变量中注入），并确保 8080 可从公网回连。mac 上运行时记得路由器/防火墙放行该端口，且 `BRIDGE_URL` 用公网地址。
+
+更新 agent 镜像后需在控制台把模板指向新 tag：`tools/kci-agent/build-and-push.sh <tag>`。
