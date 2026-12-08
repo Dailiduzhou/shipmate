@@ -156,6 +156,10 @@ type sandboxConfig struct {
 	KCITokenFile           string
 	KCITemplates           kciTemplateFlag
 	KCIPrewarm             int
+	// KCISandboxHome/UID 描述远端模板内的执行身份；不同模板（官方 code 镜像、
+	// 自建 agent 镜像）落地路径不同，必须由部署方按模板声明。
+	KCISandboxHome string
+	KCISandboxUID  int
 }
 
 // fillDefaults 只补工程常量；模板与根目录由部署方显式给出。
@@ -335,6 +339,8 @@ func (p *sandboxPlane) initKCI(store *sandbox.SnapshotStore) error {
 		TemplateAllowlist: cfg.kciAllowlist(),
 		MaxFileBytes:      limits.MaxFileBytes,
 		ExecTimeoutMax:    cfg.Budget.WallClock,
+		SandboxHome:       cfg.KCISandboxHome,
+		SandboxUID:        cfg.KCISandboxUID,
 	}, store)
 	if err != nil {
 		return err

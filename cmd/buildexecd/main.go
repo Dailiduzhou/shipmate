@@ -141,6 +141,8 @@ func loadConfig(args []string) (config, error) {
 	fs.StringVar(&cfg.sandbox.KCIBaseURL, "kci-base-url", "", "KCI control-plane base URL (kci backend)")
 	fs.StringVar(&cfg.sandbox.KCITokenFile, "kci-token-file", "", "0400 file holding the KCI API token (kci backend)")
 	fs.Var(&cfg.sandbox.KCITemplates, "kci-template", "kci template name=allowed1,allowed2 (repeatable)")
+	fs.StringVar(&cfg.sandbox.KCISandboxHome, "kci-sandbox-home", "/home/user", "remote workdir root inside kci sandbox (default /home/user)")
+	fs.IntVar(&cfg.sandbox.KCISandboxUID, "kci-sandbox-uid", 1000, "remote execution uid inside kci sandbox (default 1000)")
 	fs.IntVar(&cfg.sandbox.KCIPrewarm, "kci-prewarm", 0, "prewarm pool size at startup (kci backend)")
 	fs.StringVar(&cfg.egressListen, "egress-listen", "", "loopback host:port for the restricted predownload proxy")
 	fs.Var(&cfg.egressAllowedHosts, "egress-allow-host", "allowed package source hostname (repeatable)")

@@ -18,7 +18,8 @@ from typing import Any
 import requests
 
 
-HOME = Path(os.environ.get("HOME", "/home/user"))
+HOME = Path(os.environ.get("HOME", "/home/dev"))
+DEFAULT_BRIDGE_URL = "http://<bridge-host>:8080"
 MAX_OUTPUT_BYTES = 64 * 1024 * 1024
 STOP = threading.Event()
 ACTIVE_PROCESS = None
@@ -242,7 +243,7 @@ def deliver_result(session: requests.Session, base_url: str, payload: dict[str, 
 
 def run_agent() -> None:
     global SESSION
-    base_url = os.environ["BRIDGE_URL"].rstrip("/")
+    base_url = os.environ.get("BRIDGE_URL", DEFAULT_BRIDGE_URL).rstrip("/")
     session = requests.Session()
     SESSION = session
     agent_id = None
