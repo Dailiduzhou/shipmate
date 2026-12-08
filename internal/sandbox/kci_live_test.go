@@ -72,8 +72,9 @@ func TestKCILiveRoundtrip(t *testing.T) {
 
 	// 负向断言：任务进程必须已降权且没有可提权的 cap，读不到 agent 进程环境。
 	probe := []string{"sh", "-c",
-		"id -u; grep -E '^(CapPrm|CapEff|CapAmb)' /proc/self/status; " +
-			"pid=; for d in /proc/[0-9]*; do tr '\\0' ' ' < \"$d/cmdline\" 2>/dev/null | grep -q agent.py && pid=${d#/proc/} && break; done; " +
+		"id -u; grep -E '^(CapPrm|CapEff|CapAmb|NoNewPrivs)' /proc/self/status; " +
+			"pid=; for d in /proc/[0-9]*; do n=${d#/proc/}; [ \"$n\" = \"$$\" ] && continue; " +
+			"tr '\\0' ' ' < \"$d/cmdline\" 2>/dev/null | grep -q agent.py && pid=$n && break; done; " +
 			"echo agent_pid=$pid; cat /proc/${pid:-1}/environ >/dev/null 2>&1; echo environ_rc=$?"}
 	pres, err := inst.Exec(ctx, probe, DefaultExecBudget())
 	if err != nil {
@@ -84,7 +85,7 @@ func TestKCILiveRoundtrip(t *testing.T) {
 	if !strings.Contains(out, "\n1000\n") && !strings.HasPrefix(out, "1000\n") {
 		t.Fatalf("task uid not 1000: %q", out)
 	}
-	for _, capLine := range []string{"CapPrm:\t0000000000000000", "CapEff:\t0000000000000000", "CapAmb:\t0000000000000000"} {
+	for _, capLine := range []string{"CapPrm:\t0000000000000000", "CapEff:\t0000000000000000", "CapAmb:\t0000000000000000", "NoNewPrivs:\t1"} {
 		if !strings.Contains(out, capLine) {
 			t.Fatalf("capability not cleared: %q", out)
 		}
