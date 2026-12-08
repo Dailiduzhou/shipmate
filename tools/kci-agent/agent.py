@@ -23,6 +23,7 @@ import requests
 
 HOME = Path(os.environ.get("HOME", "/home/dev"))
 AGENT_TOKEN = os.environ.get("AGENT_TOKEN", "")
+AGENT_VERSION = os.environ.get("AGENT_VERSION", "dev")
 MAX_OUTPUT_BYTES = 64 * 1024 * 1024
 STOP = threading.Event()
 ACTIVE_PROCESS = None
@@ -346,7 +347,7 @@ def run_agent() -> None:
             if agent_id is None:
                 response = session.post(
                     base_url + "/agent/hello",
-                    json={"name": socket.gethostname(), "home": str(HOME)},
+                    json={"name": socket.gethostname(), "home": str(HOME), "version": AGENT_VERSION},
                     headers=auth_headers(),
                     timeout=15,
                 )

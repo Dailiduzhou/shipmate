@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import hmac
+import logging
 import io
 import json
 import os
@@ -29,6 +30,10 @@ from flask import Flask, Response, jsonify, request
 from werkzeug.wsgi import FileWrapper
 
 app = Flask(__name__)
+logging.basicConfig(
+    level=os.environ.get("LOG_LEVEL", "INFO"),
+    format="%(asctime)s %(levelname)s %(message)s",
+)
 app.config["MAX_CONTENT_LENGTH"] = 64 * 1024 * 1024
 BRIDGE_TOKEN = os.environ["BRIDGE_TOKEN"]
 AGENT_TOKEN = os.environ.get("AGENT_TOKEN", "")
@@ -442,6 +447,9 @@ def agent_hello() -> Any:
     home_value = body.get("home")
     if not isinstance(home_value, str):
         return jsonify(error="invalid home"), 400
+    agent_version = body.get("version", "unknown")
+    if not isinstance(agent_version, str):
+        agent_version = "unknown"
     home = PurePosixPath(home_value)
     if not home.is_absolute() or str(home) == "/":
         return jsonify(error="invalid home"), 400
@@ -449,6 +457,7 @@ def agent_hello() -> Any:
     with _agent_condition:
         _agents[agent_id] = {
             "name": name,
+            "version": agent_version,
             "home": home,
             "created_at": time.monotonic(),
             "last_seen": time.monotonic(),
@@ -459,6 +468,7 @@ def agent_hello() -> Any:
         }
         _idle_agents.append(agent_id)
         _agent_condition.notify_all()
+    app.logger.info("agent hello name=%s version=%s id=%s", name, agent_version, agent_id[:8])
     return jsonify(agent_id=agent_id)
 
 

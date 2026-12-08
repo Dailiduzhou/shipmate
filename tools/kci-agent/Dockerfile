@@ -1,6 +1,7 @@
 FROM python:3.12-slim
 ARG BRIDGE_URL=""
 ARG AGENT_TOKEN=""
+ARG AGENT_VERSION="dev"
 # dev(1000) 是任务执行身份，也是探针断言的 uid；agent 本体以 root 起，
 # 才能用 setpriv 降到 1000——0->1000 的转换由内核清空 cap，任务无法升回。
 RUN apt-get update \
@@ -16,5 +17,6 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     TASK_UID=1000 \
     TASK_GID=1000 \
     BRIDGE_URL=${BRIDGE_URL} \
-    AGENT_TOKEN=${AGENT_TOKEN}
+    AGENT_TOKEN=${AGENT_TOKEN} \
+    AGENT_VERSION=${AGENT_VERSION}
 CMD ["python", "/app/agent.py"]

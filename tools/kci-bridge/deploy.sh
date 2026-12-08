@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 部署 KCI 桥：Docker 宿主（ks / 任意有 docker 的机器）一键起停。
 # 用法：deploy.sh {docker|native} [start|stop|restart|status]
-#   docker  容器方式，需 DOCKER_IMAGE（默认 hub.kce.ksyun.com/shipmate/kci-bridge:v11）
+#   docker  容器方式，需 DOCKER_IMAGE（默认 hub.kce.ksyun.com/shipmate/kci-bridge:v12）
 #   native  venv 直跑（mac 无 docker 时用），需 python3.10+ 与已装依赖
 set -euo pipefail
 
@@ -9,7 +9,7 @@ MODE=${1:-docker}
 ACTION=${2:-start}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ENV_FILE=${ENV_FILE:-/etc/kci-bridge/bridge.env}
-IMAGE=${DOCKER_IMAGE:-hub.kce.ksyun.com/shipmate/kci-bridge:v11}
+IMAGE=${DOCKER_IMAGE:-hub.kce.ksyun.com/shipmate/kci-bridge:v12}
 PORT=${BRIDGE_PORT:-8080}
 NAME=kci-bridge
 
