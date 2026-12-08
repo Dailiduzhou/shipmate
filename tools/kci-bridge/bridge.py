@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import base64
 import hmac
+import json
 import os
 import tarfile
 import tempfile
+import threading
 import time
 from pathlib import PurePosixPath
 from typing import Any
@@ -34,6 +36,8 @@ MAX_EXPORT_TOTAL_BYTES = 1024 * 1024 * 1024
 MAX_EXPORT_FILES = 200_000
 
 _sandboxes: dict[str, Sandbox] = {}
+_active_sessions: set[str] = set()
+_session_guard = threading.Lock()
 
 
 def _auth() -> bool:
@@ -74,7 +78,10 @@ def _remote_path(raw: str) -> str:
 def _canonical_path(box: Sandbox, raw: str) -> str:
     remote = _remote_path(raw)
     result = box.commands.run(
-        f"realpath -m -- {_shquote(remote)}", timeout=10, cwd=str(SANDBOX_HOME)
+        f"realpath -m -- {_shquote(remote)}",
+        timeout=10,
+        cwd=str(SANDBOX_HOME),
+        shell=["/bin/sh", "-c"],
     )
     if result.exit_code != 0:
         raise RuntimeError("realpath failed")
@@ -108,6 +115,13 @@ def create() -> Any:
         return jsonify(error="unauthorized"), 401
     try:
         body = _json_body()
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    return _create(body)
+
+
+def _create(body: dict[str, Any]) -> Any:
+    try:
         ttl = _bounded_int(body, "ttl_seconds", 3600, 86400)
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
@@ -132,11 +146,18 @@ def exec_cmd(sid: str) -> Any:
     if not _auth():
         return jsonify(error="unauthorized"), 401
     try:
+        body = _json_body()
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    return _exec(sid, body)
+
+
+def _exec(sid: str, body: dict[str, Any]) -> Any:
+    try:
         box = _sbx(sid)
     except KeyError:
         return jsonify(error="not found"), 404
     try:
-        body = _json_body()
         argv = body.get("argv")
         if (
             not isinstance(argv, list)
@@ -161,6 +182,7 @@ def exec_cmd(sid: str) -> Any:
             envs=env,
             timeout=budget,
             cwd=str(SANDBOX_HOME),
+            shell=["/bin/sh", "-c"],
         )
     except TimeoutException:
         return jsonify(
@@ -194,7 +216,10 @@ def exec_cmd(sid: str) -> Any:
 def read_file(sid: str) -> Any:
     if not _auth():
         return jsonify(error="unauthorized"), 401
-    path = request.args.get("path", "")
+    return _read_file(sid, request.args.get("path", ""))
+
+
+def _read_file(sid: str, path: str) -> Any:
     try:
         box = _sbx(sid)
     except KeyError:
@@ -216,7 +241,10 @@ def read_file(sid: str) -> Any:
 def write_file(sid: str) -> Any:
     if not _auth():
         return jsonify(error="unauthorized"), 401
-    path = request.args.get("path", "")
+    return _write_file(sid, request.args.get("path", ""), request.get_data(cache=False))
+
+
+def _write_file(sid: str, path: str, data: bytes) -> Any:
     try:
         box = _sbx(sid)
     except KeyError:
@@ -226,7 +254,7 @@ def write_file(sid: str) -> Any:
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
     try:
-        box.files.write(remote, request.get_data(cache=False))
+        box.files.write(remote, data)
     except Exception:  # noqa: BLE001 - SDK 异常转换为固定上游错误
         return _upstream_error("write file")
     return jsonify(ok=True)
@@ -237,6 +265,10 @@ def export(sid: str) -> Any:
     """打包沙箱工作目录为 tar 流（供宿主算 snapshot_id 与做构建上下文）。"""
     if not _auth():
         return jsonify(error="unauthorized"), 401
+    return _export(sid)
+
+
+def _export(sid: str) -> Any:
     try:
         box = _sbx(sid)
     except KeyError:
@@ -247,6 +279,7 @@ def export(sid: str) -> Any:
             f"find {_shquote(str(SANDBOX_HOME))} -type f -printf '%P\\0'",
             timeout=60,
             cwd=str(SANDBOX_HOME),
+            shell=["/bin/sh", "-c"],
         )
         if listing.exit_code != 0:
             return _upstream_error("list export files")
@@ -298,6 +331,10 @@ def export(sid: str) -> Any:
 def kill(sid: str) -> Any:
     if not _auth():
         return jsonify(error="unauthorized"), 401
+    return _delete(sid)
+
+
+def _delete(sid: str) -> Any:
     try:
         box = _sbx(sid)
     except KeyError:
@@ -310,6 +347,100 @@ def kill(sid: str) -> Any:
     return "", 204
 
 
+def _dispatch(operation: dict[str, Any]) -> Any:
+    op = operation.get("op")
+    if op == "create":
+        return _create(operation)
+    sandbox_id = operation.get("sandbox_id")
+    if not isinstance(sandbox_id, str) or not sandbox_id:
+        raise ValueError("invalid sandbox_id")
+    if op == "exec":
+        return _exec(sandbox_id, operation)
+    if op in ("read_file", "write_file"):
+        path = operation.get("path")
+        if not isinstance(path, str):
+            raise ValueError("invalid path")
+        if op == "read_file":
+            return _read_file(sandbox_id, path)
+        encoded = operation.get("data_b64")
+        if not isinstance(encoded, str):
+            raise ValueError("invalid data_b64")
+        try:
+            data = base64.b64decode(encoded, validate=True)
+        except ValueError as exc:
+            raise ValueError("invalid data_b64") from exc
+        return _write_file(sandbox_id, path, data)
+    if op == "export":
+        return _export(sandbox_id)
+    if op == "delete":
+        return _delete(sandbox_id)
+    raise ValueError("unsupported op")
+
+
+def _runtime_envelope(result: Any, session_id: Any) -> Any:
+    return jsonify(
+        response=json.dumps(result, ensure_ascii=True, separators=(",", ":")),
+        session_id=session_id,
+    )
+
+
+@app.post("/invocations")
+def invocations() -> Any:
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return _runtime_envelope({"error": "invalid json object"}, None), 400
+    session_id = body.get("session_id")
+    raw_operation = body.get("input", body)
+    if isinstance(raw_operation, str):
+        try:
+            operation = json.loads(raw_operation)
+        except json.JSONDecodeError:
+            return _runtime_envelope({"error": "invalid input"}, session_id), 400
+    else:
+        operation = raw_operation
+    if not isinstance(operation, dict):
+        return _runtime_envelope({"error": "invalid input"}, session_id), 400
+    if session_id is None:
+        session_id = operation.get("session_id")
+    if not isinstance(session_id, str) or not session_id:
+        return _runtime_envelope({"error": "invalid session_id"}, session_id), 400
+    with _session_guard:
+        if session_id in _active_sessions:
+            return _runtime_envelope({"error": "session busy"}, session_id), 409
+        _active_sessions.add(session_id)
+    try:
+        try:
+            response = app.make_response(_dispatch(operation))
+        except ValueError as exc:
+            return _runtime_envelope({"error": str(exc)}, session_id), 400
+        try:
+            response.direct_passthrough = False
+            raw = response.get_data()
+            if response.is_json:
+                result = response.get_json()
+            elif response.status_code == 204:
+                result = {}
+            else:
+                result = {
+                    "body_b64": base64.b64encode(raw).decode(),
+                    "content_type": response.mimetype,
+                }
+            status = response.status_code
+        finally:
+            response.close()
+        if isinstance(result, dict) and result.get("timed_out") is True:
+            status = 504
+        elif 200 <= status < 300:
+            status = 200
+        elif status not in (400, 409, 504):
+            status = 502
+        return _runtime_envelope(result, session_id), status
+    finally:
+        with _session_guard:
+            _active_sessions.remove(session_id)
+
+
+@app.get("/")
 @app.get("/healthz")
 def healthz() -> Any:
     return jsonify(ok=True, template=TEMPLATE)
@@ -319,5 +450,9 @@ def _shquote(arg: str) -> str:
     return "'" + arg.replace("'", "'\"'\"'") + "'"
 
 
+def _port() -> int:
+    return int(os.environ.get("PORT") or os.environ.get("_FAAS_RUNTIME_PORT") or "8000")
+
+
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))
+    app.run(host="0.0.0.0", port=_port())

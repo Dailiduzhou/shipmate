@@ -632,3 +632,127 @@ func TestKCIProviderProbeInjectionFailureDestroysInstance(t *testing.T) {
 		t.Fatalf("DELETE count = %d, want 1", deletes)
 	}
 }
+
+func TestKCIAgentGatewayConfigValidation(t *testing.T) {
+	valid := KCIConfig{
+		TemplateAllowlist: []string{"default"},
+		AgentGateway: &AgentGateway{
+			BaseURL: "https://agent.example", APIKey: "gateway-key", Model: "bridge-model",
+		},
+	}
+	client, err := NewKCIClient(valid)
+	if err != nil {
+		t.Fatalf("gateway-only config: %v", err)
+	}
+	if client.cfg.BaseURL != "" || client.cfg.APIToken != "" {
+		t.Fatalf("gateway config mutated direct REST fields: %+v", client.cfg)
+	}
+	for name, gateway := range map[string]AgentGateway{
+		"base url": {APIKey: "k", Model: "m"},
+		"api key":  {BaseURL: "https://agent.example", Model: "m"},
+		"model":    {BaseURL: "https://agent.example", APIKey: "k"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := valid
+			cfg.AgentGateway = &gateway
+			if _, err := NewKCIClient(cfg); !errors.Is(err, ErrInvalidSpec) {
+				t.Fatalf("NewKCIClient error = %v, want ErrInvalidSpec", err)
+			}
+		})
+	}
+}
+
+func TestKCIAgentGatewayOperations(t *testing.T) {
+	var ops []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/responses" {
+			t.Fatalf("request = %s %s", r.Method, r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer gateway-key" {
+			t.Fatalf("Authorization = %q", r.Header.Get("Authorization"))
+		}
+		var envelope struct {
+			Model string `json:"model"`
+			Input string `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&envelope); err != nil {
+			t.Fatalf("envelope: %v", err)
+		}
+		if envelope.Model != "bridge-model" {
+			t.Fatalf("model = %q", envelope.Model)
+		}
+		var operation map[string]any
+		if err := json.Unmarshal([]byte(envelope.Input), &operation); err != nil {
+			t.Fatalf("input is not op JSON: %v", err)
+		}
+		op := operation["op"].(string)
+		ops = append(ops, op)
+		var result string
+		switch op {
+		case "create":
+			result = `{"id":"sbx-gw"}`
+		case "exec":
+			result = `{"exit_code":0,"stdout_b64":"` + base64.StdEncoding.EncodeToString([]byte("out")) + `"}`
+		case "write_file":
+			if operation["data_b64"] != base64.StdEncoding.EncodeToString([]byte("payload")) {
+				t.Fatalf("write data_b64 = %q", operation["data_b64"])
+			}
+			result = `{"ok":true}`
+		case "read_file":
+			result = `{"body_b64":"` + base64.StdEncoding.EncodeToString([]byte("payload")) + `","content_type":"application/octet-stream"}`
+		case "export":
+			result = `{"body_b64":"` + base64.StdEncoding.EncodeToString([]byte("tar-bytes")) + `","content_type":"application/x-tar"}`
+		case "delete":
+			result = `{}`
+		default:
+			t.Fatalf("unexpected op %q", op)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"output": []any{map[string]any{
+				"role":    "assistant",
+				"content": []any{map[string]any{"type": "output_text", "text": result}},
+			}},
+		})
+	}))
+	defer srv.Close()
+	cfg := kciTestConfig("")
+	cfg.BaseURL = ""
+	cfg.APIToken = ""
+	cfg.AgentGateway = &AgentGateway{BaseURL: srv.URL, APIKey: "gateway-key", Model: "bridge-model"}
+	client, err := NewKCIClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	id, err := client.Create(ctx, "default", "session-1", time.Minute)
+	if err != nil || id != "sbx-gw" {
+		t.Fatalf("Create = %q, %v", id, err)
+	}
+	execResult, err := client.Exec(ctx, id, []string{"printf", "out"}, ExecBudget{}, nil)
+	if err != nil || string(execResult.Stdout) != "out" {
+		t.Fatalf("Exec = %+v, %v", execResult, err)
+	}
+	if err := client.WriteFile(ctx, id, "a.txt", []byte("payload")); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	data, err := client.ReadFile(ctx, id, "a.txt")
+	if err != nil || string(data) != "payload" {
+		t.Fatalf("ReadFile = %q, %v", data, err)
+	}
+	stream, err := client.ExportStream(ctx, id)
+	if err != nil {
+		t.Fatalf("ExportStream: %v", err)
+	}
+	archive, err := io.ReadAll(stream)
+	stream.Close()
+	if err != nil || string(archive) != "tar-bytes" {
+		t.Fatalf("export = %q, %v", archive, err)
+	}
+	existed, err := client.Delete(ctx, id)
+	if err != nil || !existed {
+		t.Fatalf("Delete = %v, %v", existed, err)
+	}
+	if got := strings.Join(ops, ","); got != "create,exec,write_file,read_file,export,delete" {
+		t.Fatalf("ops = %s", got)
+	}
+}

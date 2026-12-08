@@ -1,11 +1,14 @@
 import base64
 import importlib.util
 import io
+import json
 import os
 import sys
 import tarfile
+import threading
 import types
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -55,8 +58,8 @@ class FakeCommands:
         self.box = box
         self.calls = []
 
-    def run(self, command, envs=None, timeout=None, cwd=None):
-        self.calls.append((command, envs, timeout, cwd))
+    def run(self, command, envs=None, timeout=None, cwd=None, shell=None):
+        self.calls.append((command, envs, timeout, cwd, shell))
         if self.box.command_error is not None:
             raise self.box.command_error
         if command.startswith("find "):
@@ -180,7 +183,15 @@ class BridgeTest(unittest.TestCase):
         self.assertTrue(payload["truncated"])
         self.assertEqual(
             box.commands.calls,
-            [("'printf' 'a b'", {"HOME": "/home/user"}, 30, "/home/user")],
+            [
+                (
+                    "'printf' 'a b'",
+                    {"HOME": "/home/user"},
+                    30,
+                    "/home/user",
+                    ["/bin/sh", "-c"],
+                )
+            ],
         )
 
     def test_exec_error_does_not_leak_secrets(self):
@@ -260,6 +271,85 @@ class BridgeTest(unittest.TestCase):
         response = self.client.delete("/v1/sandboxes/sbx-1", headers=self.auth)
         self.assertEqual(response.status_code, 502)
         self.assertIn("sbx-1", bridge._sandboxes)
+
+    def test_runtime_health_and_exec_response(self):
+        self.assertEqual(self.client.get("/").status_code, 200)
+        self.assertEqual(self.client.get("/healthz").status_code, 200)
+        box = self.register()
+        box.stdout = "ok"
+        operation = {
+            "op": "exec",
+            "sandbox_id": box.sandbox_id,
+            "argv": ["printf", "ok"],
+        }
+        response = self.client.post(
+            "/invocations",
+            json={"input": json.dumps(operation), "session_id": "runtime-session"},
+        )
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+        self.assertEqual(payload["session_id"], "runtime-session")
+        result = json.loads(payload["response"])
+        self.assertEqual(base64.b64decode(result["stdout_b64"]), b"ok")
+
+    def test_runtime_read_file_uses_base64_json(self):
+        box = self.register()
+        box.files.data["/home/user/a.bin"] = b"\x00\xff"
+        response = self.client.post(
+            "/invocations",
+            json={
+                "op": "read_file",
+                "sandbox_id": box.sandbox_id,
+                "path": "a.bin",
+                "session_id": "runtime-session",
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        result = json.loads(response.get_json()["response"])
+        self.assertEqual(base64.b64decode(result["body_b64"]), b"\x00\xff")
+
+    def test_runtime_rejects_bad_input_and_maps_timeout(self):
+        response = self.client.post("/invocations", data="not-json", content_type="application/json")
+        self.assertEqual(response.status_code, 400)
+        box = self.register()
+        box.command_error = FakeTimeoutException("timeout")
+        response = self.client.post(
+            "/invocations",
+            json={
+                "op": "exec",
+                "sandbox_id": box.sandbox_id,
+                "argv": ["sleep", "2"],
+                "session_id": "runtime-session",
+            },
+        )
+        self.assertEqual(response.status_code, 504)
+
+    def test_runtime_same_session_conflict(self):
+        self.register()
+        entered = threading.Event()
+        release = threading.Event()
+
+        def blocking_exec(sid, body):
+            entered.set()
+            release.wait(2)
+            return {"exit_code": 0}, 200
+
+        operation = {
+            "op": "exec",
+            "sandbox_id": "sbx-1",
+            "argv": ["true"],
+            "session_id": "shared-session",
+        }
+        with mock.patch.object(bridge, "_exec", side_effect=blocking_exec):
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                first = executor.submit(
+                    lambda: bridge.app.test_client().post("/invocations", json=operation)
+                )
+                self.assertTrue(entered.wait(1))
+                second = self.client.post("/invocations", json=operation)
+                self.assertEqual(second.status_code, 409)
+                release.set()
+                self.assertEqual(first.result(2).status_code, 200)
 
 
 if __name__ == "__main__":
