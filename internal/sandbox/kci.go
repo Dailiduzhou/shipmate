@@ -449,13 +449,9 @@ func (p *KCIProvider) Create(ctx context.Context, spec SandboxSpec) (Instance, e
 			return nil, cerr
 		}
 	}
-	probeRel, err := p.cfg.probeRelPath()
-	if err != nil {
-		return nil, err
-	}
-	if err := p.client.WriteFile(ctx, id, probeRel, []byte(kciProbeScript)); err != nil {
+	if err := injectKCIProbe(ctx, p.client, id); err != nil {
 		_, _ = p.client.Delete(context.Background(), id)
-		return nil, fmt.Errorf("%w: inject kci probe: %v", ErrIsolationSetup, err)
+		return nil, err
 	}
 	envMap := map[string]string{}
 	for _, kv := range env {
@@ -590,6 +586,9 @@ func (k *kciInstance) ExportSnapshot(ctx context.Context) (SnapshotRef, error) {
 }
 
 func (k *kciInstance) ObservePolicy(ctx context.Context) (PolicyObservation, error) {
+	if err := injectKCIProbe(ctx, k.client, k.id); err != nil {
+		return PolicyObservation{}, err
+	}
 	budget := DefaultExecBudget()
 	budget.WallClock = 20 * time.Second
 	budget.OutputCapBytes = 64 * 1024
@@ -636,6 +635,17 @@ func (k *kciInstance) ObservePolicy(ctx context.Context) (PolicyObservation, err
 		obs.Violations = append(obs.Violations, "probe-output-truncated")
 	}
 	return obs, nil
+}
+
+func injectKCIProbe(ctx context.Context, client *KCIClient, id string) error {
+	probeRel, err := client.cfg.probeRelPath()
+	if err != nil {
+		return err
+	}
+	if err := client.WriteFile(ctx, id, probeRel, []byte(kciProbeScript)); err != nil {
+		return fmt.Errorf("%w: inject kci probe: %v", ErrIsolationSetup, err)
+	}
+	return nil
 }
 
 const kciProbeScript = `#!/bin/sh

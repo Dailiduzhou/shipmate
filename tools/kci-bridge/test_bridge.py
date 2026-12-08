@@ -8,6 +8,7 @@ import types
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 
 class FakeFileNotFoundException(Exception):
@@ -16,6 +17,20 @@ class FakeFileNotFoundException(Exception):
 
 class FakeTimeoutException(Exception):
     pass
+
+
+class FakeStream:
+    def __init__(self, value):
+        self.value = value
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        pass
+
+    def __iter__(self):
+        return iter((self.value,))
 
 
 class FakeFiles:
@@ -27,6 +42,8 @@ class FakeFiles:
             value = self.data[path]
         except KeyError as exc:
             raise FakeFileNotFoundException(path) from exc
+        if format == "stream":
+            return FakeStream(value)
         return value if format == "bytes" else value.decode()
 
     def write(self, path, data):
@@ -44,6 +61,9 @@ class FakeCommands:
             raise self.box.command_error
         if command.startswith("find "):
             return SimpleNamespace(stdout=self.box.find_output, stderr="", exit_code=0)
+        if command.startswith("realpath "):
+            output = self.box.realpath_output or command.rsplit("'", 2)[1]
+            return SimpleNamespace(stdout=output + "\n", stderr="", exit_code=0)
         return SimpleNamespace(
             stdout=self.box.stdout,
             stderr=self.box.stderr,
@@ -63,6 +83,7 @@ class FakeSandbox:
         self.stderr = ""
         self.exit_code = 0
         self.command_error = None
+        self.realpath_output = None
         self.kill_error = None
         self.killed = False
 
@@ -127,6 +148,7 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(template, "template-test")
         self.assertEqual(kwargs["timeout"], 90)
         self.assertEqual(kwargs["api_key"], "kci-test-key")
+        self.assertIs(kwargs["allow_internet_access"], False)
 
     def test_create_rejects_wrong_template_and_network(self):
         for body in (
@@ -191,6 +213,15 @@ class BridgeTest(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 400)
 
+    def test_file_rejects_symlink_escape(self):
+        box = self.register()
+        box.realpath_output = "/etc/passwd"
+        response = self.client.get(
+            "/v1/sandboxes/sbx-1/file?path=link", headers=self.auth
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(box.files.data, {})
+
     def test_export_returns_workspace_tar_without_probe(self):
         box = self.register()
         box.find_output = ".sbx-probe\0dir/a.bin\0"
@@ -200,9 +231,19 @@ class BridgeTest(unittest.TestCase):
         }
         response = self.client.post("/v1/sandboxes/sbx-1/export", headers=self.auth)
         self.assertEqual(response.status_code, 200)
-        with tarfile.open(fileobj=io.BytesIO(response.data), mode="r:") as archive:
+        payload = response.data
+        response.close()
+        with tarfile.open(fileobj=io.BytesIO(payload), mode="r:") as archive:
             self.assertEqual(archive.getnames(), ["dir/a.bin"])
             self.assertEqual(archive.extractfile("dir/a.bin").read(), b"payload")
+
+    def test_export_enforces_file_limit(self):
+        box = self.register()
+        box.find_output = "big.bin\0"
+        box.files.data = {"/home/user/big.bin": b"123456789"}
+        with mock.patch.object(bridge, "MAX_EXPORT_FILE_BYTES", 8):
+            response = self.client.post("/v1/sandboxes/sbx-1/export", headers=self.auth)
+        self.assertEqual(response.status_code, 413)
 
     def test_delete_contract(self):
         response = self.client.delete("/v1/sandboxes/missing", headers=self.auth)

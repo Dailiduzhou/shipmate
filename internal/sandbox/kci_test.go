@@ -535,6 +535,15 @@ func TestKCIProviderInjectsProbeAndObservesConfiguredIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ObservePolicy: %v", err)
 	}
+	var probeUploads int
+	for _, req := range f.requests() {
+		if req.method == http.MethodPut {
+			probeUploads++
+		}
+	}
+	if probeUploads != 2 {
+		t.Fatalf("probe uploads after ObservePolicy = %d, want create plus re-injection", probeUploads)
+	}
 	if len(obs.Violations) != 0 {
 		t.Fatalf("ObservePolicy violations = %v", obs.Violations)
 	}

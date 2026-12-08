@@ -8,9 +8,9 @@ from __future__ import annotations
 
 import base64
 import hmac
-import io
 import os
 import tarfile
+import tempfile
 import time
 from pathlib import PurePosixPath
 from typing import Any
@@ -18,6 +18,7 @@ from typing import Any
 from e2b import Sandbox
 from e2b.exceptions import FileNotFoundException, TimeoutException
 from flask import Flask, Response, jsonify, request
+from werkzeug.wsgi import FileWrapper
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 64 * 1024 * 1024
@@ -25,7 +26,12 @@ BRIDGE_TOKEN = os.environ["BRIDGE_TOKEN"]
 TEMPLATE = os.environ["KCI_TEMPLATE_ID"]
 API_KEY = os.environ["KCI_API_KEY"]
 API_URL = os.environ.get("KCI_API_URL", "https://mgr.cn-beijing-6.sandbox.ksyun.com")
-SANDBOX_HOME = PurePosixPath("/home/user")
+SANDBOX_HOME = PurePosixPath(os.environ.get("SANDBOX_HOME", "/home/user"))
+if not SANDBOX_HOME.is_absolute() or str(SANDBOX_HOME) == "/":
+    raise RuntimeError("SANDBOX_HOME must be an absolute non-root path")
+MAX_EXPORT_FILE_BYTES = 64 * 1024 * 1024
+MAX_EXPORT_TOTAL_BYTES = 1024 * 1024 * 1024
+MAX_EXPORT_FILES = 200_000
 
 _sandboxes: dict[str, Sandbox] = {}
 
@@ -65,6 +71,19 @@ def _remote_path(raw: str) -> str:
     return str(SANDBOX_HOME.joinpath(rel))
 
 
+def _canonical_path(box: Sandbox, raw: str) -> str:
+    remote = _remote_path(raw)
+    result = box.commands.run(
+        f"realpath -m -- {_shquote(remote)}", timeout=10, cwd=str(SANDBOX_HOME)
+    )
+    if result.exit_code != 0:
+        raise RuntimeError("realpath failed")
+    canonical = PurePosixPath((result.stdout or "").strip())
+    if canonical == SANDBOX_HOME or SANDBOX_HOME not in canonical.parents:
+        raise ValueError("file path leaves sandbox home")
+    return str(canonical)
+
+
 def _bytes(value: Any) -> bytes:
     if value is None:
         return b""
@@ -77,6 +96,10 @@ def _bytes(value: Any) -> bytes:
 
 def _upstream_error(operation: str) -> tuple[Any, int]:
     return jsonify(error=f"{operation} failed"), 502
+
+
+class ExportLimitError(Exception):
+    pass
 
 
 @app.post("/v1/sandboxes")
@@ -96,6 +119,7 @@ def create() -> Any:
             api_key=API_KEY,
             api_url=API_URL,
             timeout=ttl,
+            allow_internet_access=False,
         )
     except Exception:  # noqa: BLE001 - SDK 异常转换为固定上游错误
         return _upstream_error("create sandbox")
@@ -176,7 +200,7 @@ def read_file(sid: str) -> Any:
     except KeyError:
         return jsonify(error="not found"), 404
     try:
-        remote = _remote_path(path)
+        remote = _canonical_path(box, path)
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
     try:
@@ -198,7 +222,7 @@ def write_file(sid: str) -> Any:
     except KeyError:
         return jsonify(error="not found"), 404
     try:
-        remote = _remote_path(path)
+        remote = _canonical_path(box, path)
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
     try:
@@ -217,7 +241,7 @@ def export(sid: str) -> Any:
         box = _sbx(sid)
     except KeyError:
         return jsonify(error="not found"), 404
-    buf = io.BytesIO()
+    buf = tempfile.TemporaryFile()
     try:
         listing = box.commands.run(
             f"find {_shquote(str(SANDBOX_HOME))} -type f -printf '%P\\0'",
@@ -226,21 +250,48 @@ def export(sid: str) -> Any:
         )
         if listing.exit_code != 0:
             return _upstream_error("list export files")
+        file_count = 0
+        total_bytes = 0
         with tarfile.open(fileobj=buf, mode="w") as tar:
             for rel in (listing.stdout or "").split("\0"):
                 if not rel or rel == ".sbx-probe":
                     continue
-                data = box.files.read(_remote_path(rel), format="bytes")
-                payload = _bytes(data)
-                info = tarfile.TarInfo(rel)
-                info.size = len(payload)
-                info.mode = 0o644
-                info.mtime = 0
-                tar.addfile(info, io.BytesIO(payload))
+                file_count += 1
+                if file_count > MAX_EXPORT_FILES:
+                    raise ExportLimitError("export file count exceeded")
+                with tempfile.TemporaryFile() as payload:
+                    size = 0
+                    with box.files.read(
+                        _canonical_path(box, rel), format="stream"
+                    ) as stream:
+                        for chunk in stream:
+                            size += len(chunk)
+                            if size > MAX_EXPORT_FILE_BYTES:
+                                raise ExportLimitError("export file too large")
+                            payload.write(chunk)
+                    total_bytes += size
+                    if total_bytes > MAX_EXPORT_TOTAL_BYTES:
+                        raise ExportLimitError("export total size exceeded")
+                    payload.seek(0)
+                    info = tarfile.TarInfo(rel)
+                    info.size = size
+                    info.mode = 0o644
+                    info.mtime = 0
+                    tar.addfile(info, payload)
+    except ExportLimitError as exc:
+        buf.close()
+        return jsonify(error=str(exc)), 413
     except Exception:  # noqa: BLE001 - 导出中断时返回上游错误
+        buf.close()
         return _upstream_error("export")
     buf.seek(0)
-    return Response(buf.read(), mimetype="application/x-tar")
+    response = Response(
+        FileWrapper(buf, buffer_size=64 * 1024),
+        mimetype="application/x-tar",
+        direct_passthrough=True,
+    )
+    response.call_on_close(buf.close)
+    return response
 
 
 @app.delete("/v1/sandboxes/<sid>")
