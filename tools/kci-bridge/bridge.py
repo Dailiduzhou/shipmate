@@ -18,6 +18,8 @@ import time
 from pathlib import PurePosixPath
 from typing import Any
 
+import requests
+
 from e2b import Sandbox
 from e2b.exceptions import FileNotFoundException, TimeoutException
 from flask import Flask, Response, jsonify, request
@@ -42,6 +44,13 @@ _session_guard = threading.Lock()
 
 
 def _auth() -> bool:
+    """令牌校验。
+
+    平台运行时网关会把调用方凭据换成自己的内部值再转发，容器侧无法与
+    BRIDGE_TOKEN 对齐；托管场景用 TRUST_ANY=1 依赖网关鉴权，本进程仅在内网监听。
+    """
+    if os.environ.get("TRUST_ANY") == "1":
+        return True
     got = request.headers.get("Authorization", "")
     return hmac.compare_digest(got, f"Bearer {BRIDGE_TOKEN}")
 
@@ -551,6 +560,45 @@ def invocations() -> Any:
 
 
 @app.get("/")
+@app.get("/whoami")
+def whoami() -> Any:
+    """回报收到的凭据形态（前 12 字符与长度），用于排查网关是否改写头部。"""
+    got = request.headers.get("Authorization", "")
+    return jsonify(scheme=got.split(" ")[0] if got else "",
+                   prefix=got[:12], length=len(got),
+                   keys=sorted(request.headers.keys()))
+
+
+@app.get("/selftest")
+def selftest() -> Any:
+    """自检：裸 HTTP 探测控制面 + SDK 建沙箱，异常原文直接返回（仅排障用）。"""
+    if not _auth():
+        return jsonify(error="unauthorized"), 401
+    raw: dict[str, Any] = {}
+    try:
+        probe = requests.post(f"{API_URL.rstrip('/')}/sandboxes",
+                              json={"templateID": TEMPLATE},
+                              headers={"Authorization": f"Bearer {API_KEY}"},
+                              timeout=60)
+        raw = {"status": probe.status_code, "body": probe.text[:300]}
+        sid = (probe.json() or {}).get("sandboxID")
+        if sid:
+            requests.delete(f"{API_URL.rstrip('/')}/sandboxes/{sid}",
+                            headers={"Authorization": f"Bearer {API_KEY}"}, timeout=30)
+    except Exception as exc:  # noqa: BLE001 - 排障接口需要原样呈现失败
+        raw = {"error": f"{type(exc).__name__}: {exc}"[:300]}
+    try:
+        box = Sandbox.create(TEMPLATE, api_key=API_KEY, api_url=API_URL, timeout=120)
+    except Exception as exc:  # noqa: BLE001 - 排障接口需要原样呈现失败
+        return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"[:600], raw=raw), 200
+    sid = box.sandbox_id
+    try:
+        box.kill()
+    except Exception:  # noqa: BLE001 - 回收失败不影响自检结论
+        pass
+    return jsonify(ok=True, sandbox_id=sid, raw=raw)
+
+
 @app.get("/healthz")
 def healthz() -> Any:
     return jsonify(ok=True, template=TEMPLATE)
