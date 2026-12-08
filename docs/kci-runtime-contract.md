@@ -56,7 +56,7 @@ JSON 操作直接复用原 REST JSON 结果。`read_file` 与 `export` 的原始
 - `read`、`write` 的文件路径必须位于 agent hello 回报的 `HOME`；reverse 导出也使用该路径，`SANDBOX_HOME` 仅供 envd fallback。agent 通过目录文件描述符、`O_NOFOLLOW` 和同目录原子替换落实边界。`write` 只接受 base64 内容，reverse 单文件读取上限为 40 MiB。
 - agent 只校验 argv 的形状，不维护命令白名单；具体命令是否允许由调用方负责。`agent_id` 与 `task_id` 是随机标识，agent 端点按这两个标识匹配在线通道与在途任务。
 - agent.py 以 **root** 启动（`ensure_privileged`，非 root 且未设 `AGENT_ALLOW_NONROOT=1` 时直接退出码 2），exec 与文件任务经 `setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs` 降权；0→1000 的内核语义会清空 permitted/effective/ambient 三组 capability，任务无法升回 root 或 agent 身份，因此 `/proc/1/environ` 里的 `AGENT_TOKEN` 对任务不可读。任务环境另外显式移除 `AGENT_TOKEN` 与 `BRIDGE_TOKEN`。
-- 桥在 `/agent/hello` 校验 `euid`，非 0 直接 403 拒收（非 root 的 agent 无法降权，令牌会暴露给任务）。
+- 桥在 `/agent/hello` 校验 agent 自报的 `euid`，非 0 返回 403。**这是挡误配，不是挡恶意镜像**：`euid` 是 agent 自报字段，桥无法独立验证；信任边界仍是「镜像来自我们自己的 KCR 命名空间」。`AGENT_ALLOW_NONROOT=1` 只对本地测试桩有效，真桥会拒收。
 - `export` 在 reverse 模式下先通过 exec 枚举 `HOME` 下的普通文件，再逐文件排队读取并生成 tar；`delete` 销毁沙箱并清除反向绑定。
 - reverse 绑定丢失时返回 503 `reverse agent offline`，不切换到 envd。agent 非 timeout 错误以 502 和脱敏摘要返回。
 
@@ -142,4 +142,4 @@ ENV_FILE=$HOME/.config/kci-bridge/bridge.env tools/kci-bridge/deploy.sh native s
 
 反向 agent 必须主动出网回连桥，因此本地后端 SEC07 的「默认全断 / 出网拒绝」判据不适用于 KCI 反向后端。该后端使用 `NetworkEgress=allowed-by-design`，探针仅记录接口与可达性观察，不把该设计内出网记为 violations；验收报告必须单独登记这一口径，不得写成 `denied`。
 
-更新 agent 镜像后需在控制台把模板指向新 tag：`tools/kci-agent/build-and-push.sh <tag>`。
+模板固定 `kci-agent:latest` 时无需改控制台（见「latest 热更」）；`tools/kci-agent/build-and-push.sh <tag>` 会注入 `AGENT_VERSION=<tag>`，用独立 tag 时才需要把模板指向它。

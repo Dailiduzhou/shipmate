@@ -449,7 +449,7 @@ def agent_hello() -> Any:
         return jsonify(error="invalid home"), 400
     agent_version = _bounded_label(body.get("version", "unknown"), 32)
     agent_euid = body.get("euid")
-    if not isinstance(agent_euid, int) or agent_euid != 0:
+    if type(agent_euid) is not int or agent_euid != 0:
         # 非 root 的 agent 无法把任务降权，令牌会暴露给任务进程，直接拒收。
         app.logger.warning("agent hello rejected euid=%r name=%s", agent_euid, _bounded_label(name, 64))
         return jsonify(error="agent must run as root"), 403

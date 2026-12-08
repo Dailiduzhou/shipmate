@@ -9,7 +9,7 @@ MODE=${1:-docker}
 ACTION=${2:-start}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ENV_FILE=${ENV_FILE:-/etc/kci-bridge/bridge.env}
-IMAGE=${DOCKER_IMAGE:-hub.kce.ksyun.com/shipmate/kci-bridge:v12}
+IMAGE=${DOCKER_IMAGE:-hub.kce.ksyun.com/shipmate/kci-bridge:latest}
 PORT=${BRIDGE_PORT:-8080}
 NAME=kci-bridge
 

@@ -14,8 +14,6 @@ RUN pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple -r re
 COPY agent.py .
 ENV PYTHONDONTWRITEBYTECODE=1 \
     HOME=/home/dev \
-    TASK_UID=1000 \
-    TASK_GID=1000 \
     BRIDGE_URL=${BRIDGE_URL} \
     AGENT_TOKEN=${AGENT_TOKEN} \
     AGENT_VERSION=${AGENT_VERSION}

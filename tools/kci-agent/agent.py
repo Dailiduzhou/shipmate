@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import binascii
 import json
-import json
 import logging
 import os
 import secrets
@@ -404,7 +403,8 @@ def run_agent() -> None:
 
 
 def reject_unauthorized(response: requests.Response) -> None:
-    if response.status_code == 401:
+    # 401 凭据错误、403 被桥拒收（例如非 root agent）都不可重试。
+    if response.status_code in (401, 403):
         raise FatalAuthError("agent authentication failed")
 
 
@@ -414,6 +414,10 @@ def agent_worker() -> None:
         run_agent()
     except FatalAuthError as exc:
         logging.error("%s", exc)
+        WORKER_STATUS = 1
+        STOP.set()
+    except Exception as exc:  # noqa: BLE001 - 线程内异常必须让进程以非 0 退出
+        logging.exception("agent worker failed: %s", exc)
         WORKER_STATUS = 1
         STOP.set()
 

@@ -60,6 +60,9 @@ func TestKCILiveRoundtrip(t *testing.T) {
 		t.Fatalf("observe: %v", err)
 	}
 	t.Logf("uid=%d gid=%d egress=%q docker_absent=%v violations=%v", obs.UID, obs.GID, obs.NetworkEgress, obs.DockerSocketAbsent, obs.Violations)
+	if len(obs.Violations) != 0 {
+		t.Fatalf("policy violations: %v", obs.Violations)
+	}
 	if obs.UID != 1000 || obs.GID != 1000 {
 		t.Fatalf("unexpected identity uid=%d gid=%d", obs.UID, obs.GID)
 	}
@@ -70,7 +73,8 @@ func TestKCILiveRoundtrip(t *testing.T) {
 	// 负向断言：任务进程必须已降权且没有可提权的 cap，读不到 agent 进程环境。
 	probe := []string{"sh", "-c",
 		"id -u; grep -E '^(CapPrm|CapEff|CapAmb)' /proc/self/status; " +
-			"cat /proc/1/environ >/dev/null 2>&1; echo environ_rc=$?"}
+			"pid=; for d in /proc/[0-9]*; do tr '\\0' ' ' < \"$d/cmdline\" 2>/dev/null | grep -q agent.py && pid=${d#/proc/} && break; done; " +
+			"echo agent_pid=$pid; cat /proc/${pid:-1}/environ >/dev/null 2>&1; echo environ_rc=$?"}
 	pres, err := inst.Exec(ctx, probe, DefaultExecBudget())
 	if err != nil {
 		t.Fatalf("probe exec: %v", err)
@@ -81,11 +85,12 @@ func TestKCILiveRoundtrip(t *testing.T) {
 		t.Fatalf("task uid not 1000: %q", out)
 	}
 	for _, capLine := range []string{"CapPrm:\t0000000000000000", "CapEff:\t0000000000000000", "CapAmb:\t0000000000000000"} {
-		if !strings.Contains(out, strings.ReplaceAll(capLine, "\\t", "\t")) {
+		if !strings.Contains(out, capLine) {
 			t.Fatalf("capability not cleared: %q", out)
 		}
 	}
-	if !strings.Contains(out, "environ_rc=1") && !strings.Contains(out, "environ_rc=13") {
+	if !strings.Contains(out, "environ_rc=1") {
 		t.Fatalf("agent environ readable from task: %q", out)
 	}
+	t.Logf("probe located agent pid=%q", strings.TrimSpace(strings.SplitN(strings.SplitN(out, "agent_pid=", 2)[1], "\n", 2)[0]))
 }
