@@ -44,3 +44,15 @@ JSON 操作直接复用原 REST JSON 结果。`read_file` 与 `export` 的原始
 ```
 
 请求只经 `Authorization: Bearer <APIKey>` 鉴权。客户端从 `output[]` 中 `role=assistant` 的消息内容提取文本：JSON 操作按原 REST 响应体解析，文件与归档操作先解析 `body_b64` 再还原字节流。`AgentGateway` 为空时继续使用原有 `/v1/sandboxes*` 直连传输。
+
+## 反向 agent 通道
+
+`cn-beijing-6.instance.sandbox.ksyun.com` 在 ks 与平台运行时内均 DNS 失败，e2b SDK 的 exec/file 无法到达 envd。反向通道让沙箱内 agent 主动连接桥的 `/agent/*` 端点，桥不再依赖 envd 执行操作。
+
+- `EXEC_MODE=reverse` 为默认模式；`EXEC_MODE=envd` 保留原 SDK 直连路径。reverse 创建时开启沙箱出站供 agent 回连，`network_mode` 字段保留既有 Go REST 形状。
+- agent 启动后发送 `POST /agent/hello`，随后以 `POST /agent/task` 长轮询任务，`204` 表示空转；执行后通过 `POST /agent/result` 回传 `exit_code`、base64 输出、截断标记与错误文本。
+- Create 在空闲 agent 队列中按 hello FIFO 绑定首个 agent；无可用 agent 时最多等待 `AGENT_BIND_TIMEOUT_SECONDS`（默认 30 秒），超时返回 504 并销毁新建沙箱。每个沙箱独占一个 agent，hello 不携带沙箱身份，因此该绑定只按到达顺序成立；桥日志记录同一限制。
+- 每个 agent 同时只允许一个长轮询和一个在途任务；重复轮询或任务结果不匹配返回 409。任务响应在传输中丢失时，agent 下一次轮询携带 `recover=true` 重新获取当前任务；过期在途任务由桥后台回收。exec 等待结果使用请求中的 `budget_seconds`，超时返回 504。
+- `read`、`write` 的文件路径必须位于 `HOME`；agent 通过目录文件描述符、`O_NOFOLLOW` 和同目录原子替换落实边界。`write` 只接受 base64 内容。
+- agent 只校验 argv 的形状，不维护命令白名单；具体命令是否允许由调用方负责。`agent_id` 与 `task_id` 是随机标识，agent 端点按这两个标识匹配在线通道与在途任务。
+- `export` 在 reverse 模式下先通过 exec 枚举 `HOME` 下的普通文件，再逐文件排队读取并生成 tar；`delete` 销毁沙箱并清除反向绑定。

@@ -11,10 +11,13 @@ import hmac
 import io
 import json
 import os
+import socket
 import tarfile
 import tempfile
 import threading
 import time
+import uuid
+from collections import deque
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -37,10 +40,19 @@ if not SANDBOX_HOME.is_absolute() or str(SANDBOX_HOME) == "/":
 MAX_EXPORT_FILE_BYTES = 64 * 1024 * 1024
 MAX_EXPORT_TOTAL_BYTES = 1024 * 1024 * 1024
 MAX_EXPORT_FILES = 200_000
+EXEC_MODE = os.environ.get("EXEC_MODE", "reverse")
+if EXEC_MODE not in ("envd", "reverse"):
+    raise RuntimeError("EXEC_MODE must be envd or reverse")
+AGENT_BIND_TIMEOUT_SECONDS = int(os.environ.get("AGENT_BIND_TIMEOUT_SECONDS", "30"))
+AGENT_STALE_SECONDS = int(os.environ.get("AGENT_STALE_SECONDS", "75"))
 
 _sandboxes: dict[str, Sandbox] = {}
 _active_sessions: set[str] = set()
 _session_guard = threading.Lock()
+_agents: dict[str, dict[str, Any]] = {}
+_idle_agents = deque()
+_reverse_bindings: dict[str, str] = {}
+_agent_condition = threading.Condition()
 
 
 def _auth() -> bool:
@@ -228,6 +240,248 @@ def _safe_write(box: Sandbox, raw: str, data: bytes) -> None:
         raise RuntimeError("safe write failed")
 
 
+class ReverseTimeout(Exception):
+    pass
+
+
+class ReverseConflict(Exception):
+    pass
+
+
+class ReverseUnavailable(Exception):
+    pass
+
+
+def _purge_agents_locked() -> None:
+    now = time.monotonic()
+    for agent_id, state in list(_agents.items()):
+        current = state["current"]
+        deadline = current["expires_at"] if current else state["last_seen"] + AGENT_STALE_SECONDS
+        if now <= deadline:
+            continue
+        sandbox_id = state["sandbox_id"]
+        if sandbox_id and _reverse_bindings.get(sandbox_id) == agent_id:
+            _reverse_bindings.pop(sandbox_id, None)
+        _agents.pop(agent_id, None)
+
+
+def _agent_reaper() -> None:
+    while True:
+        with _agent_condition:
+            _purge_agents_locked()
+            _agent_condition.notify_all()
+            _agent_condition.wait(0.5)
+
+
+_reaper_thread = threading.Thread(target=_agent_reaper, daemon=True)
+_reaper_thread.start()
+
+
+def _bind_agent(sandbox_id: str) -> str | None:
+    deadline = time.monotonic() + AGENT_BIND_TIMEOUT_SECONDS
+    with _agent_condition:
+        while True:
+            _purge_agents_locked()
+            while _idle_agents:
+                agent_id = _idle_agents.popleft()
+                state = _agents.get(agent_id)
+                if state is None or state["sandbox_id"] is not None:
+                    continue
+                state["sandbox_id"] = sandbox_id
+                _reverse_bindings[sandbox_id] = agent_id
+                app.logger.info(
+                    "reverse bind sandbox=%s agent=%s; one agent per sandbox, hello FIFO",
+                    sandbox_id,
+                    agent_id,
+                )
+                return agent_id
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            _agent_condition.wait(remaining)
+
+
+def _reverse_bound(sandbox_id: str) -> bool:
+    return sandbox_id in _reverse_bindings
+
+
+def _reverse_task(sandbox_id: str, kind: str, payload: dict[str, Any], timeout: int) -> dict[str, Any]:
+    with _agent_condition:
+        _purge_agents_locked()
+        agent_id = _reverse_bindings.get(sandbox_id)
+        state = _agents.get(agent_id)
+        if state is None:
+            raise ReverseUnavailable("reverse agent offline")
+        if state["current"] is not None or state["tasks"]:
+            raise ReverseConflict("sandbox has an in-flight reverse task")
+        task = {
+            "task_id": uuid.uuid4().hex,
+            "kind": kind,
+            **payload,
+            "result": None,
+            "expires_at": time.monotonic() + timeout + 5,
+        }
+        state["tasks"].append(task)
+        _agent_condition.notify_all()
+        deadline = time.monotonic() + timeout
+        while task["result"] is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if state["current"] is not task:
+                    state["tasks"] = deque(item for item in state["tasks"] if item is not task)
+                raise ReverseTimeout("reverse task timeout")
+            _agent_condition.wait(remaining)
+        return task["result"]
+
+
+def _task_wire(task: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in task.items() if key not in ("result", "expires_at")}
+
+
+def _result_body(body: dict[str, Any]) -> dict[str, Any]:
+    task_id = body.get("task_id")
+    exit_code = body.get("exit_code")
+    stdout_b64 = body.get("stdout_b64", "")
+    stderr_b64 = body.get("stderr_b64", "")
+    truncated = body.get("truncated", False)
+    error = body.get("error", "")
+    if not isinstance(task_id, str) or not task_id or type(exit_code) is not int:
+        raise ValueError("invalid agent result")
+    if not isinstance(stdout_b64, str) or not isinstance(stderr_b64, str):
+        raise ValueError("invalid agent result")
+    if not isinstance(truncated, bool) or not isinstance(error, str):
+        raise ValueError("invalid agent result")
+    try:
+        base64.b64decode(stdout_b64, validate=True)
+        base64.b64decode(stderr_b64, validate=True)
+    except ValueError as exc:
+        raise ValueError("invalid agent result") from exc
+    return {
+        "task_id": task_id,
+        "exit_code": exit_code,
+        "stdout_b64": stdout_b64,
+        "stderr_b64": stderr_b64,
+        "truncated": truncated,
+        "error": error,
+    }
+
+
+@app.post("/agent/hello")
+def agent_hello() -> Any:
+    try:
+        body = _json_body()
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    name = body.get("name")
+    if not isinstance(name, str) or not name:
+        return jsonify(error="invalid name"), 400
+    agent_id = uuid.uuid4().hex
+    with _agent_condition:
+        _agents[agent_id] = {
+            "name": name,
+            "last_seen": time.monotonic(),
+            "sandbox_id": None,
+            "tasks": deque(),
+            "current": None,
+            "polling": False,
+        }
+        _idle_agents.append(agent_id)
+        _agent_condition.notify_all()
+    return jsonify(agent_id=agent_id)
+
+
+@app.post("/agent/task")
+def agent_task() -> Any:
+    try:
+        body = _json_body()
+        wait_seconds = _bounded_int(body, "wait_seconds", 30, 30)
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    agent_id = body.get("agent_id")
+    if not isinstance(agent_id, str) or not agent_id:
+        return jsonify(error="invalid agent_id"), 400
+    recover = body.get("recover", False)
+    if not isinstance(recover, bool):
+        return jsonify(error="invalid recover"), 400
+    with _agent_condition:
+        _purge_agents_locked()
+        state = _agents.get(agent_id)
+        if state is None:
+            return jsonify(error="agent not found"), 404
+        if state["current"] is not None:
+            if recover:
+                state["last_seen"] = time.monotonic()
+                return jsonify(_task_wire(state["current"]))
+            return jsonify(error="agent poll conflict"), 409
+        if state["polling"]:
+            return jsonify(error="agent poll conflict"), 409
+        state["last_seen"] = time.monotonic()
+        if not state["tasks"]:
+            state["polling"] = True
+            deadline = state["last_seen"] + wait_seconds
+            try:
+                while not state["tasks"]:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        state["last_seen"] = time.monotonic()
+                        return "", 204
+                    _agent_condition.wait(remaining)
+            finally:
+                state["polling"] = False
+        task = state["tasks"].popleft()
+        state["current"] = task
+        state["last_seen"] = time.monotonic()
+        return jsonify(_task_wire(task))
+
+
+@app.post("/agent/result")
+def agent_result() -> Any:
+    try:
+        body = _json_body()
+        result = _result_body(body)
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    agent_id = body.get("agent_id")
+    if not isinstance(agent_id, str) or not agent_id:
+        return jsonify(error="invalid agent_id"), 400
+    with _agent_condition:
+        state = _agents.get(agent_id)
+        if state is None:
+            return jsonify(error="agent not found"), 404
+        current = state["current"]
+        if current is None or current["task_id"] != result["task_id"]:
+            return jsonify(error="task result conflict"), 409
+        current["result"] = result
+        state["current"] = None
+        state["last_seen"] = time.monotonic()
+        _agent_condition.notify_all()
+        return jsonify(ok=True)
+
+
+def _reverse_error(result: dict[str, Any]) -> None:
+    error = result.get("error", "")
+    if not error:
+        return
+    if error.startswith("FileNotFoundError"):
+        raise FileNotFoundError(error)
+    if error.startswith("ValueError"):
+        raise ValueError(error)
+    raise RuntimeError(error)
+
+
+def _reverse_read_data(sandbox_id: str, path: str) -> bytes:
+    result = _reverse_task(
+        sandbox_id,
+        "read",
+        {"path": path, "output_cap_bytes": MAX_EXPORT_FILE_BYTES},
+        60,
+    )
+    _reverse_error(result)
+    if result["truncated"]:
+        raise ExportLimitError("file too large")
+    return base64.b64decode(result["stdout_b64"], validate=True)
+
+
 @app.post("/v1/sandboxes")
 def create() -> Any:
     if not _auth():
@@ -252,12 +506,24 @@ def _create(body: dict[str, Any]) -> Any:
             api_key=API_KEY,
             api_url=API_URL,
             timeout=ttl,
-            allow_internet_access=False,
+            allow_internet_access=EXEC_MODE == "reverse",
         )
     except TimeoutException:
         return jsonify(error="timeout"), 504
     except Exception:  # noqa: BLE001 - SDK 异常转换为固定上游错误
         return _upstream_error("create sandbox")
+    if EXEC_MODE == "reverse":
+        app.logger.info(
+            "waiting up to %ds for first idle reverse agent; one agent per sandbox, hello FIFO",
+            AGENT_BIND_TIMEOUT_SECONDS,
+        )
+        if _bind_agent(box.sandbox_id) is None:
+            app.logger.warning("reverse agent bind timeout; one agent per sandbox, hello FIFO")
+            try:
+                box.kill()
+            finally:
+                _reverse_bindings.pop(box.sandbox_id, None)
+            return jsonify(error="reverse agent bind timeout"), 504
     _sandboxes[box.sandbox_id] = box
     return jsonify(id=box.sandbox_id)
 
@@ -297,6 +563,34 @@ def _exec(sid: str, body: dict[str, Any]) -> Any:
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
     started = time.monotonic()
+    if _reverse_bound(sid):
+        try:
+            result = _reverse_task(
+                sid,
+                "exec",
+                {
+                    "argv": argv,
+                    "budget_seconds": budget,
+                    "output_cap_bytes": output_cap,
+                    "env": env,
+                },
+                budget,
+            )
+        except ReverseTimeout:
+            return jsonify(error="reverse task timeout"), 504
+        except ReverseConflict as exc:
+            return jsonify(error=str(exc)), 409
+        except ReverseUnavailable as exc:
+            return jsonify(error=str(exc)), 503
+        return jsonify(
+            exit_code=result["exit_code"],
+            signal="KILL" if result["error"] == "timeout" else "",
+            stdout_b64=result["stdout_b64"],
+            stderr_b64=result["stderr_b64"],
+            truncated=result["truncated"],
+            timed_out=result["error"] == "timeout",
+            duration_ms=int((time.monotonic() - started) * 1000),
+        )
     try:
         res = box.commands.run(
             " ".join(_shquote(arg) for arg in argv),
@@ -346,7 +640,7 @@ def _read_file(sid: str, path: str) -> Any:
     except KeyError:
         return jsonify(error="not found"), 404
     try:
-        data = _safe_read(box, path)
+        data = _reverse_read_data(sid, path) if _reverse_bound(sid) else _safe_read(box, path)
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
     except (FileNotFoundException, FileNotFoundError):
@@ -355,6 +649,12 @@ def _read_file(sid: str, path: str) -> Any:
         return jsonify(error=str(exc)), 413
     except TimeoutException:
         return jsonify(error="timeout"), 504
+    except ReverseTimeout:
+        return jsonify(error="reverse task timeout"), 504
+    except ReverseConflict as exc:
+        return jsonify(error=str(exc)), 409
+    except ReverseUnavailable as exc:
+        return jsonify(error=str(exc)), 503
     except Exception:  # noqa: BLE001 - SDK 异常转换为固定上游错误
         return _upstream_error("read file")
     return Response(_bytes(data), mimetype="application/octet-stream")
@@ -373,11 +673,30 @@ def _write_file(sid: str, path: str, data: bytes) -> Any:
     except KeyError:
         return jsonify(error="not found"), 404
     try:
-        _safe_write(box, path, data)
+        if _reverse_bound(sid):
+            result = _reverse_task(
+                sid,
+                "write",
+                {
+                    "path": path,
+                    "data_b64": base64.b64encode(data).decode(),
+                    "output_cap_bytes": MAX_EXPORT_FILE_BYTES,
+                },
+                60,
+            )
+            _reverse_error(result)
+        else:
+            _safe_write(box, path, data)
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
     except TimeoutException:
         return jsonify(error="timeout"), 504
+    except ReverseTimeout:
+        return jsonify(error="reverse task timeout"), 504
+    except ReverseConflict as exc:
+        return jsonify(error=str(exc)), 409
+    except ReverseUnavailable as exc:
+        return jsonify(error=str(exc)), 503
     except Exception:  # noqa: BLE001 - SDK 异常转换为固定上游错误
         return _upstream_error("write file")
     return jsonify(ok=True)
@@ -396,26 +715,47 @@ def _export(sid: str) -> Any:
         box = _sbx(sid)
     except KeyError:
         return jsonify(error="not found"), 404
+    reverse = _reverse_bound(sid)
     buf = tempfile.TemporaryFile()
     try:
-        listing = box.commands.run(
-            f"find {_shquote(str(SANDBOX_HOME))} -type f -printf '%P\\0'",
-            timeout=60,
-            cwd=str(SANDBOX_HOME),
-            shell=["/bin/sh", "-c"],
-        )
-        if listing.exit_code != 0:
-            return _upstream_error("list export files")
+        if reverse:
+            listing = _reverse_task(
+                sid,
+                "exec",
+                {
+                    "argv": ["find", str(SANDBOX_HOME), "-type", "f", "-printf", "%P\\0"],
+                    "budget_seconds": 60,
+                    "output_cap_bytes": 8 * 1024 * 1024,
+                    "env": None,
+                },
+                60,
+            )
+            _reverse_error(listing)
+            if listing["exit_code"] != 0:
+                raise RuntimeError("list export files failed")
+            if listing["truncated"]:
+                raise ExportLimitError("export listing too large")
+            listing_text = base64.b64decode(listing["stdout_b64"], validate=True).decode()
+        else:
+            listing = box.commands.run(
+                f"find {_shquote(str(SANDBOX_HOME))} -type f -printf '%P\\0'",
+                timeout=60,
+                cwd=str(SANDBOX_HOME),
+                shell=["/bin/sh", "-c"],
+            )
+            if listing.exit_code != 0:
+                return _upstream_error("list export files")
+            listing_text = listing.stdout or ""
         file_count = 0
         total_bytes = 0
         with tarfile.open(fileobj=buf, mode="w") as tar:
-            for rel in (listing.stdout or "").split("\0"):
+            for rel in listing_text.split("\0"):
                 if not rel or rel == ".sbx-probe":
                     continue
                 file_count += 1
                 if file_count > MAX_EXPORT_FILES:
                     raise ExportLimitError("export file count exceeded")
-                payload = _safe_read(box, rel)
+                payload = _reverse_read_data(sid, rel) if reverse else _safe_read(box, rel)
                 size = len(payload)
                 total_bytes += size
                 if total_bytes > MAX_EXPORT_TOTAL_BYTES:
@@ -431,6 +771,15 @@ def _export(sid: str) -> Any:
     except TimeoutException:
         buf.close()
         return jsonify(error="timeout"), 504
+    except ReverseTimeout:
+        buf.close()
+        return jsonify(error="reverse task timeout"), 504
+    except ReverseConflict as exc:
+        buf.close()
+        return jsonify(error=str(exc)), 409
+    except ReverseUnavailable as exc:
+        buf.close()
+        return jsonify(error=str(exc)), 503
     except Exception:  # noqa: BLE001 - 导出中断时返回上游错误
         buf.close()
         return _upstream_error("export")
@@ -461,6 +810,11 @@ def _delete(sid: str) -> Any:
     except Exception:  # noqa: BLE001 - 保留登记供调用方重试
         return _upstream_error("delete sandbox")
     _sandboxes.pop(sid, None)
+    with _agent_condition:
+        agent_id = _reverse_bindings.pop(sid, None)
+        if agent_id is not None:
+            _agents.pop(agent_id, None)
+        _agent_condition.notify_all()
     return "", 204
 
 
@@ -592,11 +946,24 @@ def selftest() -> Any:
     except Exception as exc:  # noqa: BLE001 - 排障接口需要原样呈现失败
         return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"[:600], raw=raw), 200
     sid = box.sandbox_id
+    dns = {}
+    for host in ("cn-beijing-6.instance.sandbox.ksyun.com",
+                 "sandbox.cn-beijing-6.sandbox.ksyun.com"):
+        try:
+            dns[host] = socket.getaddrinfo(host, 443)[0][4][0]
+        except Exception as exc:  # noqa: BLE001 - 排障：解析失败原样呈现
+            dns[host] = f"{type(exc).__name__}: {exc}"[:120]
+    execout = {}
+    try:
+        res = box.commands.run("id; echo HOME=$HOME", timeout=30)
+        execout = {"exit": res.exit_code, "stdout": (res.stdout or "")[:200]}
+    except Exception as exc:  # noqa: BLE001 - 排障：执行失败原样呈现
+        execout = {"error": f"{type(exc).__name__}: {exc}"[:400]}
     try:
         box.kill()
     except Exception:  # noqa: BLE001 - 回收失败不影响自检结论
         pass
-    return jsonify(ok=True, sandbox_id=sid, raw=raw)
+    return jsonify(ok=True, sandbox_id=sid, raw=raw, dns=dns, exec=execout)
 
 
 @app.get("/healthz")
