@@ -3,13 +3,16 @@ import importlib.util
 import io
 import json
 import os
+import shlex
+import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import types
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from unittest import mock
 
@@ -22,20 +25,6 @@ class FakeTimeoutException(Exception):
     pass
 
 
-class FakeStream:
-    def __init__(self, value):
-        self.value = value
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *args):
-        pass
-
-    def __iter__(self):
-        return iter((self.value,))
-
-
 class FakeFiles:
     def __init__(self):
         self.data = {}
@@ -45,12 +34,32 @@ class FakeFiles:
             value = self.data[path]
         except KeyError as exc:
             raise FakeFileNotFoundException(path) from exc
-        if format == "stream":
-            return FakeStream(value)
         return value if format == "bytes" else value.decode()
 
     def write(self, path, data):
         self.data[path] = data.encode() if isinstance(data, str) else bytes(data)
+
+
+class FakeCommandHandle:
+    def __init__(self, box, root, rel):
+        self.box = box
+        self.root = root
+        self.rel = rel
+        self.data = b""
+
+    def send_stdin(self, data):
+        self.data += data
+
+    def close_stdin(self):
+        pass
+
+    def wait(self):
+        path = str(PurePosixPath(self.root).joinpath(self.rel))
+        self.box.files.data[path] = self.data
+        return SimpleNamespace(stdout="", stderr="", exit_code=0)
+
+    def kill(self):
+        pass
 
 
 class FakeCommands:
@@ -58,15 +67,27 @@ class FakeCommands:
         self.box = box
         self.calls = []
 
-    def run(self, command, envs=None, timeout=None, cwd=None, shell=None):
+    def run(self, command, envs=None, timeout=None, cwd=None, shell=None, background=False, stdin=False):
         self.calls.append((command, envs, timeout, cwd, shell))
         if self.box.command_error is not None:
             raise self.box.command_error
+        if command.startswith("python3 -c "):
+            parts = shlex.split(command)
+            root, rel, op, limit = parts[3], parts[4], parts[5], int(parts[6])
+            if op == "write":
+                return FakeCommandHandle(self.box, root, rel)
+            path = str(PurePosixPath(root).joinpath(rel))
+            try:
+                value = self.box.files.data[path]
+            except KeyError:
+                return SimpleNamespace(stdout="", stderr="", exit_code=10)
+            if len(value) > limit:
+                return SimpleNamespace(stdout="", stderr="", exit_code=20)
+            return SimpleNamespace(
+                stdout=base64.b64encode(value).decode(), stderr="", exit_code=0
+            )
         if command.startswith("find "):
             return SimpleNamespace(stdout=self.box.find_output, stderr="", exit_code=0)
-        if command.startswith("realpath "):
-            output = self.box.realpath_output or command.rsplit("'", 2)[1]
-            return SimpleNamespace(stdout=output + "\n", stderr="", exit_code=0)
         return SimpleNamespace(
             stdout=self.box.stdout,
             stderr=self.box.stderr,
@@ -86,7 +107,6 @@ class FakeSandbox:
         self.stderr = ""
         self.exit_code = 0
         self.command_error = None
-        self.realpath_output = None
         self.kill_error = None
         self.killed = False
 
@@ -224,14 +244,79 @@ class BridgeTest(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 400)
 
-    def test_file_rejects_symlink_escape(self):
+    def test_safe_file_script_rejects_symlink_escape(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "home"
+            outside = Path(tmp) / "outside"
+            root.mkdir()
+            outside.mkdir()
+            secret = outside / "secret"
+            secret.write_bytes(b"secret")
+            (root / "link").symlink_to(secret)
+            result = subprocess.run(
+                [sys.executable, "-c", bridge._SAFE_FILE_SCRIPT, str(root), "link", "read", "1024"],
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            (root / "link").unlink()
+            (root / "dir").symlink_to(outside, target_is_directory=True)
+            result = subprocess.run(
+                [sys.executable, "-c", bridge._SAFE_FILE_SCRIPT, str(root), "dir/new.txt", "write", "1024"],
+                input=b"payload",
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((outside / "new.txt").exists())
+
+    def test_safe_file_script_round_trip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "home"
+            root.mkdir()
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    bridge._SAFE_FILE_SCRIPT,
+                    str(root),
+                    "dir/a.bin",
+                    "write",
+                    "1024",
+                ],
+                input=b"\x00\xff",
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((root / "dir" / "a.bin").read_bytes(), b"\x00\xff")
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    bridge._SAFE_FILE_SCRIPT,
+                    str(root),
+                    "dir/a.bin",
+                    "read",
+                    "1024",
+                ],
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(base64.b64decode(result.stdout), b"\x00\xff")
+
+    def test_file_operations_use_nofollow_dirfd_helper(self):
         box = self.register()
-        box.realpath_output = "/etc/passwd"
+        box.files.data["/home/user/a.txt"] = b"payload"
         response = self.client.get(
-            "/v1/sandboxes/sbx-1/file?path=link", headers=self.auth
+            "/v1/sandboxes/sbx-1/file?path=a.txt", headers=self.auth
         )
-        self.assertEqual(response.status_code, 400)
-        self.assertEqual(box.files.data, {})
+        self.assertEqual(response.status_code, 200)
+        command = box.commands.calls[-1][0]
+        self.assertTrue(command.startswith("python3 -c "))
+        self.assertIn("O_NOFOLLOW", command)
+        self.assertIn("dir_fd", command)
 
     def test_export_returns_workspace_tar_without_probe(self):
         box = self.register()
@@ -361,6 +446,19 @@ class BridgeTest(unittest.TestCase):
         with mock.patch.object(bridge, "_exec", side_effect=RuntimeError("failed")):
             response = self.client.post("/invocations", json=operation)
         self.assertEqual(response.status_code, 502)
+
+    def test_runtime_create_timeout_is_504(self):
+        operation = {
+            "op": "create",
+            "template": "template-test",
+            "network_mode": "denied",
+            "session_id": "runtime-session",
+        }
+        with mock.patch.object(
+            bridge.Sandbox, "create", side_effect=FakeTimeoutException("timeout")
+        ):
+            response = self.client.post("/invocations", json=operation)
+        self.assertEqual(response.status_code, 504)
 
 
 if __name__ == "__main__":

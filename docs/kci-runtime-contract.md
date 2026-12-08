@@ -33,6 +33,8 @@ JSON 操作直接复用原 REST JSON 结果。`read_file` 与 `export` 的原始
 
 `export` 的 `content_type` 为 `application/x-tar`。
 
+文件读写与导出在沙箱内调用 `python3`，经目录文件描述符、`O_NOFOLLOW` 和同目录原子替换约束最终文件操作；模板需提供 `python3`。
+
 ## Go 网关传输
 
 `KCIConfig.AgentGateway` 非空时，六类操作全部发送到 `POST <BaseURL>/v1/responses`：

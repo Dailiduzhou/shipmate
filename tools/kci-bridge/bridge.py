@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import hmac
+import io
 import json
 import os
 import tarfile
@@ -66,29 +67,13 @@ def _bounded_int(body: dict[str, Any], key: str, default: int, maximum: int) -> 
     return value
 
 
-def _remote_path(raw: str) -> str:
+def _relative_path(raw: str) -> str:
     if not raw or "\0" in raw or "\\" in raw:
         raise ValueError("invalid file path")
     rel = PurePosixPath(raw)
     if rel.is_absolute() or str(rel) == "." or ".." in rel.parts:
         raise ValueError("invalid file path")
-    return str(SANDBOX_HOME.joinpath(rel))
-
-
-def _canonical_path(box: Sandbox, raw: str) -> str:
-    remote = _remote_path(raw)
-    result = box.commands.run(
-        f"realpath -m -- {_shquote(remote)}",
-        timeout=10,
-        cwd=str(SANDBOX_HOME),
-        shell=["/bin/sh", "-c"],
-    )
-    if result.exit_code != 0:
-        raise RuntimeError("realpath failed")
-    canonical = PurePosixPath((result.stdout or "").strip())
-    if canonical == SANDBOX_HOME or SANDBOX_HOME not in canonical.parents:
-        raise ValueError("file path leaves sandbox home")
-    return str(canonical)
+    return str(rel)
 
 
 def _bytes(value: Any) -> bytes:
@@ -107,6 +92,131 @@ def _upstream_error(operation: str) -> tuple[Any, int]:
 
 class ExportLimitError(Exception):
     pass
+
+
+_SAFE_FILE_SCRIPT = r'''
+import base64
+import os
+import secrets
+import stat
+import sys
+
+root, rel, op, limit = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+
+
+def open_dirs(fd, parts, create):
+    for part in parts:
+        try:
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        except FileNotFoundError:
+            if not create:
+                raise
+            os.mkdir(part, 0o755, dir_fd=fd)
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        os.close(fd)
+        fd = next_fd
+    return fd
+
+
+root_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+directory = open_dirs(root_fd, [part for part in root.split("/") if part], False)
+parts = rel.split("/")
+directory = open_dirs(directory, parts[:-1], op == "write")
+try:
+    if op == "read":
+        try:
+            file_fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+        except FileNotFoundError:
+            sys.exit(10)
+        with os.fdopen(file_fd, "rb") as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                sys.exit(10)
+            data = source.read(limit + 1)
+        if len(data) > limit:
+            sys.exit(20)
+        sys.stdout.buffer.write(base64.b64encode(data))
+    else:
+        data = sys.stdin.buffer.read(limit + 1)
+        if len(data) > limit:
+            sys.exit(20)
+        temporary = ".kci-write-" + secrets.token_hex(8)
+        try:
+            file_fd = os.open(
+                temporary,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o644,
+                dir_fd=directory,
+            )
+            with os.fdopen(file_fd, "wb") as target:
+                target.write(data)
+                target.flush()
+                os.fsync(target.fileno())
+            os.replace(
+                temporary,
+                parts[-1],
+                src_dir_fd=directory,
+                dst_dir_fd=directory,
+            )
+            os.fsync(directory)
+        finally:
+            try:
+                os.unlink(temporary, dir_fd=directory)
+            except FileNotFoundError:
+                pass
+finally:
+    os.close(directory)
+'''
+
+
+def _file_command(rel: str, op: str) -> str:
+    return " ".join(
+        (
+            "python3 -c",
+            _shquote(_SAFE_FILE_SCRIPT),
+            _shquote(str(SANDBOX_HOME)),
+            _shquote(rel),
+            _shquote(op),
+            str(MAX_EXPORT_FILE_BYTES),
+        )
+    )
+
+
+def _safe_read(box: Sandbox, raw: str) -> bytes:
+    rel = _relative_path(raw)
+    result = box.commands.run(
+        _file_command(rel, "read"),
+        timeout=60,
+        cwd=str(SANDBOX_HOME),
+        shell=["/bin/sh", "-c"],
+    )
+    if result.exit_code == 10:
+        raise FileNotFoundError(rel)
+    if result.exit_code == 20:
+        raise ExportLimitError("file too large")
+    if result.exit_code != 0:
+        raise RuntimeError("safe read failed")
+    return base64.b64decode(result.stdout or "", validate=True)
+
+
+def _safe_write(box: Sandbox, raw: str, data: bytes) -> None:
+    rel = _relative_path(raw)
+    handle = box.commands.run(
+        _file_command(rel, "write"),
+        background=True,
+        stdin=True,
+        timeout=60,
+        cwd=str(SANDBOX_HOME),
+        shell=["/bin/sh", "-c"],
+    )
+    try:
+        handle.send_stdin(data)
+        handle.close_stdin()
+        result = handle.wait()
+    except Exception:
+        handle.kill()
+        raise
+    if result.exit_code != 0:
+        raise RuntimeError("safe write failed")
 
 
 @app.post("/v1/sandboxes")
@@ -135,6 +245,8 @@ def _create(body: dict[str, Any]) -> Any:
             timeout=ttl,
             allow_internet_access=False,
         )
+    except TimeoutException:
+        return jsonify(error="timeout"), 504
     except Exception:  # noqa: BLE001 - SDK 异常转换为固定上游错误
         return _upstream_error("create sandbox")
     _sandboxes[box.sandbox_id] = box
@@ -225,13 +337,15 @@ def _read_file(sid: str, path: str) -> Any:
     except KeyError:
         return jsonify(error="not found"), 404
     try:
-        remote = _canonical_path(box, path)
+        data = _safe_read(box, path)
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
-    try:
-        data = box.files.read(remote, format="bytes")
-    except FileNotFoundException:
+    except (FileNotFoundException, FileNotFoundError):
         return jsonify(error="not found"), 404
+    except ExportLimitError as exc:
+        return jsonify(error=str(exc)), 413
+    except TimeoutException:
+        return jsonify(error="timeout"), 504
     except Exception:  # noqa: BLE001 - SDK 异常转换为固定上游错误
         return _upstream_error("read file")
     return Response(_bytes(data), mimetype="application/octet-stream")
@@ -250,11 +364,11 @@ def _write_file(sid: str, path: str, data: bytes) -> Any:
     except KeyError:
         return jsonify(error="not found"), 404
     try:
-        remote = _canonical_path(box, path)
+        _safe_write(box, path, data)
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
-    try:
-        box.files.write(remote, data)
+    except TimeoutException:
+        return jsonify(error="timeout"), 504
     except Exception:  # noqa: BLE001 - SDK 异常转换为固定上游错误
         return _upstream_error("write file")
     return jsonify(ok=True)
@@ -292,28 +406,22 @@ def _export(sid: str) -> Any:
                 file_count += 1
                 if file_count > MAX_EXPORT_FILES:
                     raise ExportLimitError("export file count exceeded")
-                with tempfile.TemporaryFile() as payload:
-                    size = 0
-                    with box.files.read(
-                        _canonical_path(box, rel), format="stream"
-                    ) as stream:
-                        for chunk in stream:
-                            size += len(chunk)
-                            if size > MAX_EXPORT_FILE_BYTES:
-                                raise ExportLimitError("export file too large")
-                            payload.write(chunk)
-                    total_bytes += size
-                    if total_bytes > MAX_EXPORT_TOTAL_BYTES:
-                        raise ExportLimitError("export total size exceeded")
-                    payload.seek(0)
-                    info = tarfile.TarInfo(rel)
-                    info.size = size
-                    info.mode = 0o644
-                    info.mtime = 0
-                    tar.addfile(info, payload)
+                payload = _safe_read(box, rel)
+                size = len(payload)
+                total_bytes += size
+                if total_bytes > MAX_EXPORT_TOTAL_BYTES:
+                    raise ExportLimitError("export total size exceeded")
+                info = tarfile.TarInfo(rel)
+                info.size = size
+                info.mode = 0o644
+                info.mtime = 0
+                tar.addfile(info, io.BytesIO(payload))
     except ExportLimitError as exc:
         buf.close()
         return jsonify(error=str(exc)), 413
+    except TimeoutException:
+        buf.close()
+        return jsonify(error="timeout"), 504
     except Exception:  # noqa: BLE001 - 导出中断时返回上游错误
         buf.close()
         return _upstream_error("export")
