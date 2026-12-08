@@ -104,8 +104,12 @@ class Stage:
 
     # individual checks -------------------------------------------------
     def _check_go(self) -> Optional[str]:
+        # 先查 PATH：直接 run() 在缺失时抛 FileNotFoundError，会逃过
+        # EnvNotProvisioned 通道变成 ERROR（应为 77 未验证）。
+        if not shutil.which(self.cfg.go_bin) and not Path(self.cfg.go_bin).exists():
+            return f"go toolchain missing from PATH: {self.cfg.go_bin}"
         r = run([self.cfg.go_bin, "version"])
-        return None if r.ok else f"go toolchain missing: {r.stderr[:120]}"
+        return None if r.ok else f"go toolchain broken: {r.stderr[:120]}"
 
     def _check_docker(self) -> Optional[str]:
         r = run(["docker", "info", "--format", "{{.ServerVersion}}"])
