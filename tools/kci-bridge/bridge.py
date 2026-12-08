@@ -31,6 +31,7 @@ from werkzeug.wsgi import FileWrapper
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 64 * 1024 * 1024
 BRIDGE_TOKEN = os.environ["BRIDGE_TOKEN"]
+AGENT_TOKEN = os.environ.get("AGENT_TOKEN", "")
 TEMPLATE = os.environ["KCI_TEMPLATE_ID"]
 API_KEY = os.environ["KCI_API_KEY"]
 API_URL = os.environ.get("KCI_API_URL", "https://mgr.cn-beijing-6.sandbox.ksyun.com")
@@ -38,13 +39,18 @@ SANDBOX_HOME = PurePosixPath(os.environ.get("SANDBOX_HOME", "/home/user"))
 if not SANDBOX_HOME.is_absolute() or str(SANDBOX_HOME) == "/":
     raise RuntimeError("SANDBOX_HOME must be an absolute non-root path")
 MAX_EXPORT_FILE_BYTES = 64 * 1024 * 1024
+MAX_REVERSE_FILE_BYTES = 40 * 1024 * 1024
 MAX_EXPORT_TOTAL_BYTES = 1024 * 1024 * 1024
 MAX_EXPORT_FILES = 200_000
 EXEC_MODE = os.environ.get("EXEC_MODE", "reverse")
 if EXEC_MODE not in ("envd", "reverse"):
     raise RuntimeError("EXEC_MODE must be envd or reverse")
+if EXEC_MODE == "reverse" and not AGENT_TOKEN:
+    raise RuntimeError("AGENT_TOKEN required in reverse mode")
 AGENT_BIND_TIMEOUT_SECONDS = int(os.environ.get("AGENT_BIND_TIMEOUT_SECONDS", "30"))
 AGENT_STALE_SECONDS = int(os.environ.get("AGENT_STALE_SECONDS", "75"))
+AGENT_PING_TIMEOUT_SECONDS = int(os.environ.get("AGENT_PING_TIMEOUT_SECONDS", "2"))
+AGENT_TASK_GRACE_SECONDS = int(os.environ.get("AGENT_TASK_GRACE_SECONDS", "5"))
 
 _sandboxes: dict[str, Sandbox] = {}
 _active_sessions: set[str] = set()
@@ -52,19 +58,18 @@ _session_guard = threading.Lock()
 _agents: dict[str, dict[str, Any]] = {}
 _idle_agents = deque()
 _reverse_bindings: dict[str, str] = {}
-_agent_condition = threading.Condition()
+_sandbox_homes: dict[str, PurePosixPath] = {}
+_create_lock = threading.Lock()
+_agent_condition = threading.Condition(threading.RLock())
 
 
-def _auth() -> bool:
-    """令牌校验。
-
-    平台运行时网关会把调用方凭据换成自己的内部值再转发，容器侧无法与
-    BRIDGE_TOKEN 对齐；托管场景用 TRUST_ANY=1 依赖网关鉴权，本进程仅在内网监听。
-    """
-    if os.environ.get("TRUST_ANY") == "1":
+def _auth(expected_token: str | None = None, allow_trust_any: bool = False) -> bool:
+    """按调用面校验 Bearer 令牌。"""
+    if allow_trust_any and os.environ.get("TRUST_ANY") == "1":
         return True
+    expected = BRIDGE_TOKEN if expected_token is None else expected_token
     got = request.headers.get("Authorization", "")
-    return hmac.compare_digest(got, f"Bearer {BRIDGE_TOKEN}")
+    return bool(expected) and hmac.compare_digest(got, f"Bearer {expected}")
 
 
 def _sbx(sid: str) -> Sandbox:
@@ -252,6 +257,42 @@ class ReverseUnavailable(Exception):
     pass
 
 
+class ReverseAgentError(Exception):
+    pass
+
+
+def _error_summary(value: Any) -> str:
+    text = " ".join(str(value).split())
+    for secret in (BRIDGE_TOKEN, AGENT_TOKEN, API_KEY):
+        if secret:
+            text = text.replace(secret, "[REDACTED]")
+    return text[:400]
+
+
+def _discard_agent_locked(agent_id: str) -> None:
+    global _idle_agents
+    state = _agents.pop(agent_id, None)
+    if state is not None:
+        sandbox_id = state["sandbox_id"]
+        if sandbox_id and _reverse_bindings.get(sandbox_id) == agent_id:
+            _reverse_bindings.pop(sandbox_id, None)
+            _sandbox_homes.pop(sandbox_id, None)
+    _idle_agents = deque(item for item in _idle_agents if item != agent_id)
+
+
+def _cleanup_new_agents_locked(started: float) -> None:
+    for agent_id, state in list(_agents.items()):
+        if state["created_at"] >= started and state["sandbox_id"] is None:
+            _discard_agent_locked(agent_id)
+
+
+def _cleanup_new_agents(started: float) -> None:
+    if started <= 0:
+        return
+    with _agent_condition:
+        _cleanup_new_agents_locked(started)
+
+
 def _purge_agents_locked() -> None:
     now = time.monotonic()
     for agent_id, state in list(_agents.items()):
@@ -259,10 +300,7 @@ def _purge_agents_locked() -> None:
         deadline = current["expires_at"] if current else state["last_seen"] + AGENT_STALE_SECONDS
         if now <= deadline:
             continue
-        sandbox_id = state["sandbox_id"]
-        if sandbox_id and _reverse_bindings.get(sandbox_id) == agent_id:
-            _reverse_bindings.pop(sandbox_id, None)
-        _agents.pop(agent_id, None)
+        _discard_agent_locked(agent_id)
 
 
 def _agent_reaper() -> None:
@@ -277,7 +315,7 @@ _reaper_thread = threading.Thread(target=_agent_reaper, daemon=True)
 _reaper_thread.start()
 
 
-def _bind_agent(sandbox_id: str) -> str | None:
+def _bind_agent(sandbox_id: str, started: float) -> str | None:
     deadline = time.monotonic() + AGENT_BIND_TIMEOUT_SECONDS
     with _agent_condition:
         while True:
@@ -285,24 +323,44 @@ def _bind_agent(sandbox_id: str) -> str | None:
             while _idle_agents:
                 agent_id = _idle_agents.popleft()
                 state = _agents.get(agent_id)
-                if state is None or state["sandbox_id"] is not None:
+                if state is None or state["sandbox_id"] is not None or state["created_at"] < started:
                     continue
                 state["sandbox_id"] = sandbox_id
                 _reverse_bindings[sandbox_id] = agent_id
-                app.logger.info(
-                    "reverse bind sandbox=%s agent=%s; one agent per sandbox, hello FIFO",
-                    sandbox_id,
-                    agent_id,
-                )
+                _sandbox_homes[sandbox_id] = state["home"]
+                try:
+                    result = _reverse_task(
+                        sandbox_id,
+                        "ping",
+                        {
+                            "budget_seconds": AGENT_PING_TIMEOUT_SECONDS,
+                            "output_cap_bytes": 16,
+                        },
+                        AGENT_PING_TIMEOUT_SECONDS,
+                    )
+                    _reverse_error(result)
+                    if result["exit_code"] != 0 or base64.b64decode(result["stdout_b64"]) != b"ok":
+                        raise RuntimeError("reverse ping failed")
+                except Exception as exc:
+                    app.logger.warning("discard reverse agent %s: %s", agent_id, _error_summary(exc))
+                    _discard_agent_locked(agent_id)
+                    continue
+                app.logger.info("reverse bind sandbox=%s agent=%s; create serialized", sandbox_id, agent_id)
                 return agent_id
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                _cleanup_new_agents_locked(started)
                 return None
             _agent_condition.wait(remaining)
 
 
-def _reverse_bound(sandbox_id: str) -> bool:
-    return sandbox_id in _reverse_bindings
+def _home_for(sandbox_id: str) -> PurePosixPath:
+    if EXEC_MODE == "envd":
+        return SANDBOX_HOME
+    home = _sandbox_homes.get(sandbox_id)
+    if home is None:
+        raise ReverseUnavailable("reverse agent offline")
+    return home
 
 
 def _reverse_task(sandbox_id: str, kind: str, payload: dict[str, Any], timeout: int) -> dict[str, Any]:
@@ -327,8 +385,12 @@ def _reverse_task(sandbox_id: str, kind: str, payload: dict[str, Any], timeout: 
         while task["result"] is None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                if state["current"] is not task:
-                    state["tasks"] = deque(item for item in state["tasks"] if item is not task)
+                if state["current"] is not None and state["current"]["task_id"] == task["task_id"]:
+                    state["current"] = None
+                state["tasks"] = deque(
+                    item for item in state["tasks"] if item["task_id"] != task["task_id"]
+                )
+                _agent_condition.notify_all()
                 raise ReverseTimeout("reverse task timeout")
             _agent_condition.wait(remaining)
         return task["result"]
@@ -368,6 +430,8 @@ def _result_body(body: dict[str, Any]) -> dict[str, Any]:
 
 @app.post("/agent/hello")
 def agent_hello() -> Any:
+    if not _auth(AGENT_TOKEN):
+        return jsonify(error="unauthorized"), 401
     try:
         body = _json_body()
     except ValueError as exc:
@@ -375,10 +439,18 @@ def agent_hello() -> Any:
     name = body.get("name")
     if not isinstance(name, str) or not name:
         return jsonify(error="invalid name"), 400
+    home_value = body.get("home")
+    if not isinstance(home_value, str):
+        return jsonify(error="invalid home"), 400
+    home = PurePosixPath(home_value)
+    if not home.is_absolute() or str(home) == "/":
+        return jsonify(error="invalid home"), 400
     agent_id = uuid.uuid4().hex
     with _agent_condition:
         _agents[agent_id] = {
             "name": name,
+            "home": home,
+            "created_at": time.monotonic(),
             "last_seen": time.monotonic(),
             "sandbox_id": None,
             "tasks": deque(),
@@ -390,8 +462,15 @@ def agent_hello() -> Any:
     return jsonify(agent_id=agent_id)
 
 
+def _refresh_task_expiry(task: dict[str, Any]) -> None:
+    budget = task.get("budget_seconds", 60)
+    task["expires_at"] = time.monotonic() + budget + AGENT_TASK_GRACE_SECONDS
+
+
 @app.post("/agent/task")
 def agent_task() -> Any:
+    if not _auth(AGENT_TOKEN):
+        return jsonify(error="unauthorized"), 401
     try:
         body = _json_body()
         wait_seconds = _bounded_int(body, "wait_seconds", 30, 30)
@@ -410,6 +489,7 @@ def agent_task() -> Any:
             return jsonify(error="agent not found"), 404
         if state["current"] is not None:
             if recover:
+                _refresh_task_expiry(state["current"])
                 state["last_seen"] = time.monotonic()
                 return jsonify(_task_wire(state["current"]))
             return jsonify(error="agent poll conflict"), 409
@@ -430,12 +510,15 @@ def agent_task() -> Any:
                 state["polling"] = False
         task = state["tasks"].popleft()
         state["current"] = task
+        _refresh_task_expiry(task)
         state["last_seen"] = time.monotonic()
         return jsonify(_task_wire(task))
 
 
 @app.post("/agent/result")
 def agent_result() -> Any:
+    if not _auth(AGENT_TOKEN):
+        return jsonify(error="unauthorized"), 401
     try:
         body = _json_body()
         result = _result_body(body)
@@ -463,17 +546,16 @@ def _reverse_error(result: dict[str, Any]) -> None:
     if not error:
         return
     if error.startswith("FileNotFoundError"):
-        raise FileNotFoundError(error)
-    if error.startswith("ValueError"):
-        raise ValueError(error)
-    raise RuntimeError(error)
+        raise FileNotFoundError(_error_summary(error))
+    raise ReverseAgentError(_error_summary(error))
 
 
 def _reverse_read_data(sandbox_id: str, path: str) -> bytes:
+    path = _relative_path(path)
     result = _reverse_task(
         sandbox_id,
         "read",
-        {"path": path, "output_cap_bytes": MAX_EXPORT_FILE_BYTES},
+        {"path": path, "output_cap_bytes": MAX_REVERSE_FILE_BYTES},
         60,
     )
     _reverse_error(result)
@@ -500,6 +582,13 @@ def _create(body: dict[str, Any]) -> Any:
         return jsonify(error=str(exc)), 400
     if body.get("template") != TEMPLATE or body.get("network_mode") != "denied":
         return jsonify(error="template or network_mode rejected"), 400
+    if EXEC_MODE == "reverse":
+        with _create_lock:
+            return _create_box(body, ttl, time.monotonic())
+    return _create_box(body, ttl, 0)
+
+
+def _create_box(body: dict[str, Any], ttl: int, started: float) -> Any:
     try:
         box = Sandbox.create(
             TEMPLATE,
@@ -509,20 +598,23 @@ def _create(body: dict[str, Any]) -> Any:
             allow_internet_access=EXEC_MODE == "reverse",
         )
     except TimeoutException:
+        _cleanup_new_agents(started)
         return jsonify(error="timeout"), 504
     except Exception:  # noqa: BLE001 - SDK 异常转换为固定上游错误
+        _cleanup_new_agents(started)
         return _upstream_error("create sandbox")
     if EXEC_MODE == "reverse":
         app.logger.info(
             "waiting up to %ds for first idle reverse agent; one agent per sandbox, hello FIFO",
             AGENT_BIND_TIMEOUT_SECONDS,
         )
-        if _bind_agent(box.sandbox_id) is None:
+        if _bind_agent(box.sandbox_id, started) is None:
             app.logger.warning("reverse agent bind timeout; one agent per sandbox, hello FIFO")
             try:
                 box.kill()
             finally:
                 _reverse_bindings.pop(box.sandbox_id, None)
+                _sandbox_homes.pop(box.sandbox_id, None)
             return jsonify(error="reverse agent bind timeout"), 504
     _sandboxes[box.sandbox_id] = box
     return jsonify(id=box.sandbox_id)
@@ -563,7 +655,7 @@ def _exec(sid: str, body: dict[str, Any]) -> Any:
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
     started = time.monotonic()
-    if _reverse_bound(sid):
+    if EXEC_MODE == "reverse":
         try:
             result = _reverse_task(
                 sid,
@@ -574,7 +666,7 @@ def _exec(sid: str, body: dict[str, Any]) -> Any:
                     "output_cap_bytes": output_cap,
                     "env": env,
                 },
-                budget,
+                budget + AGENT_TASK_GRACE_SECONDS,
             )
         except ReverseTimeout:
             return jsonify(error="reverse task timeout"), 504
@@ -582,6 +674,8 @@ def _exec(sid: str, body: dict[str, Any]) -> Any:
             return jsonify(error=str(exc)), 409
         except ReverseUnavailable as exc:
             return jsonify(error=str(exc)), 503
+        if result["error"] not in ("", "timeout"):
+            return jsonify(error=_error_summary(result["error"])), 502
         return jsonify(
             exit_code=result["exit_code"],
             signal="KILL" if result["error"] == "timeout" else "",
@@ -640,7 +734,7 @@ def _read_file(sid: str, path: str) -> Any:
     except KeyError:
         return jsonify(error="not found"), 404
     try:
-        data = _reverse_read_data(sid, path) if _reverse_bound(sid) else _safe_read(box, path)
+        data = _reverse_read_data(sid, path) if EXEC_MODE == "reverse" else _safe_read(box, path)
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
     except (FileNotFoundException, FileNotFoundError):
@@ -655,6 +749,8 @@ def _read_file(sid: str, path: str) -> Any:
         return jsonify(error=str(exc)), 409
     except ReverseUnavailable as exc:
         return jsonify(error=str(exc)), 503
+    except ReverseAgentError as exc:
+        return jsonify(error=str(exc)), 502
     except Exception:  # noqa: BLE001 - SDK 异常转换为固定上游错误
         return _upstream_error("read file")
     return Response(_bytes(data), mimetype="application/octet-stream")
@@ -673,7 +769,8 @@ def _write_file(sid: str, path: str, data: bytes) -> Any:
     except KeyError:
         return jsonify(error="not found"), 404
     try:
-        if _reverse_bound(sid):
+        if EXEC_MODE == "reverse":
+            _relative_path(path)
             result = _reverse_task(
                 sid,
                 "write",
@@ -697,6 +794,8 @@ def _write_file(sid: str, path: str, data: bytes) -> Any:
         return jsonify(error=str(exc)), 409
     except ReverseUnavailable as exc:
         return jsonify(error=str(exc)), 503
+    except ReverseAgentError as exc:
+        return jsonify(error=str(exc)), 502
     except Exception:  # noqa: BLE001 - SDK 异常转换为固定上游错误
         return _upstream_error("write file")
     return jsonify(ok=True)
@@ -715,7 +814,7 @@ def _export(sid: str) -> Any:
         box = _sbx(sid)
     except KeyError:
         return jsonify(error="not found"), 404
-    reverse = _reverse_bound(sid)
+    reverse = EXEC_MODE == "reverse"
     buf = tempfile.TemporaryFile()
     try:
         if reverse:
@@ -723,7 +822,7 @@ def _export(sid: str) -> Any:
                 sid,
                 "exec",
                 {
-                    "argv": ["find", str(SANDBOX_HOME), "-type", "f", "-printf", "%P\\0"],
+                    "argv": ["find", str(_home_for(sid)), "-type", "f", "-printf", "%P\\0"],
                     "budget_seconds": 60,
                     "output_cap_bytes": 8 * 1024 * 1024,
                     "env": None,
@@ -780,6 +879,9 @@ def _export(sid: str) -> Any:
     except ReverseUnavailable as exc:
         buf.close()
         return jsonify(error=str(exc)), 503
+    except ReverseAgentError as exc:
+        buf.close()
+        return jsonify(error=str(exc)), 502
     except Exception:  # noqa: BLE001 - 导出中断时返回上游错误
         buf.close()
         return _upstream_error("export")
@@ -814,6 +916,7 @@ def _delete(sid: str) -> Any:
         agent_id = _reverse_bindings.pop(sid, None)
         if agent_id is not None:
             _agents.pop(agent_id, None)
+        _sandbox_homes.pop(sid, None)
         _agent_condition.notify_all()
     return "", 204
 
@@ -857,6 +960,8 @@ def _runtime_envelope(result: Any, session_id: Any) -> Any:
 
 @app.post("/invocations")
 def invocations() -> Any:
+    if not _auth(allow_trust_any=True):
+        return _runtime_envelope({"error": "unauthorized"}, None), 401
     body = request.get_json(silent=True)
     if not isinstance(body, dict):
         return _runtime_envelope({"error": "invalid json object"}, None), 400
@@ -913,8 +1018,6 @@ def invocations() -> Any:
             _active_sessions.remove(session_id)
 
 
-@app.get("/")
-@app.get("/whoami")
 def whoami() -> Any:
     """回报收到的凭据形态（前 12 字符与长度），用于排查网关是否改写头部。"""
     got = request.headers.get("Authorization", "")
@@ -923,7 +1026,6 @@ def whoami() -> Any:
                    keys=sorted(request.headers.keys()))
 
 
-@app.get("/selftest")
 def selftest() -> Any:
     """自检：裸 HTTP 探测控制面 + SDK 建沙箱，异常原文直接返回（仅排障用）。"""
     if not _auth():
@@ -966,6 +1068,12 @@ def selftest() -> Any:
     return jsonify(ok=True, sandbox_id=sid, raw=raw, dns=dns, exec=execout)
 
 
+if os.environ.get("ENABLE_DEBUG_ENDPOINTS") == "1":
+    app.add_url_rule("/whoami", view_func=whoami)
+    app.add_url_rule("/selftest", view_func=selftest)
+
+
+@app.get("/")
 @app.get("/healthz")
 def healthz() -> Any:
     return jsonify(ok=True, template=TEMPLATE)

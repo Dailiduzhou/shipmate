@@ -29,6 +29,7 @@ func kciTestConfig(baseURL string) KCIConfig {
 		BaseURL:           baseURL,
 		APIToken:          "test-token-value",
 		TemplateAllowlist: []string{"default"},
+		EgressPolicy:      "denied",
 		MaxFileBytes:      1024,
 		ExecTimeoutMax:    2 * time.Minute,
 	}
@@ -244,6 +245,23 @@ func TestKCIExecBudgetClamp(t *testing.T) {
 	}
 	if got.OutputCapBytes != 4096 {
 		t.Fatalf("输出上限应透传，得到 %d", got.OutputCapBytes)
+	}
+}
+
+func TestKCIExecResponseLimitTracksOutputCap(t *testing.T) {
+	output := bytes.Repeat([]byte("x"), 6<<20)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"stdout_b64":"` + base64.StdEncoding.EncodeToString(output) + `"}`))
+	}))
+	defer srv.Close()
+	c, _ := NewKCIClient(kciTestConfig(srv.URL))
+	res, err := c.Exec(context.Background(), "sbx", []string{"cat"},
+		ExecBudget{OutputCapBytes: int64(len(output))}, nil)
+	if err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+	if !bytes.Equal(res.Stdout, output) {
+		t.Fatalf("stdout length = %d, want %d", len(res.Stdout), len(output))
 	}
 }
 
@@ -467,6 +485,9 @@ func TestKCIConfigSandboxDefaults(t *testing.T) {
 	if cfg.ProbePath != "/home/user/.sbx-probe" {
 		t.Fatalf("ProbePath = %q, want /home/user/.sbx-probe", cfg.ProbePath)
 	}
+	if cfg.EgressPolicy != "denied" {
+		t.Fatalf("EgressPolicy = %q, want denied", cfg.EgressPolicy)
+	}
 }
 
 func TestKCIProbeScriptSyntax(t *testing.T) {
@@ -550,7 +571,7 @@ func TestKCIProviderInjectsProbeAndObservesConfiguredIdentity(t *testing.T) {
 	if obs.UID != 1000 || obs.GID != 1000 {
 		t.Fatalf("ObservePolicy uid/gid = %d:%d, want 1000:1000", obs.UID, obs.GID)
 	}
-	if len(execReq.Argv) != 2 || execReq.Argv[0] != "sh" || execReq.Argv[1] != "/home/user/.sbx-probe" {
+	if len(execReq.Argv) != 3 || execReq.Argv[0] != "sh" || execReq.Argv[1] != "/home/user/.sbx-probe" || execReq.Argv[2] != "denied" {
 		t.Fatalf("probe argv = %v", execReq.Argv)
 	}
 	if execReq.Env["HOME"] != "/home/user" {
@@ -598,8 +619,45 @@ func TestKCIProviderUsesCustomProbePath(t *testing.T) {
 	if _, err := inst.ObservePolicy(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(execReq.Argv) != 2 || execReq.Argv[1] != cfg.ProbePath {
+	if len(execReq.Argv) != 3 || execReq.Argv[1] != cfg.ProbePath || execReq.Argv[2] != "denied" {
 		t.Fatalf("custom probe argv = %v", execReq.Argv)
+	}
+}
+
+func TestKCIObservePolicyAllowedByDesign(t *testing.T) {
+	f := newKCIFake(t)
+	var execReq kciExecReq
+	f.setHooks(func(h *kciFakeHooks) {
+		h.exec = func(w http.ResponseWriter, body []byte) {
+			_ = json.Unmarshal(body, &execReq)
+			probe := `{"uid":1000,"gid":1000,"interfaces":["lo","eth0"],"egress_test":true,"host_files":[]}`
+			_, _ = w.Write([]byte(`{"stdout_b64":"` +
+				base64.StdEncoding.EncodeToString([]byte(probe)) + `"}`))
+		}
+	})
+	store, err := NewSnapshotStore(t.TempDir(), DefaultArchiveLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := kciTestConfig(f.URL())
+	cfg.EgressPolicy = "allowed-by-design"
+	p, err := NewKCIProvider(cfg, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst, err := p.Create(context.Background(), SandboxSpec{SessionID: "s1", Template: "default"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	obs, err := inst.ObservePolicy(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if obs.NetworkEgress != "allowed-by-design" || len(obs.Violations) != 0 {
+		t.Fatalf("ObservePolicy = %+v", obs)
+	}
+	if len(execReq.Argv) != 3 || execReq.Argv[2] != "allowed-by-design" {
+		t.Fatalf("probe argv = %v", execReq.Argv)
 	}
 }
 

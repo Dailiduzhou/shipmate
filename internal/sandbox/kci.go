@@ -31,7 +31,13 @@ type KCIConfig struct {
 	SandboxHome       string        // 远端工作区根，默认 /home/user
 	ProbePath         string        // 探针脚本绝对路径，默认 <SandboxHome>/.sbx-probe
 	AgentGateway      *AgentGateway // 非 nil 时经 AgentKit /v1/responses 转发全部操作
+	EgressPolicy      string        // denied 或 allowed-by-design（反向 agent 回连）
 }
+
+const (
+	EgressDenied          = "denied"
+	EgressAllowedByDesign = "allowed-by-design"
+)
 
 func (c *KCIConfig) normalize() error {
 	if c.AgentGateway != nil {
@@ -63,6 +69,12 @@ func (c *KCIConfig) normalize() error {
 	}
 	if c.SandboxUID < 0 {
 		return fmt.Errorf("%w: kci sandbox uid invalid", ErrInvalidSpec)
+	}
+	if c.EgressPolicy == "" {
+		c.EgressPolicy = EgressDenied
+	}
+	if c.EgressPolicy != EgressDenied && c.EgressPolicy != EgressAllowedByDesign {
+		return fmt.Errorf("%w: kci egress policy invalid", ErrInvalidSpec)
 	}
 	if c.SandboxHome == "" {
 		c.SandboxHome = "/home/user"
@@ -206,7 +218,14 @@ func (c *KCIClient) Exec(ctx context.Context, id string, argv []string, budget E
 	if err != nil {
 		return ExecResult{}, err
 	}
-	resp, err := DecodeStrict[kciExecResp](bytes.NewReader(raw), 8<<20, "kci.exec")
+	responseLimit := (budget.OutputCapBytes*4+2)/3 + 64<<10
+	if responseLimit < 8<<20 {
+		responseLimit = 8<<20
+	}
+	if responseLimit > 64<<20 {
+		responseLimit = 64<<20
+	}
+	resp, err := DecodeStrict[kciExecResp](bytes.NewReader(raw), responseLimit, "kci.exec")
 	if err != nil {
 		// 超限/畸形 exec 响应属于数据面损坏：同时保留 ErrSnapshotCorrupt
 		// 与 DecodeStrict 自带的 ErrSchemaStrict 两条 errors.Is 链。
@@ -646,13 +665,13 @@ func (k *kciInstance) ObservePolicy(ctx context.Context) (PolicyObservation, err
 	budget := DefaultExecBudget()
 	budget.WallClock = 20 * time.Second
 	budget.OutputCapBytes = 64 * 1024
-	res, err := k.Exec(ctx, []string{"sh", k.client.cfg.ProbePath}, budget)
+	res, err := k.Exec(ctx, []string{"sh", k.client.cfg.ProbePath, k.client.cfg.EgressPolicy}, budget)
 	if err != nil {
 		return PolicyObservation{}, err
 	}
 	obs := PolicyObservation{
 		Backend:       "kci",
-		NetworkEgress: "denied",
+		NetworkEgress: k.client.cfg.EgressPolicy,
 		UID:           k.client.cfg.SandboxUID,
 		GID:           k.client.cfg.SandboxUID,
 		ObservedAt:    time.Now().UTC(),
@@ -666,7 +685,7 @@ func (k *kciInstance) ObservePolicy(ctx context.Context) (PolicyObservation, err
 	obs.GID = rep.GID
 	obs.Interfaces = rep.Interfaces
 	obs.DockerSocketAbsent = !contains(rep.HostFiles, "/var/run/docker.sock")
-	if rep.EgressTest {
+	if rep.EgressTest && k.client.cfg.EgressPolicy == EgressDenied {
 		obs.NetworkEgress = "alive"
 		obs.Violations = append(obs.Violations, "egress-reachable")
 	}
@@ -714,18 +733,20 @@ done
 
 egress_test=false
 errors=""
-timeout 1 bash -c "echo > /dev/tcp/203.0.113.1/9999" 2>/dev/null
-egress_rc=$?
-case "$egress_rc" in
-0)
-	egress_test=true
-	;;
-1 | 2 | 124)
-	;;
-*)
-	errors='"egress-probe-error"'
-	;;
-esac
+if [ "${1:-denied}" = "denied" ]; then
+	timeout 1 bash -c "echo > /dev/tcp/203.0.113.1/9999" 2>/dev/null
+	egress_rc=$?
+	case "$egress_rc" in
+	0)
+		egress_test=true
+		;;
+	1 | 2 | 124)
+		;;
+	*)
+		errors='"egress-probe-error"'
+		;;
+	esac
+fi
 
 host_files=""
 for host_file in /root/.ssh /root/.ssh/authorized_keys /var/run/docker.sock /run/docker.sock /etc/student-app/secrets /etc/buildexecd /opt/buildexecd; do

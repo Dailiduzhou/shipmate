@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Dailiduzhou/shipmate/internal/sandbox"
+
 	"github.com/Dailiduzhou/shipmate/internal/builder"
 )
 
@@ -224,5 +226,22 @@ func TestKCITemplateFlagParsing(t *testing.T) {
 	}
 	if _, err := loadConfig([]string{"-kci-template", "default"}); err == nil {
 		t.Fatal("malformed -kci-template must fail flag parsing")
+	}
+}
+
+func TestKCIEgressPolicyFlag(t *testing.T) {
+	cfg, err := loadConfig(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.sandbox.KCIEgressPolicy != sandbox.EgressDenied {
+		t.Fatalf("default egress policy = %q", cfg.sandbox.KCIEgressPolicy)
+	}
+	cfg, err = loadConfig([]string{"-kci-egress-policy", "allowed-by-design"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.sandbox.KCIEgressPolicy != sandbox.EgressAllowedByDesign {
+		t.Fatalf("explicit egress policy = %q", cfg.sandbox.KCIEgressPolicy)
 	}
 }

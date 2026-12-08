@@ -5,6 +5,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 
@@ -16,7 +17,12 @@ spec.loader.exec_module(agent)
 
 
 class AgentPureFunctionTest(unittest.TestCase):
+    def setUp(self):
+        self.identity = mock.patch.object(agent, "TASK_IDENTITY_PREFIX", ())
+        self.identity.start()
+
     def tearDown(self):
+        self.identity.stop()
         agent.STOP.clear()
 
     def test_validate_argv(self):
@@ -122,6 +128,70 @@ class AgentPureFunctionTest(unittest.TestCase):
             thread.join(2)
             self.assertFalse(thread.is_alive())
             self.assertIsNotNone(process.poll())
+
+    def test_deliver_result_auth_and_client_error_is_not_retried(self):
+        class Response:
+            status_code = 413
+            ok = False
+
+            def raise_for_status(self):
+                self.called = True
+
+        class Session:
+            def __init__(self):
+                self.calls = []
+
+            def post(self, url, **kwargs):
+                self.calls.append((url, kwargs))
+                return Response()
+
+        session = Session()
+        with mock.patch.object(agent, "AGENT_TOKEN", "agent-test-token"):
+            delivered = agent.deliver_result(session, "http://bridge", {"agent_id": "a"})
+        self.assertTrue(delivered)
+        self.assertEqual(len(session.calls), 1)
+        self.assertEqual(
+            session.calls[0][1]["headers"],
+            {"Authorization": "Bearer agent-test-token"},
+        )
+
+    def test_exec_environment_hides_agent_token(self):
+        captured = {}
+
+        def fake_run(argv, budget, home, env):
+            captured["env"] = env
+            return 0, b"", b"", False
+
+        with mock.patch.dict(
+            agent.os.environ,
+            {"AGENT_TOKEN": "agent-secret", "BRIDGE_TOKEN": "bridge-secret"},
+        ), mock.patch.object(agent, "run_process", side_effect=fake_run):
+            result = agent.execute_task(
+                {"task_id": "exec-env", "kind": "exec", "argv": ["true"]}
+            )
+        self.assertEqual(result["exit_code"], 0)
+        self.assertNotIn("AGENT_TOKEN", captured["env"])
+        self.assertNotIn("BRIDGE_TOKEN", captured["env"])
+
+    def test_deliver_result_401_is_fatal(self):
+        class Response:
+            status_code = 401
+            ok = False
+
+        class Session:
+            def post(self, url, **kwargs):
+                return Response()
+
+        with self.assertRaises(agent.FatalAuthError):
+            agent.deliver_result(Session(), "http://bridge", {"agent_id": "a"})
+
+    def test_auth_failure_stops_worker_with_error(self):
+        agent.STOP.clear()
+        with mock.patch.object(agent, "run_agent", side_effect=agent.FatalAuthError("bad token")), \
+                mock.patch.object(agent, "WORKER_STATUS", 0):
+            agent.agent_worker()
+            self.assertEqual(agent.WORKER_STATUS, 1)
+        self.assertTrue(agent.STOP.is_set())
 
 
 if __name__ == "__main__":

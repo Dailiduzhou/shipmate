@@ -155,6 +155,7 @@ type sandboxConfig struct {
 	KCIBaseURL             string
 	KCITokenFile           string
 	KCITemplates           kciTemplateFlag
+	KCIEgressPolicy        string
 	KCIPrewarm             int
 	// KCISandboxHome/UID 描述远端模板内的执行身份；不同模板（官方 code 镜像、
 	// 自建 agent 镜像）落地路径不同，必须由部署方按模板声明。
@@ -222,6 +223,9 @@ func (c sandboxConfig) validateKCI() error {
 	}
 	if len(c.KCITemplates) == 0 {
 		return errors.New("sandbox backend kci requires at least one -kci-template name=allow1,allow2")
+	}
+	if c.KCIEgressPolicy != "" && c.KCIEgressPolicy != sandbox.EgressDenied && c.KCIEgressPolicy != sandbox.EgressAllowedByDesign {
+		return errors.New("invalid -kci-egress-policy (allowed: denied, allowed-by-design)")
 	}
 	return nil
 }
@@ -341,6 +345,7 @@ func (p *sandboxPlane) initKCI(store *sandbox.SnapshotStore) error {
 		ExecTimeoutMax:    cfg.Budget.WallClock,
 		SandboxHome:       cfg.KCISandboxHome,
 		SandboxUID:        cfg.KCISandboxUID,
+		EgressPolicy:      cfg.KCIEgressPolicy,
 	}, store)
 	if err != nil {
 		return err

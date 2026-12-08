@@ -356,9 +356,12 @@ setsid nohup sudo -u buildexecd /opt/acc-stage/bin/buildexecd \
 sudo install -d -m 700 /etc/kci-bridge
 sudo tee /etc/kci-bridge/bridge.env >/dev/null <<'EOF'
 BRIDGE_TOKEN=<随机串，0400 落盘给 buildexecd>
+AGENT_TOKEN=<反向 agent 独立令牌>
 KCI_TEMPLATE_ID=13763f74-c8c9-4975-acf5-1fedbc9a5f08
 KCI_API_KEY=<KCI API Key>
 EXEC_MODE=reverse
+# 仅 envd fallback 使用；reverse 以 agent hello 回报的 HOME 为准
+SANDBOX_HOME=/home/user
 EOF
 sudo chmod 600 /etc/kci-bridge/bridge.env
 tools/kci-bridge/deploy.sh docker start        # 或 native start
@@ -370,11 +373,13 @@ sudo install -m 0400 -o buildexecd /dev/null /etc/shipmate/kci-token
 #   -sandbox-backend kci -kci-base-url http://<bridge>:8080 \
 #   -kci-token-file /etc/shipmate/kci-token \
 #   -kci-template shipmate=13763f74-c8c9-4975-acf5-1fedbc9a5f08 \
-#   -kci-sandbox-home /home/dev -kci-sandbox-uid 1000
+#   -kci-sandbox-home /home/dev -kci-sandbox-uid 1000 \
+#   -kci-egress-policy allowed-by-design
 
 # 4) 验证链路（不消耗验收环境）
-KCI_LIVE=1 KCI_TOKEN=<BRIDGE_TOKEN> go test ./internal/sandbox -run TestKCILiveRoundtrip -v
+KCI_LIVE=1 KCI_BASE_URL=http://<bridge-host>:8080 KCI_TOKEN=<BRIDGE_TOKEN> \
+  go test ./internal/sandbox -run TestKCILiveRoundtrip -v
 ```
 
-约束：沙箱必须能回连桥的端口（公网可达或用同一内网）；模板绑定按 hello FIFO，适用于单并发创建。
+约束：沙箱必须能回连桥的端口（公网可达或用同一内网）；Create 使用串行化 + 入池时序过滤，仍无法替代平台侧沙箱身份注入。KCI 反向部署显式传 `-kci-egress-policy allowed-by-design`，SEC07 出网拒绝判据不适用。
 envd 数据面在本环境不可达，所以执行走反向通道，不要试图用 e2b SDK 的 `commands.run`。

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import binascii
+import json
+import json
 import logging
 import os
 import secrets
@@ -11,6 +13,7 @@ import signal
 import socket
 import stat
 import subprocess
+import sys
 import threading
 from pathlib import Path
 from typing import Any
@@ -19,12 +22,18 @@ import requests
 
 
 HOME = Path(os.environ.get("HOME", "/home/dev"))
-DEFAULT_BRIDGE_URL = "http://<bridge-host>:8080"
+AGENT_TOKEN = os.environ.get("AGENT_TOKEN", "")
 MAX_OUTPUT_BYTES = 64 * 1024 * 1024
 STOP = threading.Event()
 ACTIVE_PROCESS = None
 ACTIVE_LOCK = threading.Lock()
 SESSION = None
+TASK_IDENTITY_PREFIX = ("setpriv", "--reuid=1000", "--regid=1000", "--clear-groups", "--")
+WORKER_STATUS = 0
+
+
+class FatalAuthError(Exception):
+    pass
 
 
 def validate_argv(argv: Any) -> list[str]:
@@ -160,28 +169,17 @@ def execute_task(task: dict[str, Any], home: Path = HOME) -> dict[str, Any]:
                 or any(not isinstance(key, str) or not isinstance(value, str) for key, value in env.items())
             ):
                 raise ValueError("invalid env")
-            returncode, raw_stdout, raw_stderr, timed_out = run_process(argv, budget, home, env)
+            returncode, raw_stdout, raw_stderr, timed_out = run_process(
+                task_command(argv), budget, home, task_environment(env)
+            )
             stdout, stderr, truncated = cap_output(raw_stdout, raw_stderr, output_cap)
             if STOP.is_set():
                 return result(task, 143, stdout, stderr, truncated, "terminated")
             if timed_out:
                 return result(task, 124, stdout, stderr, truncated, "timeout")
             return result(task, returncode, stdout, stderr, truncated)
-        if kind == "read":
-            data, truncated = read_home_file(task.get("path"), output_cap, home)
-            return result(task, stdout=data, truncated=truncated)
-        if kind == "write":
-            encoded = task.get("data_b64")
-            if not isinstance(encoded, str):
-                raise ValueError("invalid data_b64")
-            try:
-                data = base64.b64decode(encoded, validate=True)
-            except binascii.Error as exc:
-                raise ValueError("invalid data_b64") from exc
-            if len(data) > output_cap:
-                raise ValueError("write exceeds output cap")
-            write_home_file(task.get("path"), data, home)
-            return result(task)
+        if kind in ("read", "write"):
+            return run_file_task(task, home)
         raise ValueError("unsupported task kind")
     except Exception as exc:
         return result(task, 1, error=f"{type(exc).__name__}: {exc}"[:400])
@@ -221,6 +219,68 @@ def run_process(argv: list[str], budget: int, home: Path, env: dict[str, str] | 
             ACTIVE_PROCESS = None
 
 
+def task_command(argv: list[str]) -> list[str]:
+    return [*TASK_IDENTITY_PREFIX, *argv]
+
+
+def task_environment(env: dict[str, str] | None) -> dict[str, str]:
+    sanitized = dict(os.environ) if env is None else dict(env)
+    sanitized.pop("AGENT_TOKEN", None)
+    sanitized.pop("BRIDGE_TOKEN", None)
+    return sanitized
+
+
+def execute_file_operation(task: dict[str, Any], home: Path) -> dict[str, Any]:
+    try:
+        output_cap = positive_int(task.get("output_cap_bytes", 256 * 1024), MAX_OUTPUT_BYTES)
+        if task.get("kind") == "read":
+            data, truncated = read_home_file(task.get("path"), output_cap, home)
+            return result(task, stdout=data, truncated=truncated)
+        encoded = task.get("data_b64")
+        if not isinstance(encoded, str):
+            raise ValueError("invalid data_b64")
+        try:
+            data = base64.b64decode(encoded, validate=True)
+        except binascii.Error as exc:
+            raise ValueError("invalid data_b64") from exc
+        if len(data) > output_cap:
+            raise ValueError("write exceeds output cap")
+        write_home_file(task.get("path"), data, home)
+        return result(task)
+    except Exception as exc:
+        return result(task, 1, error=f"{type(exc).__name__}: {exc}"[:400])
+
+
+def run_file_task(task: dict[str, Any], home: Path) -> dict[str, Any]:
+    worker = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "--file-worker",
+        json.dumps(task, separators=(",", ":")),
+        str(home),
+    ]
+    returncode, stdout, stderr, timed_out = run_process(
+        task_command(worker), 60, home, task_environment(None)
+    )
+    if timed_out:
+        return result(task, 124, error="timeout")
+    if returncode != 0:
+        return result(task, returncode, stderr=stderr, error=stderr.decode(errors="replace")[:400])
+    try:
+        payload = json.loads(stdout)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        return result(task, 1, error=f"invalid file worker response: {exc}")
+    if not isinstance(payload, dict):
+        return result(task, 1, error="invalid file worker response")
+    return payload
+
+
+def file_worker_main() -> None:
+    task = json.loads(sys.argv[2])
+    payload = execute_file_operation(task, Path(sys.argv[3]))
+    sys.stdout.write(json.dumps(payload, separators=(",", ":")))
+
+
 def backoff_seconds(failures: int) -> int:
     return min(30, 1 << min(max(failures - 1, 0), 5))
 
@@ -229,9 +289,17 @@ def deliver_result(session: requests.Session, base_url: str, payload: dict[str, 
     failures = 0
     while not STOP.is_set():
         try:
-            response = session.post(base_url + "/agent/result", json=payload, timeout=15)
+            response = session.post(
+                base_url + "/agent/result",
+                json=payload,
+                headers=auth_headers(),
+                timeout=15,
+            )
+            reject_unauthorized(response)
             if response.status_code == 404:
                 return False
+            if response.status_code in (400, 413):
+                return True
             if response.status_code == 409 or response.ok:
                 return True
             response.raise_for_status()
@@ -243,7 +311,9 @@ def deliver_result(session: requests.Session, base_url: str, payload: dict[str, 
 
 def run_agent() -> None:
     global SESSION
-    base_url = os.environ.get("BRIDGE_URL", DEFAULT_BRIDGE_URL).rstrip("/")
+    base_url = os.environ["BRIDGE_URL"].rstrip("/")
+    if not AGENT_TOKEN:
+        raise RuntimeError("AGENT_TOKEN required")
     session = requests.Session()
     SESSION = session
     agent_id = None
@@ -254,17 +324,21 @@ def run_agent() -> None:
             if agent_id is None:
                 response = session.post(
                     base_url + "/agent/hello",
-                    json={"name": socket.gethostname()},
+                    json={"name": socket.gethostname(), "home": str(HOME)},
+                    headers=auth_headers(),
                     timeout=15,
                 )
+                reject_unauthorized(response)
                 response.raise_for_status()
                 agent_id = response.json()["agent_id"]
                 logging.info("registered agent %s", agent_id)
             response = session.post(
                 base_url + "/agent/task",
                 json={"agent_id": agent_id, "wait_seconds": 30, "recover": recover},
+                    headers=auth_headers(),
                 timeout=35,
             )
+            reject_unauthorized(response)
             if response.status_code == 204:
                 recover = False
                 failures = 0
@@ -291,6 +365,21 @@ def run_agent() -> None:
     session.close()
 
 
+def reject_unauthorized(response: requests.Response) -> None:
+    if response.status_code == 401:
+        raise FatalAuthError("agent authentication failed")
+
+
+def agent_worker() -> None:
+    global WORKER_STATUS
+    try:
+        run_agent()
+    except FatalAuthError as exc:
+        logging.error("%s", exc)
+        WORKER_STATUS = 1
+        STOP.set()
+
+
 def handle_signal(signum: int, frame: Any) -> None:
     STOP.set()
     with ACTIVE_LOCK:
@@ -301,12 +390,20 @@ def handle_signal(signum: int, frame: Any) -> None:
         SESSION.close()
 
 
+def auth_headers() -> dict[str, str]:
+    return {"Authorization": f"Bearer {AGENT_TOKEN}"}
+
+
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    signal.signal(signal.SIGTERM, handle_signal)
-    signal.signal(signal.SIGINT, handle_signal)
-    worker = threading.Thread(target=run_agent, daemon=True)
-    worker.start()
-    while not STOP.wait(0.5):
-        pass
-    worker.join(timeout=1)
+    if len(sys.argv) == 4 and sys.argv[1] == "--file-worker":
+        file_worker_main()
+    else:
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+        signal.signal(signal.SIGTERM, handle_signal)
+        signal.signal(signal.SIGINT, handle_signal)
+        worker = threading.Thread(target=agent_worker, daemon=True)
+        worker.start()
+        while not STOP.wait(0.5):
+            pass
+        worker.join(timeout=1)
+        sys.exit(WORKER_STATUS)

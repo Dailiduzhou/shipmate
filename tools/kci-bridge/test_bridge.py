@@ -134,6 +134,7 @@ fake_e2b_exceptions.TimeoutException = FakeTimeoutException
 sys.modules["e2b.exceptions"] = fake_e2b_exceptions
 os.environ.update(
     BRIDGE_TOKEN="bridge-test-token",
+    AGENT_TOKEN="agent-test-token",
     KCI_TEMPLATE_ID="template-test",
     KCI_API_KEY="kci-test-key",
 )
@@ -145,16 +146,31 @@ spec.loader.exec_module(bridge)
 
 
 class BridgeTest(unittest.TestCase):
+    def new_client(self):
+        client = bridge.app.test_client()
+        client.environ_base["HTTP_AUTHORIZATION"] = "Bearer bridge-test-token"
+        original_post = client.post
+
+        def post(path, **kwargs):
+            headers = dict(kwargs.pop("headers", {}) or {})
+            token = "agent-test-token" if path.startswith("/agent/") else "bridge-test-token"
+            headers.setdefault("Authorization", f"Bearer {token}")
+            return original_post(path, headers=headers, **kwargs)
+
+        client.post = post
+        return client
+
     def setUp(self):
         bridge._sandboxes.clear()
         with bridge._agent_condition:
             bridge._agents.clear()
             bridge._idle_agents.clear()
             bridge._reverse_bindings.clear()
+            bridge._sandbox_homes.clear()
         bridge.EXEC_MODE = "envd"
         FakeSandbox.created.clear()
         FakeSandbox.instances.clear()
-        self.client = bridge.app.test_client()
+        self.client = self.new_client()
         self.auth = {"Authorization": "Bearer bridge-test-token"}
 
     def register(self, box=None):
@@ -162,21 +178,40 @@ class BridgeTest(unittest.TestCase):
         bridge._sandboxes[box.sandbox_id] = box
         return box
 
-    def create_reverse(self):
+    def create_reverse(self, home="/home/user"):
         bridge.EXEC_MODE = "reverse"
-        hello = self.client.post("/agent/hello", json={"name": "sandbox-host"})
-        self.assertEqual(hello.status_code, 200)
-        agent_id = hello.get_json()["agent_id"]
-        response = self.client.post(
-            "/v1/sandboxes",
-            headers=self.auth,
-            json={
-                "template": "template-test",
-                "session_id": "session-1",
-                "ttl_seconds": 90,
-                "network_mode": "denied",
-            },
-        )
+
+        def confirm_ping(task):
+            self.assertEqual(task["kind"], "ping")
+            return {
+                "exit_code": 0,
+                "stdout_b64": base64.b64encode(b"ok").decode(),
+                "stderr_b64": "",
+                "truncated": False,
+                "error": "",
+            }
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(
+                lambda: self.new_client().post(
+                    "/v1/sandboxes",
+                    headers=self.auth,
+                    json={
+                        "template": "template-test",
+                        "session_id": "session-1",
+                        "ttl_seconds": 90,
+                        "network_mode": "denied",
+                    },
+                )
+            )
+            deadline = time.monotonic() + 2
+            while not FakeSandbox.created and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(FakeSandbox.created)
+            hello = self.client.post("/agent/hello", json={"name": "sandbox-host", "home": home})
+            self.assertEqual(hello.status_code, 200)
+            agent_id = hello.get_json()["agent_id"]
+            response = self.drive_future(future, agent_id, confirm_ping)
         self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
         self.assertIs(FakeSandbox.created[-1][1]["allow_internet_access"], True)
         return response.get_json()["id"], agent_id
@@ -184,26 +219,42 @@ class BridgeTest(unittest.TestCase):
     def drive_reverse(self, rest_call, agent_id, handle_task):
         with ThreadPoolExecutor(max_workers=1) as executor:
             future = executor.submit(rest_call)
-            while not future.done():
-                response = bridge.app.test_client().post(
-                    "/agent/task", json={"agent_id": agent_id, "wait_seconds": 1}
-                )
-                if response.status_code == 204:
-                    if future.done():
-                        return future.result(3)
-                    continue
-                self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
-                task = response.get_json()
-                payload = handle_task(task)
-                payload["agent_id"] = agent_id
-                payload["task_id"] = task["task_id"]
-                result = bridge.app.test_client().post("/agent/result", json=payload)
-                self.assertEqual(result.status_code, 200, result.get_data(as_text=True))
-            return future.result(3)
+            return self.drive_future(future, agent_id, handle_task)
+
+    def drive_future(self, future, agent_id, handle_task):
+        while not future.done():
+            response = self.new_client().post(
+                "/agent/task", json={"agent_id": agent_id, "wait_seconds": 1}
+            )
+            if response.status_code == 204:
+                if future.done():
+                    return future.result(3)
+                continue
+            self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+            task = response.get_json()
+            payload = handle_task(task)
+            payload["agent_id"] = agent_id
+            payload["task_id"] = task["task_id"]
+            result = self.new_client().post("/agent/result", json=payload)
+            self.assertEqual(result.status_code, 200, result.get_data(as_text=True))
+        return future.result(3)
+
+    def serve_task(self, agent_id, handle_task):
+        response = self.new_client().post(
+            "/agent/task", json={"agent_id": agent_id, "wait_seconds": 2}
+        )
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        task = response.get_json()
+        payload = handle_task(task)
+        payload["agent_id"] = agent_id
+        payload["task_id"] = task["task_id"]
+        result = self.new_client().post("/agent/result", json=payload)
+        self.assertEqual(result.status_code, 200)
+        return task
 
     def test_health_auth_and_create(self):
         self.assertEqual(self.client.get("/healthz").status_code, 200)
-        self.assertEqual(self.client.post("/v1/sandboxes", json={}).status_code, 401)
+        self.assertEqual(bridge.app.test_client().post("/v1/sandboxes", json={}).status_code, 401)
         response = self.client.post(
             "/v1/sandboxes",
             headers=self.auth,
@@ -477,7 +528,7 @@ class BridgeTest(unittest.TestCase):
         with mock.patch.object(bridge, "_exec", side_effect=blocking_exec):
             with ThreadPoolExecutor(max_workers=1) as executor:
                 first = executor.submit(
-                    lambda: bridge.app.test_client().post("/invocations", json=operation)
+                    lambda: bridge.app.test_client().post("/invocations", json=operation, headers=self.auth)
                 )
                 self.assertTrue(entered.wait(1))
                 second = self.client.post("/invocations", json=operation)
@@ -515,6 +566,9 @@ class BridgeTest(unittest.TestCase):
         def handle(task):
             self.assertEqual(task["kind"], "exec")
             self.assertEqual(task["argv"], ["printf", "ok"])
+            with bridge._agent_condition:
+                expires_at = bridge._agents[agent_id]["current"]["expires_at"]
+            self.assertGreater(expires_at, time.monotonic() + task["budget_seconds"])
             conflict = self.client.post("/agent/task", json={"agent_id": agent_id})
             self.assertEqual(conflict.status_code, 409)
             recovered = self.client.post(
@@ -548,7 +602,7 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(base64.b64decode(response.get_json()["stdout_b64"]), b"ok")
 
     def test_reverse_read_write_and_export(self):
-        sandbox_id, agent_id = self.create_reverse()
+        sandbox_id, agent_id = self.create_reverse(home="/home/dev")
         files = {}
 
         def handle(task):
@@ -563,9 +617,13 @@ class BridgeTest(unittest.TestCase):
                 files[task["path"]] = base64.b64decode(task["data_b64"])
                 return base
             if task["kind"] == "read":
+                self.assertEqual(task["output_cap_bytes"], bridge.MAX_REVERSE_FILE_BYTES)
+                encoded_size = 4 * ((task["output_cap_bytes"] + 2) // 3)
+                self.assertLessEqual(encoded_size, bridge.app.config["MAX_CONTENT_LENGTH"])
                 base["stdout_b64"] = base64.b64encode(files[task["path"]]).decode()
                 return base
             if task["kind"] == "exec":
+                self.assertEqual(task["argv"][1], "/home/dev")
                 base["stdout_b64"] = base64.b64encode(b"a.bin\0").decode()
                 return base
             self.fail(task)
@@ -602,17 +660,113 @@ class BridgeTest(unittest.TestCase):
             self.assertEqual(archive.extractfile("a.bin").read(), b"payload")
 
     def test_reverse_exec_timeout(self):
-        sandbox_id, _ = self.create_reverse()
+        sandbox_id, agent_id = self.create_reverse()
+        with mock.patch.object(bridge, "AGENT_TASK_GRACE_SECONDS", 1), ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(
+                lambda: self.new_client().post(
+                    f"/v1/sandboxes/{sandbox_id}/exec",
+                    headers=self.auth,
+                    json={"argv": ["sleep", "30"], "budget_seconds": 1},
+                )
+            )
+            response = self.client.post("/agent/task", json={"agent_id": agent_id})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(future.result(3).status_code, 504)
+            with bridge._agent_condition:
+                self.assertIsNone(bridge._agents[agent_id]["current"])
+
+    def test_reverse_binding_loss_is_503(self):
+        sandbox_id, agent_id = self.create_reverse()
+        with bridge._agent_condition:
+            bridge._reverse_bindings.clear()
+            bridge._agents.pop(agent_id)
+        box = bridge._sandboxes[sandbox_id]
         response = self.client.post(
             f"/v1/sandboxes/{sandbox_id}/exec",
             headers=self.auth,
             json={"argv": ["true"], "budget_seconds": 1},
         )
-        self.assertEqual(response.status_code, 504)
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(box.commands.calls, [])
+
+    def test_reverse_rejects_relative_path_escape_before_queue(self):
+        sandbox_id, _ = self.create_reverse()
+        with mock.patch.object(bridge, "_reverse_task", side_effect=AssertionError("queued")):
+            read = self.client.get(
+                f"/v1/sandboxes/{sandbox_id}/file?path=../etc/passwd", headers=self.auth
+            )
+            write = self.client.put(
+                f"/v1/sandboxes/{sandbox_id}/file?path=../etc/passwd",
+                headers=self.auth,
+                data=b"x",
+            )
+        self.assertEqual(read.status_code, 400)
+        self.assertEqual(write.status_code, 400)
+
+    def test_reverse_exec_waits_for_agent_timeout_result(self):
+        sandbox_id, agent_id = self.create_reverse()
+        seen = {}
+
+        def handle(task):
+            seen["budget"] = task["budget_seconds"]
+            return {
+                "exit_code": 124,
+                "stdout_b64": "",
+                "stderr_b64": "",
+                "truncated": False,
+                "error": "timeout",
+            }
+
+        original = bridge._reverse_task
+
+        def spy(sid, kind, payload, timeout):
+            seen["timeout"] = timeout
+            return original(sid, kind, payload, timeout)
+
+        with mock.patch.object(bridge, "_reverse_task", side_effect=spy):
+            response = self.drive_reverse(
+                lambda: self.new_client().post(
+                    f"/v1/sandboxes/{sandbox_id}/exec",
+                    headers=self.auth,
+                    json={"argv": ["sleep", "30"], "budget_seconds": 5},
+                ),
+                agent_id,
+                handle,
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.get_json()["timed_out"])
+        self.assertEqual(seen["budget"], 5)
+        self.assertEqual(seen["timeout"], 5 + bridge.AGENT_TASK_GRACE_SECONDS)
+
+    def test_reverse_agent_error_is_sanitized_502(self):
+        sandbox_id, agent_id = self.create_reverse()
+
+        def handle(task):
+            return {
+                "exit_code": 1,
+                "stdout_b64": "",
+                "stderr_b64": "",
+                "truncated": False,
+                "error": "RuntimeError: bridge-test-token failed",
+            }
+
+        response = self.drive_reverse(
+            lambda: self.new_client().post(
+                f"/v1/sandboxes/{sandbox_id}/exec",
+                headers=self.auth,
+                json={"argv": ["false"], "budget_seconds": 5},
+            ),
+            agent_id,
+            handle,
+        )
+        self.assertEqual(response.status_code, 502)
+        body = response.get_data(as_text=True)
+        self.assertIn("RuntimeError", body)
+        self.assertNotIn("bridge-test-token", body)
 
     def test_reverse_expired_current_task_is_reaped(self):
         sandbox_id, agent_id = self.create_reverse()
-        with ThreadPoolExecutor(max_workers=1) as executor:
+        with mock.patch.object(bridge, "AGENT_TASK_GRACE_SECONDS", 1), ThreadPoolExecutor(max_workers=1) as executor:
             future = executor.submit(
                 lambda: bridge.app.test_client().post(
                     f"/v1/sandboxes/{sandbox_id}/exec",
@@ -634,25 +788,46 @@ class BridgeTest(unittest.TestCase):
 
     def test_reverse_create_bind_timeout(self):
         bridge.EXEC_MODE = "reverse"
-        with mock.patch.object(bridge, "AGENT_BIND_TIMEOUT_SECONDS", 1):
-            response = self.client.post(
-                "/v1/sandboxes",
-                headers=self.auth,
-                json={
-                    "template": "template-test",
-                    "session_id": "session-1",
-                    "ttl_seconds": 90,
-                    "network_mode": "denied",
+        with mock.patch.object(bridge, "AGENT_BIND_TIMEOUT_SECONDS", 1), mock.patch.object(
+            bridge, "AGENT_PING_TIMEOUT_SECONDS", 1
+        ), ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(
+                lambda: self.new_client().post(
+                    "/v1/sandboxes",
+                    headers=self.auth,
+                    json={
+                        "template": "template-test",
+                        "session_id": "session-1",
+                        "ttl_seconds": 90,
+                        "network_mode": "denied",
+                    },
+                )
+            )
+            deadline = time.monotonic() + 2
+            while not FakeSandbox.created and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(FakeSandbox.created)
+            agent_id = self.client.post(
+                "/agent/hello", json={"name": "dead", "home": "/home/user"}
+            ).get_json()["agent_id"]
+            response = self.drive_future(
+                future,
+                agent_id,
+                lambda task: {
+                    "exit_code": 1,
+                    "stdout_b64": "",
+                    "stderr_b64": "",
+                    "truncated": False,
+                    "error": "dead",
                 },
             )
-        self.assertEqual(response.status_code, 504)
+        self.assertEqual(response.status_code, 504, response.get_data(as_text=True))
         self.assertTrue(FakeSandbox.created)
         self.assertTrue(FakeSandbox.instances[-1].killed)
+        self.assertNotIn(agent_id, bridge._agents)
 
     def test_reverse_binding_uses_hello_fifo(self):
         bridge.EXEC_MODE = "reverse"
-        first = self.client.post("/agent/hello", json={"name": "first"}).get_json()["agent_id"]
-        second = self.client.post("/agent/hello", json={"name": "second"}).get_json()["agent_id"]
         boxes = [FakeSandbox("sbx-a"), FakeSandbox("sbx-b")]
         body = {
             "template": "template-test",
@@ -660,19 +835,185 @@ class BridgeTest(unittest.TestCase):
             "ttl_seconds": 90,
             "network_mode": "denied",
         }
-        with mock.patch.object(bridge.Sandbox, "create", side_effect=boxes):
-            for expected in ("sbx-a", "sbx-b"):
-                response = self.client.post("/v1/sandboxes", headers=self.auth, json=body)
-                self.assertEqual(response.status_code, 200)
-                self.assertEqual(response.get_json()["id"], expected)
+        def ping(task):
+            return {
+                "exit_code": 0,
+                "stdout_b64": base64.b64encode(b"ok").decode(),
+                "stderr_b64": "",
+                "truncated": False,
+                "error": "",
+            }
+
+        created_boxes = []
+
+        def create_box(*args, **kwargs):
+            box = boxes[len(created_boxes)]
+            created_boxes.append(box)
+            return box
+
+        with mock.patch.object(bridge.Sandbox, "create", side_effect=create_box):
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                futures = [
+                    executor.submit(
+                        lambda: self.new_client().post("/v1/sandboxes", headers=self.auth, json=body)
+                    )
+                    for _ in boxes
+                ]
+                deadline = time.monotonic() + 2
+                while not created_boxes and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(created_boxes)
+                first = self.client.post(
+                    "/agent/hello", json={"name": "first", "home": "/home/user"}
+                ).get_json()["agent_id"]
+                self.serve_task(first, ping)
+                deadline = time.monotonic() + 2
+                while len(created_boxes) < 2 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(len(created_boxes), 2)
+                second = self.client.post(
+                    "/agent/hello", json={"name": "second", "home": "/home/user"}
+                ).get_json()["agent_id"]
+                self.serve_task(second, ping)
+                responses = [future.result(5) for future in futures]
+        self.assertTrue(all(response.status_code == 200 for response in responses))
         self.assertEqual(bridge._reverse_bindings, {"sbx-a": first, "sbx-b": second})
 
+    def test_reverse_rejects_agent_from_before_create(self):
+        bridge.EXEC_MODE = "reverse"
+        old_agent = self.client.post(
+            "/agent/hello", json={"name": "old", "home": "/home/user"}
+        ).get_json()["agent_id"]
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(
+                lambda: self.new_client().post(
+                    "/v1/sandboxes",
+                    headers=self.auth,
+                    json={
+                        "template": "template-test",
+                        "session_id": "session-1",
+                        "ttl_seconds": 90,
+                        "network_mode": "denied",
+                    },
+                )
+            )
+            deadline = time.monotonic() + 2
+            while not FakeSandbox.created and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(FakeSandbox.created)
+            new_agent = self.client.post(
+                "/agent/hello", json={"name": "new", "home": "/home/user"}
+            ).get_json()["agent_id"]
+            response = self.drive_future(
+                future,
+                new_agent,
+                lambda task: {
+                    "exit_code": 0,
+                    "stdout_b64": base64.b64encode(b"ok").decode(),
+                    "stderr_b64": "",
+                    "truncated": False,
+                    "error": "",
+                },
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(bridge._reverse_bindings[response.get_json()["id"]], new_agent)
+        self.assertNotEqual(bridge._reverse_bindings[response.get_json()["id"]], old_agent)
+
     def test_agent_empty_poll_is_204(self):
-        agent_id = self.client.post("/agent/hello", json={"name": "idle"}).get_json()["agent_id"]
+        agent_id = self.client.post("/agent/hello", json={"name": "idle", "home": "/home/user"}).get_json()["agent_id"]
         response = self.client.post(
             "/agent/task", json={"agent_id": agent_id, "wait_seconds": 1}
         )
         self.assertEqual(response.status_code, 204)
+
+    def test_agent_endpoints_require_bearer(self):
+        client = bridge.app.test_client()
+        for path, body in (
+            ("/agent/hello", {"name": "host"}),
+            ("/agent/task", {"agent_id": "a"}),
+            ("/agent/result", {"agent_id": "a", "task_id": "t", "exit_code": 0}),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(client.post(path, json=body).status_code, 401)
+
+    def test_invocations_requires_bearer(self):
+        response = bridge.app.test_client().post(
+            "/invocations", json={"op": "ping", "session_id": "s"}
+        )
+        self.assertEqual(response.status_code, 401)
+
+    def test_trust_any_does_not_bypass_required_auth(self):
+        with mock.patch.dict(os.environ, {"TRUST_ANY": "1"}):
+            client = bridge.app.test_client()
+            self.assertEqual(client.post("/agent/hello", json={}).status_code, 401)
+            self.assertEqual(client.post("/v1/sandboxes", json={}).status_code, 401)
+            self.assertNotEqual(client.post("/invocations", json={}).status_code, 401)
+
+    def test_bridge_and_agent_tokens_are_not_interchangeable(self):
+        agent_response = bridge.app.test_client().post(
+            "/agent/hello",
+            json={"name": "host", "home": "/home/user"},
+            headers={"Authorization": "Bearer bridge-test-token"},
+        )
+        self.assertEqual(agent_response.status_code, 401)
+        bridge_response = bridge.app.test_client().post(
+            "/invocations",
+            json={},
+            headers={"Authorization": "Bearer agent-test-token"},
+        )
+        self.assertEqual(bridge_response.status_code, 401)
+
+    def test_agent_hello_rejects_non_string_home(self):
+        response = self.client.post(
+            "/agent/hello", json={"name": "host", "home": 1000}
+        )
+        self.assertEqual(response.status_code, 400)
+
+    def test_sandbox_create_failure_cleans_new_agents(self):
+        for exception, expected_status in ((RuntimeError("create failed"), 502), (FakeTimeoutException("timeout"), 504)):
+            with self.subTest(exception=type(exception).__name__):
+                with bridge._agent_condition:
+                    bridge._agents.clear()
+                    bridge._idle_agents.clear()
+                    bridge._reverse_bindings.clear()
+                    bridge._sandbox_homes.clear()
+                bridge.EXEC_MODE = "reverse"
+                entered = threading.Event()
+                release = threading.Event()
+
+                def fail_create(*args, **kwargs):
+                    entered.set()
+                    release.wait(2)
+                    raise exception
+
+                with mock.patch.object(bridge.Sandbox, "create", side_effect=fail_create):
+                    with ThreadPoolExecutor(max_workers=1) as executor:
+                        future = executor.submit(
+                            lambda: self.new_client().post(
+                                "/v1/sandboxes",
+                                headers=self.auth,
+                                json={
+                                    "template": "template-test",
+                                    "session_id": "session-1",
+                                    "ttl_seconds": 90,
+                                    "network_mode": "denied",
+                                },
+                            )
+                        )
+                        self.assertTrue(entered.wait(1))
+                        hello = self.client.post(
+                            "/agent/hello", json={"name": "late", "home": "/home/user"}
+                        )
+                        self.assertEqual(hello.status_code, 200)
+                        release.set()
+                        response = future.result(3)
+                self.assertEqual(response.status_code, expected_status)
+                self.assertEqual(bridge._agents, {})
+
+    def test_debug_endpoints_are_disabled_by_default(self):
+        client = bridge.app.test_client()
+        self.assertEqual(client.get("/whoami").status_code, 404)
+        self.assertEqual(client.get("/selftest").status_code, 404)
 
 
 if __name__ == "__main__":

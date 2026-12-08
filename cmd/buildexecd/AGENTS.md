@@ -117,6 +117,7 @@ type BuildExecutor interface {
 - **子进程复跑入口**：本地隔离后端以 `os.Executable()` 复跑 `self __sbx-child <cfg|__probe__>`；`main()` 必须在 flag 解析前分发到 `sandbox.RunChildMode`，否则 Linux 上平台探测与每次 Exec 都会因未知子命令失败。
 - **受信预设**：镜像摘要、迁移树哈希/目标版本、容器参数与配置模板全部由启动参数给定；模型与请求体无法覆盖。
 - **沙箱配置参数**：`-sandbox-backend`（`local` | `kci`，其它值启动即退并列出已支持后端）、`-sandbox-root`（必填，实例与工作区根）、`-sandbox-template name=src1,src2`（可重复，只读系统挂载白名单）、`-sandbox-max-instances`、`-sandbox-ttl`；本地后端模板源必须为宿主绝对路径且存在，缺项即启动失败。`kci` 后端额外要求 `-kci-base-url`、`-kci-token-file`（权限 `0400` 且属主为运行用户，token 值只经文件进入内存，绝不经过 argv/日志/审计）与至少一条 `-kci-template name=allow1,allow2`（平台模板名白名单）；`-kci-prewarm N>0` 时启动即预创建 N 个独立实例，控制面不可达即退非 0。
+- **KCI 反向出口**：`-kci-egress-policy` 默认 `denied`；反向 agent 部署必须显式传 `allowed-by-design`，`ObservePolicy.NetworkEgress` 按该值登记。本地后端 SEC07 的出网拒绝判据不适用于反向模式，不得写成 `denied`。
 
 ### 沙箱执行期受控出口（SEC05/SEC07 白名单正向对照）
 
