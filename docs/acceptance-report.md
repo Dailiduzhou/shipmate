@@ -159,3 +159,7 @@ run 目录名，不得只写"已复核"。
 `prod-probe-stage6-postiso-*.log`。
 
 改造前另有一轮 19/20（唯一失败为 `wait_timeout`，外部网络超时），两轮并存作为对照。
+
+## 十一、KCI 反向后端 SEC07 适用性（2026-12-08）
+
+KCI 反向 agent 必须主动出网回连桥，本地后端 SEC07 的「默认全断 / 出网拒绝」判据不适用于该后端。KCI 反向部署统一登记 `NetworkEgress=allowed-by-design`，探针只记录接口与可达性观察，不把设计内回连写成 `denied` 或计入 violations。本节是判据适用性登记，不代表 SEC07 已通过。

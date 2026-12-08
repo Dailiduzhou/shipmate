@@ -1,0 +1,145 @@
+# KCI 桥 AgentKit 运行时契约
+
+## 失败现象
+
+KCI 桥最初只暴露 `/v1/sandboxes*`，AgentKit 按运行时契约请求 `/invocations` 时得到 404，平台侧表现为 502 或部署失败。桥必须同时实现 AgentKit 运行入口和原有 REST 调试入口。
+
+契约来源：金山云文档 `docs.ksyun.com/documents/45546` 与 veadk DeepSeek Harness 文档。
+
+## 容器入口
+
+- 监听 `PORT` 或 `_FAAS_RUNTIME_PORT`；本地未注入端口时使用 8000。
+- `GET /` 与 `GET /healthz` 均返回 200 JSON。
+- `POST /invocations` 经 `_auth()` 校验 `Authorization: Bearer <BRIDGE_TOKEN>`，接收直接操作对象，或 `{"input":"<op json>","session_id":"..."}`。
+- 成功响应为 `{"response":"<json>","session_id":"..."}`；`response` 是操作结果的 JSON 序列化字符串，`session_id` 原样回传。
+- 同一 `session_id` 正在执行时，后续请求返回 409；输入格式错误返回 400；执行超时返回 504；操作未正常完成返回 502。
+
+## 操作映射
+
+| `op` | 必要字段 | 对应 REST |
+| --- | --- | --- |
+| `create` | `template`、`session_id`、`ttl_seconds`、`network_mode` | `POST /v1/sandboxes` |
+| `exec` | `sandbox_id`、`argv` | `POST /v1/sandboxes/{id}/exec` |
+| `read_file` | `sandbox_id`、`path` | `GET /v1/sandboxes/{id}/file` |
+| `write_file` | `sandbox_id`、`path`、`data_b64` | `PUT /v1/sandboxes/{id}/file` |
+| `export` | `sandbox_id` | `POST /v1/sandboxes/{id}/export` |
+| `delete` | `sandbox_id` | `DELETE /v1/sandboxes/{id}` |
+
+JSON 操作直接复用原 REST JSON 结果。`read_file` 与 `export` 的原始字节在 `response` 内编码为：
+
+```json
+{"body_b64":"...","content_type":"application/octet-stream"}
+```
+
+`export` 的 `content_type` 为 `application/x-tar`。
+
+文件读写与导出在沙箱内调用 `python3`，经目录文件描述符、`O_NOFOLLOW` 和同目录原子替换约束最终文件操作；模板需提供 `python3`。
+
+## Go 网关传输
+
+`KCIConfig.AgentGateway` 非空时，六类操作全部发送到 `POST <BaseURL>/v1/responses`：
+
+```json
+{"model":"<Model>","input":"{\"op\":\"exec\",\"sandbox_id\":\"...\",\"argv\":[\"...\"]}"}
+```
+
+请求只经 `Authorization: Bearer <APIKey>` 鉴权。客户端从 `output[]` 中 `role=assistant` 的消息内容提取文本：JSON 操作按原 REST 响应体解析，文件与归档操作先解析 `body_b64` 再还原字节流。`AgentGateway` 为空时继续使用原有 `/v1/sandboxes*` 直连传输。
+
+## 反向 agent 通道
+
+`cn-beijing-6.instance.sandbox.ksyun.com` 在 ks 与平台运行时内均 DNS 失败，e2b SDK 的 exec/file 无法到达 envd。反向通道让沙箱内 agent 主动连接桥的 `/agent/*` 端点，桥不再依赖 envd 执行操作。
+
+- `EXEC_MODE=reverse` 为默认模式；`EXEC_MODE=envd` 保留原 SDK 直连路径。reverse 创建时开启沙箱出站供 agent 回连，`network_mode` 字段保留既有 Go REST 形状。
+- agent 启动后携带 `Authorization: Bearer <AGENT_TOKEN>` 发送 `POST /agent/hello`，并回报自己的 `HOME`；随后以 `POST /agent/task` 长轮询任务，`204` 表示空转；执行后通过 `POST /agent/result` 回传 `exit_code`、base64 输出、截断标记与错误文本。agent 镜像通过 `ARG AGENT_TOKEN` 在构建时写入该值，镜像只进入私有 KCR。
+- Create 串行化「创建沙箱 + 等待 hello」，只接受锁取得后入池的 agent，并先做 ping 往返；失败 agent 被丢弃，超时清理本次创建期间的新入池 agent。串行化 + 入池时序过滤仍无法替代平台侧沙箱身份注入。
+- 每个 agent 同时只允许一个长轮询和一个在途任务；重复轮询或任务结果不匹配返回 409。任务响应在传输中丢失时，agent 下一次轮询携带 `recover=true` 重新获取当前任务；过期在途任务由桥后台回收。exec 等待结果使用请求中的 `budget_seconds`，超时返回 504。
+- `read`、`write` 的文件路径必须位于 agent hello 回报的 `HOME`；reverse 导出也使用该路径，`SANDBOX_HOME` 仅供 envd fallback。agent 通过目录文件描述符、`O_NOFOLLOW` 和同目录原子替换落实边界。`write` 只接受 base64 内容，reverse 单文件读取上限为 40 MiB。
+- agent 只校验 argv 的形状，不维护命令白名单；具体命令是否允许由调用方负责。`agent_id` 与 `task_id` 是随机标识，agent 端点按这两个标识匹配在线通道与在途任务。
+- agent.py 以 **root** 启动（`ensure_privileged`，非 root 且未设 `AGENT_ALLOW_NONROOT=1` 时直接退出码 2），exec 与文件任务经 `setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs` 降权；0→1000 的内核语义会清空 permitted/effective/ambient 三组 capability，任务无法升回 root 或 agent 身份，因此 `/proc/1/environ` 里的 `AGENT_TOKEN` 对任务不可读。任务环境另外显式移除 `AGENT_TOKEN` 与 `BRIDGE_TOKEN`。
+- 桥在 `/agent/hello` 校验 agent 自报的 `euid`，非 0 返回 403。**这是挡误配，不是挡恶意镜像**：`euid` 是 agent 自报字段，桥无法独立验证；信任边界仍是「镜像来自我们自己的 KCR 命名空间」。`AGENT_ALLOW_NONROOT=1` 只对本地测试桩有效，真桥会拒收。
+- `export` 在 reverse 模式下先通过 exec 枚举 `HOME` 下的普通文件，再逐文件排队读取并生成 tar；`delete` 销毁沙箱并清除反向绑定。
+- reverse 绑定丢失时返回 503 `reverse agent offline`，不切换到 envd。agent 非 timeout 错误以 502 和脱敏摘要返回。
+
+## 部署落地（2026-12-08 实测）
+
+| 组件 | 位置 | 说明 |
+| --- | --- | --- |
+| 沙箱模板 | `13763f74-c8c9-4975-acf5-1fedbc9a5f08` | 自定义工具模板，镜像 `hub.kce.ksyun.com/shipmate/kci-agent:latest` |
+| 反向 agent 镜像 | `kci-agent:latest` | `python:3.12-slim`，agent 以 root 起、任务 0→1000；构建参数注入 `BRIDGE_URL`、`AGENT_TOKEN`、`AGENT_VERSION` |
+| 桥镜像 | `kci-bridge:latest` | 同时提供 `/agent/*`、`/invocations` 与 `/v1/sandboxes*` |
+| 桥部署 | ks `tools/kci-bridge/deploy.sh docker start`（`--restart unless-stopped`） | `docker run --env-file /etc/kci-bridge/bridge.env`，8080->8000 |
+| 桥配置 | ks `/etc/kci-bridge/bridge.env`（0600） | `BRIDGE_TOKEN`、`AGENT_TOKEN`、`KCI_TEMPLATE_ID`、`KCI_API_KEY`、`EXEC_MODE=reverse`；`SANDBOX_HOME` 仅用于 envd fallback |
+
+ks 侧端口放行：云防火墙 8080 已开，系统 `ufw allow 8080/tcp`。
+
+buildexecd 对应参数：
+
+```bash
+-sandbox-backend kci \
+-kci-base-url http://<bridge-host>:8080 \
+-kci-token-file /etc/shipmate/kci-token \   # 0400，内容为 BRIDGE_TOKEN
+-kci-template shipmate=13763f74-c8c9-4975-acf5-1fedbc9a5f08 \
+-kci-sandbox-home /home/dev \
+-kci-sandbox-uid 1000 \
+-kci-egress-policy allowed-by-design
+```
+
+### 实测证据
+
+`internal/sandbox/kci_live_test.go`（`KCI_LIVE=1 KCI_BASE_URL=http://<bridge-host>:8080 KCI_TOKEN=...`）真机结果：
+
+```
+exec stdout="uid=1000(dev) gid=1000(dev) groups=1000(dev)\n" exit=0
+observe uid=1000 gid=1000 egress="allowed-by-design" docker_absent=true violations=[]
+privilege probe: 1000 / CapPrm=0 / CapEff=0 / CapAmb=0 / environ_rc=1
+PASS（49.50s，含冷启动）
+```
+
+`privilege probe` 是负向断言：任务 uid 必须为 1000、三组 capability 必须为 0、
+`cat /proc/1/environ` 必须失败（否则 agent 令牌泄漏给任务）。
+
+### latest 热更（2026-12-08 实测）
+
+模板固定 `kci-agent:latest` 时，推新 `latest` 后新建沙箱即可拉到新镜像，无需改模板：
+
+```
+16:30  agent hello ... version=v4
+16:31  agent hello ... version=v5   （推新 latest 后新建）
+```
+
+### 与官方路径的差异
+
+- 数据面**不走 envd**：`cn-beijing-6.instance.sandbox.ksyun.com` 在 ks 与平台运行时内均 `gaierror`，e2b SDK 只能建/删沙箱，`exec`/文件读写不可用；反向通道是当前环境下唯一可用的执行路径。
+- 未做镜像二次改造：自定义镜像从 `python:3.12-slim` 起，不继承 `sandbox-entrypoint.sh`，因此沙箱内没有官方 envd/ksadk；本项目不需要它们。
+- Create 使用串行化 + 入池时序过滤，仍无法替代平台侧沙箱身份注入；等待超时与 ping 失败都会清理对应 agent。
+
+## 托管到任意宿主（含 mac）
+
+桥不依赖 ks：任何能出网、能被沙箱回连的机器都能跑。仓库自带脚本：
+
+```bash
+# 容器方式（有 docker 的机器；ks 当前即此方式）
+sudo install -d -m 700 /etc/kci-bridge
+sudo tee /etc/kci-bridge/bridge.env >/dev/null <<'EOF'
+BRIDGE_TOKEN=<与 buildexecd 的 kci-token 一致>
+AGENT_TOKEN=<反向 agent 独立令牌>
+KCI_TEMPLATE_ID=13763f74-c8c9-4975-acf5-1fedbc9a5f08
+KCI_API_KEY=<KCI API Key>
+EXEC_MODE=reverse
+# 仅 envd fallback 使用；reverse 以 agent hello 的 HOME 为准
+SANDBOX_HOME=/home/user
+EOF
+sudo chmod 600 /etc/kci-bridge/bridge.env
+tools/kci-bridge/deploy.sh docker start     # 容器带 --restart unless-stopped，随 docker 起
+
+# venv 方式（mac 未装 docker）
+ENV_FILE=$HOME/.config/kci-bridge/bridge.env tools/kci-bridge/deploy.sh native start
+```
+
+换宿主只需两步：构建 agent 镜像时传入 `BRIDGE_URL=http://<bridge-host>:8080` 与 `AGENT_TOKEN` build-arg（或在模板环境变量中注入），并确保桥端口可回连。mac 上运行时记得路由器/防火墙放行该端口。
+
+## KCI 反向后端 SEC07 适用性
+
+反向 agent 必须主动出网回连桥，因此本地后端 SEC07 的「默认全断 / 出网拒绝」判据不适用于 KCI 反向后端。该后端使用 `NetworkEgress=allowed-by-design`，探针仅记录接口与可达性观察，不把该设计内出网记为 violations；验收报告必须单独登记这一口径，不得写成 `denied`。
+
+模板固定 `kci-agent:latest` 时无需改控制台（见「latest 热更」）；`tools/kci-agent/build-and-push.sh <tag>` 会注入 `AGENT_VERSION=<tag>`，用独立 tag 时才需要把模板指向它。

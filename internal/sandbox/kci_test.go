@@ -16,6 +16,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os/exec"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -27,6 +29,7 @@ func kciTestConfig(baseURL string) KCIConfig {
 		BaseURL:           baseURL,
 		APIToken:          "test-token-value",
 		TemplateAllowlist: []string{"default"},
+		EgressPolicy:      "denied",
 		MaxFileBytes:      1024,
 		ExecTimeoutMax:    2 * time.Minute,
 	}
@@ -245,6 +248,23 @@ func TestKCIExecBudgetClamp(t *testing.T) {
 	}
 }
 
+func TestKCIExecResponseLimitTracksOutputCap(t *testing.T) {
+	output := bytes.Repeat([]byte("x"), 6<<20)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"stdout_b64":"` + base64.StdEncoding.EncodeToString(output) + `"}`))
+	}))
+	defer srv.Close()
+	c, _ := NewKCIClient(kciTestConfig(srv.URL))
+	res, err := c.Exec(context.Background(), "sbx", []string{"cat"},
+		ExecBudget{OutputCapBytes: int64(len(output))}, nil)
+	if err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+	if !bytes.Equal(res.Stdout, output) {
+		t.Fatalf("stdout length = %d, want %d", len(res.Stdout), len(output))
+	}
+}
+
 // 14. tar 清洗：symlink / .. / 设备文件 / 超限文件全部剔除。
 func TestKCISanitizeTarStream(t *testing.T) {
 	var buf bytes.Buffer
@@ -448,5 +468,349 @@ func TestKCIInstanceDelegatesToClient(t *testing.T) {
 	}
 	if rep, err := p.Reconcile(context.Background()); err != nil || len(rep.DestroyedInstanceIDs) != 0 {
 		t.Fatalf("Reconcile 应恒空: %+v %v", rep, err)
+	}
+}
+
+func TestKCIConfigSandboxDefaults(t *testing.T) {
+	cfg := kciTestConfig("https://kci.example")
+	if err := cfg.normalize(); err != nil {
+		t.Fatalf("normalize: %v", err)
+	}
+	if cfg.SandboxUID != 1000 {
+		t.Fatalf("SandboxUID = %d, want 1000", cfg.SandboxUID)
+	}
+	if cfg.SandboxHome != "/home/user" {
+		t.Fatalf("SandboxHome = %q, want /home/user", cfg.SandboxHome)
+	}
+	if cfg.ProbePath != "/home/user/.sbx-probe" {
+		t.Fatalf("ProbePath = %q, want /home/user/.sbx-probe", cfg.ProbePath)
+	}
+	if cfg.EgressPolicy != "denied" {
+		t.Fatalf("EgressPolicy = %q, want denied", cfg.EgressPolicy)
+	}
+}
+
+func TestKCIProbeScriptSyntax(t *testing.T) {
+	cmd := exec.Command("sh", "-n")
+	cmd.Stdin = strings.NewReader(kciProbeScript)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("sh -n: %v: %s", err, output)
+	}
+}
+
+func TestKCIProviderInjectsProbeAndObservesConfiguredIdentity(t *testing.T) {
+	f := newKCIFake(t)
+	var uploadedPath, uploadedScript string
+	var execReq kciExecReq
+	f.setHooks(func(h *kciFakeHooks) {
+		h.write = func(w http.ResponseWriter, body []byte) {
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+		h.exec = func(w http.ResponseWriter, body []byte) {
+			if err := json.Unmarshal(body, &execReq); err != nil {
+				t.Fatalf("exec body: %v", err)
+			}
+			probe := `{"uid":1000,"gid":1000,"interfaces":["lo"],"egress_test":false,"host_files":[]}`
+			_, _ = w.Write([]byte(`{"exit_code":0,"stdout_b64":"` +
+				base64.StdEncoding.EncodeToString([]byte(probe)) + `"}`))
+		}
+	})
+	store, err := NewSnapshotStore(t.TempDir(), DefaultArchiveLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := NewKCIProvider(kciTestConfig(f.URL()), store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst, err := p.Create(context.Background(), SandboxSpec{SessionID: "s1", Template: "default"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	for _, req := range f.requests() {
+		if req.method != http.MethodPut {
+			continue
+		}
+		u, err := url.Parse(req.uri)
+		if err != nil {
+			t.Fatal(err)
+		}
+		uploadedPath = u.Query().Get("path")
+		uploadedScript = string(req.body)
+	}
+	if uploadedPath != ".sbx-probe" {
+		t.Fatalf("probe upload path = %q, want .sbx-probe", uploadedPath)
+	}
+	for _, field := range []string{"uid", "gid", "interfaces", "egress_test", "host_files"} {
+		if !strings.Contains(uploadedScript, field) {
+			t.Fatalf("probe script missing %s", field)
+		}
+	}
+	if !strings.Contains(uploadedScript, `timeout 1 bash -c "echo > /dev/tcp/203.0.113.1/9999" 2>/dev/null`) {
+		t.Fatalf("probe script missing bounded /dev/tcp egress check")
+	}
+	if !strings.Contains(uploadedScript, "/proc/net/dev") {
+		t.Fatalf("probe script must read interfaces from /proc/net/dev")
+	}
+	obs, err := inst.ObservePolicy(context.Background())
+	if err != nil {
+		t.Fatalf("ObservePolicy: %v", err)
+	}
+	var probeUploads int
+	for _, req := range f.requests() {
+		if req.method == http.MethodPut {
+			probeUploads++
+		}
+	}
+	if probeUploads != 2 {
+		t.Fatalf("probe uploads after ObservePolicy = %d, want create plus re-injection", probeUploads)
+	}
+	if len(obs.Violations) != 0 {
+		t.Fatalf("ObservePolicy violations = %v", obs.Violations)
+	}
+	if obs.UID != 1000 || obs.GID != 1000 {
+		t.Fatalf("ObservePolicy uid/gid = %d:%d, want 1000:1000", obs.UID, obs.GID)
+	}
+	if len(execReq.Argv) != 3 || execReq.Argv[0] != "sh" || execReq.Argv[1] != "/home/user/.sbx-probe" || execReq.Argv[2] != "denied" {
+		t.Fatalf("probe argv = %v", execReq.Argv)
+	}
+	if execReq.Env["HOME"] != "/home/user" {
+		t.Fatalf("probe HOME = %q, want /home/user", execReq.Env["HOME"])
+	}
+}
+
+func TestKCIProviderUsesCustomProbePath(t *testing.T) {
+	f := newKCIFake(t)
+	var uploadedPath string
+	var execReq kciExecReq
+	f.setHooks(func(h *kciFakeHooks) {
+		h.exec = func(w http.ResponseWriter, body []byte) {
+			_ = json.Unmarshal(body, &execReq)
+			probe := `{"uid":1200,"gid":1200,"interfaces":[],"egress_test":false,"host_files":[]}`
+			_, _ = w.Write([]byte(`{"stdout_b64":"` +
+				base64.StdEncoding.EncodeToString([]byte(probe)) + `"}`))
+		}
+	})
+	store, err := NewSnapshotStore(t.TempDir(), DefaultArchiveLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := kciTestConfig(f.URL())
+	cfg.SandboxUID = 1200
+	cfg.SandboxHome = "/workspace"
+	cfg.ProbePath = "/workspace/tools/probe.sh"
+	p, err := NewKCIProvider(cfg, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst, err := p.Create(context.Background(), SandboxSpec{SessionID: "s1", Template: "default"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, req := range f.requests() {
+		if req.method == http.MethodPut {
+			u, _ := url.Parse(req.uri)
+			uploadedPath = u.Query().Get("path")
+		}
+	}
+	if uploadedPath != "tools/probe.sh" {
+		t.Fatalf("custom probe upload path = %q", uploadedPath)
+	}
+	if _, err := inst.ObservePolicy(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(execReq.Argv) != 3 || execReq.Argv[1] != cfg.ProbePath || execReq.Argv[2] != "denied" {
+		t.Fatalf("custom probe argv = %v", execReq.Argv)
+	}
+}
+
+func TestKCIObservePolicyAllowedByDesign(t *testing.T) {
+	f := newKCIFake(t)
+	var execReq kciExecReq
+	f.setHooks(func(h *kciFakeHooks) {
+		h.exec = func(w http.ResponseWriter, body []byte) {
+			_ = json.Unmarshal(body, &execReq)
+			probe := `{"uid":1000,"gid":1000,"interfaces":["lo","eth0"],"egress_test":true,"host_files":[]}`
+			_, _ = w.Write([]byte(`{"stdout_b64":"` +
+				base64.StdEncoding.EncodeToString([]byte(probe)) + `"}`))
+		}
+	})
+	store, err := NewSnapshotStore(t.TempDir(), DefaultArchiveLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := kciTestConfig(f.URL())
+	cfg.EgressPolicy = "allowed-by-design"
+	p, err := NewKCIProvider(cfg, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst, err := p.Create(context.Background(), SandboxSpec{SessionID: "s1", Template: "default"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	obs, err := inst.ObservePolicy(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if obs.NetworkEgress != "allowed-by-design" || len(obs.Violations) != 0 {
+		t.Fatalf("ObservePolicy = %+v", obs)
+	}
+	if len(execReq.Argv) != 3 || execReq.Argv[2] != "allowed-by-design" {
+		t.Fatalf("probe argv = %v", execReq.Argv)
+	}
+}
+
+func TestKCIProviderProbeInjectionFailureDestroysInstance(t *testing.T) {
+	f := newKCIFake(t)
+	f.setHooks(func(h *kciFakeHooks) {
+		h.write = func(w http.ResponseWriter, _ []byte) {
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	})
+	store, err := NewSnapshotStore(t.TempDir(), DefaultArchiveLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := NewKCIProvider(kciTestConfig(f.URL()), store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst, err := p.Create(context.Background(), SandboxSpec{SessionID: "s1", Template: "default"})
+	if !errors.Is(err, ErrIsolationSetup) || inst != nil {
+		t.Fatalf("Create = (%v, %v), want nil ErrIsolationSetup", inst, err)
+	}
+	var deletes int
+	for _, req := range f.requests() {
+		if req.method == http.MethodDelete {
+			deletes++
+		}
+	}
+	if deletes != 1 {
+		t.Fatalf("DELETE count = %d, want 1", deletes)
+	}
+}
+
+func TestKCIAgentGatewayConfigValidation(t *testing.T) {
+	valid := KCIConfig{
+		TemplateAllowlist: []string{"default"},
+		AgentGateway: &AgentGateway{
+			BaseURL: "https://agent.example", APIKey: "gateway-key", Model: "bridge-model",
+		},
+	}
+	client, err := NewKCIClient(valid)
+	if err != nil {
+		t.Fatalf("gateway-only config: %v", err)
+	}
+	if client.cfg.BaseURL != "" || client.cfg.APIToken != "" {
+		t.Fatalf("gateway config mutated direct REST fields: %+v", client.cfg)
+	}
+	for name, gateway := range map[string]AgentGateway{
+		"base url": {APIKey: "k", Model: "m"},
+		"api key":  {BaseURL: "https://agent.example", Model: "m"},
+		"model":    {BaseURL: "https://agent.example", APIKey: "k"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := valid
+			cfg.AgentGateway = &gateway
+			if _, err := NewKCIClient(cfg); !errors.Is(err, ErrInvalidSpec) {
+				t.Fatalf("NewKCIClient error = %v, want ErrInvalidSpec", err)
+			}
+		})
+	}
+}
+
+func TestKCIAgentGatewayOperations(t *testing.T) {
+	var ops []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/responses" {
+			t.Fatalf("request = %s %s", r.Method, r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer gateway-key" {
+			t.Fatalf("Authorization = %q", r.Header.Get("Authorization"))
+		}
+		var envelope struct {
+			Model string `json:"model"`
+			Input string `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&envelope); err != nil {
+			t.Fatalf("envelope: %v", err)
+		}
+		if envelope.Model != "bridge-model" {
+			t.Fatalf("model = %q", envelope.Model)
+		}
+		var operation map[string]any
+		if err := json.Unmarshal([]byte(envelope.Input), &operation); err != nil {
+			t.Fatalf("input is not op JSON: %v", err)
+		}
+		op := operation["op"].(string)
+		ops = append(ops, op)
+		var result string
+		switch op {
+		case "create":
+			result = `{"id":"sbx-gw"}`
+		case "exec":
+			result = `{"exit_code":0,"stdout_b64":"` + base64.StdEncoding.EncodeToString([]byte("out")) + `"}`
+		case "write_file":
+			if operation["data_b64"] != base64.StdEncoding.EncodeToString([]byte("payload")) {
+				t.Fatalf("write data_b64 = %q", operation["data_b64"])
+			}
+			result = `{"ok":true}`
+		case "read_file":
+			result = `{"body_b64":"` + base64.StdEncoding.EncodeToString([]byte("payload")) + `","content_type":"application/octet-stream"}`
+		case "export":
+			result = `{"body_b64":"` + base64.StdEncoding.EncodeToString([]byte("tar-bytes")) + `","content_type":"application/x-tar"}`
+		case "delete":
+			result = `{}`
+		default:
+			t.Fatalf("unexpected op %q", op)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"output": []any{map[string]any{
+				"role":    "assistant",
+				"content": []any{map[string]any{"type": "output_text", "text": result}},
+			}},
+		})
+	}))
+	defer srv.Close()
+	cfg := kciTestConfig("")
+	cfg.BaseURL = ""
+	cfg.APIToken = ""
+	cfg.AgentGateway = &AgentGateway{BaseURL: srv.URL, APIKey: "gateway-key", Model: "bridge-model"}
+	client, err := NewKCIClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	id, err := client.Create(ctx, "default", "session-1", time.Minute)
+	if err != nil || id != "sbx-gw" {
+		t.Fatalf("Create = %q, %v", id, err)
+	}
+	execResult, err := client.Exec(ctx, id, []string{"printf", "out"}, ExecBudget{}, nil)
+	if err != nil || string(execResult.Stdout) != "out" {
+		t.Fatalf("Exec = %+v, %v", execResult, err)
+	}
+	if err := client.WriteFile(ctx, id, "a.txt", []byte("payload")); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	data, err := client.ReadFile(ctx, id, "a.txt")
+	if err != nil || string(data) != "payload" {
+		t.Fatalf("ReadFile = %q, %v", data, err)
+	}
+	stream, err := client.ExportStream(ctx, id)
+	if err != nil {
+		t.Fatalf("ExportStream: %v", err)
+	}
+	archive, err := io.ReadAll(stream)
+	stream.Close()
+	if err != nil || string(archive) != "tar-bytes" {
+		t.Fatalf("export = %q, %v", archive, err)
+	}
+	existed, err := client.Delete(ctx, id)
+	if err != nil || !existed {
+		t.Fatalf("Delete = %v, %v", existed, err)
+	}
+	if got := strings.Join(ops, ","); got != "create,exec,write_file,read_file,export,delete" {
+		t.Fatalf("ops = %s", got)
 	}
 }

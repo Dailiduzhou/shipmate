@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -26,17 +27,33 @@ type KCIConfig struct {
 	MaxFileBytes      int64         // 单文件读写上限
 	ExecTimeoutMax    time.Duration // 远端执行上限
 	PrewarmCount      int           // 预热池常备空实例数（一次性分配，绝不回收复用）
+	SandboxUID        int           // 沙箱内执行身份，默认 1000（GID 同步按此值断言）
+	SandboxHome       string        // 远端工作区根，默认 /home/user
+	ProbePath         string        // 探针脚本绝对路径，默认 <SandboxHome>/.sbx-probe
+	AgentGateway      *AgentGateway // 非 nil 时经 AgentKit /v1/responses 转发全部操作
+	EgressPolicy      string        // denied 或 allowed-by-design（反向 agent 回连）
 }
 
+const (
+	EgressDenied          = "denied"
+	EgressAllowedByDesign = "allowed-by-design"
+)
+
 func (c *KCIConfig) normalize() error {
-	if c.BaseURL == "" {
-		return fmt.Errorf("%w: kci base url empty", ErrInvalidSpec)
-	}
-	if _, err := url.ParseRequestURI(c.BaseURL); err != nil {
-		return fmt.Errorf("%w: kci base url invalid: %v", ErrInvalidSpec, err)
-	}
-	if c.APIToken == "" {
-		return fmt.Errorf("%w: kci api token empty", ErrInvalidSpec)
+	if c.AgentGateway != nil {
+		if err := c.AgentGateway.normalize(); err != nil {
+			return err
+		}
+	} else {
+		if c.BaseURL == "" {
+			return fmt.Errorf("%w: kci base url empty", ErrInvalidSpec)
+		}
+		if _, err := url.ParseRequestURI(c.BaseURL); err != nil {
+			return fmt.Errorf("%w: kci base url invalid: %v", ErrInvalidSpec, err)
+		}
+		if c.APIToken == "" {
+			return fmt.Errorf("%w: kci api token empty", ErrInvalidSpec)
+		}
 	}
 	if len(c.TemplateAllowlist) == 0 {
 		return fmt.Errorf("%w: kci template allowlist empty", ErrInvalidSpec)
@@ -47,7 +64,45 @@ func (c *KCIConfig) normalize() error {
 	if c.ExecTimeoutMax <= 0 {
 		c.ExecTimeoutMax = 30 * time.Minute
 	}
+	if c.SandboxUID == 0 {
+		c.SandboxUID = 1000
+	}
+	if c.SandboxUID < 0 {
+		return fmt.Errorf("%w: kci sandbox uid invalid", ErrInvalidSpec)
+	}
+	if c.EgressPolicy == "" {
+		c.EgressPolicy = EgressDenied
+	}
+	if c.EgressPolicy != EgressDenied && c.EgressPolicy != EgressAllowedByDesign {
+		return fmt.Errorf("%w: kci egress policy invalid", ErrInvalidSpec)
+	}
+	if c.SandboxHome == "" {
+		c.SandboxHome = "/home/user"
+	}
+	c.SandboxHome = path.Clean(c.SandboxHome)
+	if !path.IsAbs(c.SandboxHome) || c.SandboxHome == "/" {
+		return fmt.Errorf("%w: kci sandbox home invalid", ErrInvalidSpec)
+	}
+	if c.ProbePath == "" {
+		c.ProbePath = path.Join(c.SandboxHome, ".sbx-probe")
+	}
+	c.ProbePath = path.Clean(c.ProbePath)
+	if _, err := c.probeRelPath(); err != nil {
+		return err
+	}
 	return nil
+}
+
+func (c *KCIConfig) probeRelPath() (string, error) {
+	prefix := c.SandboxHome + "/"
+	if !path.IsAbs(c.ProbePath) || !strings.HasPrefix(c.ProbePath, prefix) {
+		return "", fmt.Errorf("%w: kci probe path outside sandbox home", ErrInvalidSpec)
+	}
+	rel, err := ValidateRelPath(strings.TrimPrefix(c.ProbePath, prefix))
+	if err != nil {
+		return "", fmt.Errorf("%w: kci probe path invalid", ErrInvalidSpec)
+	}
+	return rel, nil
 }
 
 // KCIClient 是对 KCI 控制面的最小 REST 客户端（固定端点、禁跟随重定向、
@@ -125,7 +180,7 @@ func (c *KCIClient) Create(ctx context.Context, template, sessionID string, ttl 
 	if err != nil {
 		return "", err
 	}
-	raw, err := c.postJSON(ctx, "/v1/sandboxes", body)
+	raw, err := c.postOperationJSON(ctx, "create", "", "/v1/sandboxes", body)
 	if err != nil {
 		return "", err
 	}
@@ -159,11 +214,18 @@ func (c *KCIClient) Exec(ctx context.Context, id string, argv []string, budget E
 	if err != nil {
 		return ExecResult{}, err
 	}
-	raw, err := c.postJSON(ctx, "/v1/sandboxes/"+url.PathEscape(id)+"/exec", body)
+	raw, err := c.postOperationJSON(ctx, "exec", id, "/v1/sandboxes/"+url.PathEscape(id)+"/exec", body)
 	if err != nil {
 		return ExecResult{}, err
 	}
-	resp, err := DecodeStrict[kciExecResp](bytes.NewReader(raw), 8<<20, "kci.exec")
+	responseLimit := (budget.OutputCapBytes*4+2)/3 + 64<<10
+	if responseLimit < 8<<20 {
+		responseLimit = 8 << 20
+	}
+	if responseLimit > 64<<20 {
+		responseLimit = 64 << 20
+	}
+	resp, err := DecodeStrict[kciExecResp](bytes.NewReader(raw), responseLimit, "kci.exec")
 	if err != nil {
 		// 超限/畸形 exec 响应属于数据面损坏：同时保留 ErrSnapshotCorrupt
 		// 与 DecodeStrict 自带的 ErrSchemaStrict 两条 errors.Is 链。
@@ -205,6 +267,20 @@ func (c *KCIClient) ReadFile(ctx context.Context, id, relPath string) ([]byte, e
 	if err != nil {
 		return nil, err
 	}
+	if c.cfg.AgentGateway != nil {
+		payload, err := encodeJSON(map[string]string{"path": clean})
+		if err != nil {
+			return nil, err
+		}
+		raw, err := c.postGateway(ctx, "read_file", id, payload, true)
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(raw)) > c.cfg.MaxFileBytes {
+			return nil, fmt.Errorf("%w: %s", ErrFileTooLarge, clean)
+		}
+		return raw, nil
+	}
 	u := c.cfg.BaseURL + "/v1/sandboxes/" + url.PathEscape(id) + "/file?path=" + url.QueryEscape(clean)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
@@ -240,6 +316,16 @@ func (c *KCIClient) WriteFile(ctx context.Context, id, relPath string, data []by
 	if int64(len(data)) > c.cfg.MaxFileBytes {
 		return fmt.Errorf("%w: %s", ErrFileTooLarge, clean)
 	}
+	if c.cfg.AgentGateway != nil {
+		payload, err := encodeJSON(map[string]string{
+			"path": clean, "data_b64": base64.StdEncoding.EncodeToString(data),
+		})
+		if err != nil {
+			return err
+		}
+		_, err = c.postGateway(ctx, "write_file", id, payload, false)
+		return err
+	}
 	u := c.cfg.BaseURL + "/v1/sandboxes/" + url.PathEscape(id) + "/file?path=" + url.QueryEscape(clean)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u, bytes.NewReader(data))
 	if err != nil {
@@ -260,6 +346,13 @@ func (c *KCIClient) WriteFile(ctx context.Context, id, relPath string, data []by
 // ExportStream 拉取远端工作区原始归档流；调用方必须经 SanitizeTarStream
 // 重建确定性归档后才允许登记快照。
 func (c *KCIClient) ExportStream(ctx context.Context, id string) (io.ReadCloser, error) {
+	if c.cfg.AgentGateway != nil {
+		raw, err := c.postGateway(ctx, "export", id, nil, true)
+		if err != nil {
+			return nil, err
+		}
+		return io.NopCloser(bytes.NewReader(raw)), nil
+	}
 	u := c.cfg.BaseURL + "/v1/sandboxes/" + url.PathEscape(id) + "/export"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, nil)
 	if err != nil {
@@ -279,6 +372,12 @@ func (c *KCIClient) ExportStream(ctx context.Context, id string) (io.ReadCloser,
 
 // Delete 销毁远端沙箱，返回 (existed, error)。
 func (c *KCIClient) Delete(ctx context.Context, id string) (bool, error) {
+	if c.cfg.AgentGateway != nil {
+		if _, err := c.postGateway(ctx, "delete", id, nil, false); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
 	u := c.cfg.BaseURL + "/v1/sandboxes/" + url.PathEscape(id)
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, u, nil)
 	if err != nil {
@@ -328,11 +427,21 @@ func (c *KCIClient) postJSON(ctx context.Context, path string, payload []byte) (
 	return raw, nil
 }
 
+func (c *KCIClient) postOperationJSON(ctx context.Context, op, id, path string, payload []byte) ([]byte, error) {
+	if c.cfg.AgentGateway != nil {
+		return c.postGateway(ctx, op, id, payload, false)
+	}
+	return c.postJSON(ctx, path, payload)
+}
+
 // sanitizeErrBody 先字面量打码 API token 再走行清洗：控制面 5xx 响应体可能
 // 回显 Authorization 头，token 绝不进入返回错误文本。
 func (c *KCIClient) sanitizeErrBody(s string) string {
 	if c.cfg.APIToken != "" {
 		s = strings.ReplaceAll(s, c.cfg.APIToken, "[REDACTED]")
+	}
+	if c.cfg.AgentGateway != nil && c.cfg.AgentGateway.APIKey != "" {
+		s = strings.ReplaceAll(s, c.cfg.AgentGateway.APIKey, "[REDACTED]")
 	}
 	return sanitizeLine(s)
 }
@@ -394,7 +503,7 @@ func (p *KCIProvider) Create(ctx context.Context, spec SandboxSpec) (Instance, e
 	if spec.SessionID == "" {
 		return nil, fmt.Errorf("%w: session id required", ErrInvalidSpec)
 	}
-	env, err := BuildSandboxEnv("/home/dev", spec.Env)
+	env, err := BuildSandboxEnv(p.cfg.SandboxHome, spec.Env)
 	if err != nil {
 		return nil, err
 	}
@@ -412,6 +521,10 @@ func (p *KCIProvider) Create(ctx context.Context, spec SandboxSpec) (Instance, e
 		if cerr != nil {
 			return nil, cerr
 		}
+	}
+	if err := injectKCIProbe(ctx, p.client, id); err != nil {
+		_, _ = p.client.Delete(context.Background(), id)
+		return nil, err
 	}
 	envMap := map[string]string{}
 	for _, kv := range env {
@@ -546,17 +659,21 @@ func (k *kciInstance) ExportSnapshot(ctx context.Context) (SnapshotRef, error) {
 }
 
 func (k *kciInstance) ObservePolicy(ctx context.Context) (PolicyObservation, error) {
+	if err := injectKCIProbe(ctx, k.client, k.id); err != nil {
+		return PolicyObservation{}, err
+	}
 	budget := DefaultExecBudget()
 	budget.WallClock = 20 * time.Second
-	res, err := k.Exec(ctx, []string{sandboxProbePath, "__sbx-probe"}, budget)
+	budget.OutputCapBytes = 64 * 1024
+	res, err := k.Exec(ctx, []string{"sh", k.client.cfg.ProbePath, k.client.cfg.EgressPolicy}, budget)
 	if err != nil {
 		return PolicyObservation{}, err
 	}
 	obs := PolicyObservation{
 		Backend:       "kci",
-		NetworkEgress: "denied",
-		UID:           sandboxUID,
-		GID:           sandboxGID,
+		NetworkEgress: k.client.cfg.EgressPolicy,
+		UID:           k.client.cfg.SandboxUID,
+		GID:           k.client.cfg.SandboxUID,
 		ObservedAt:    time.Now().UTC(),
 	}
 	rep, perr := ParseProbeLine(strings.TrimSpace(string(res.Stdout)))
@@ -568,18 +685,79 @@ func (k *kciInstance) ObservePolicy(ctx context.Context) (PolicyObservation, err
 	obs.GID = rep.GID
 	obs.Interfaces = rep.Interfaces
 	obs.DockerSocketAbsent = !contains(rep.HostFiles, "/var/run/docker.sock")
-	if rep.EgressTest {
+	if rep.EgressTest && k.client.cfg.EgressPolicy == EgressDenied {
 		obs.NetworkEgress = "alive"
 		obs.Violations = append(obs.Violations, "egress-reachable")
 	}
-	if rep.UID != sandboxUID {
-		obs.Violations = append(obs.Violations, fmt.Sprintf("uid=%d expected %d", rep.UID, sandboxUID))
+	if rep.UID != k.client.cfg.SandboxUID {
+		obs.Violations = append(obs.Violations, fmt.Sprintf("uid=%d expected %d", rep.UID, k.client.cfg.SandboxUID))
+	}
+	if rep.GID != k.client.cfg.SandboxUID {
+		obs.Violations = append(obs.Violations, fmt.Sprintf("gid=%d expected %d", rep.GID, k.client.cfg.SandboxUID))
+	}
+	for _, probeErr := range rep.Errors {
+		obs.Violations = append(obs.Violations, "probe-error:"+sanitizeLine(probeErr))
 	}
 	for _, hf := range rep.HostFiles {
 		obs.Violations = append(obs.Violations, "visible:"+hf)
 	}
+	if res.ExitCode != 0 {
+		obs.Violations = append(obs.Violations, fmt.Sprintf("probe-exit=%d", res.ExitCode))
+	}
+	if res.Truncated {
+		obs.Violations = append(obs.Violations, "probe-output-truncated")
+	}
 	return obs, nil
 }
+
+func injectKCIProbe(ctx context.Context, client *KCIClient, id string) error {
+	probeRel, err := client.cfg.probeRelPath()
+	if err != nil {
+		return err
+	}
+	if err := client.WriteFile(ctx, id, probeRel, []byte(kciProbeScript)); err != nil {
+		return fmt.Errorf("%w: inject kci probe: %v", ErrIsolationSetup, err)
+	}
+	return nil
+}
+
+const kciProbeScript = `#!/bin/sh
+set -u
+
+uid=$(id -u)
+gid=$(id -g)
+interfaces=""
+for name in $(awk -F: 'NR > 2 {gsub(/[ \t]/, "", $1); print $1}' /proc/net/dev); do
+	interfaces="${interfaces}${interfaces:+,}\"${name}\""
+done
+
+egress_test=false
+errors=""
+if [ "${1:-denied}" = "denied" ]; then
+	timeout 1 bash -c "echo > /dev/tcp/203.0.113.1/9999" 2>/dev/null
+	egress_rc=$?
+	case "$egress_rc" in
+	0)
+		egress_test=true
+		;;
+	1 | 2 | 124)
+		;;
+	*)
+		errors='"egress-probe-error"'
+		;;
+	esac
+fi
+
+host_files=""
+for host_file in /root/.ssh /root/.ssh/authorized_keys /var/run/docker.sock /run/docker.sock /etc/student-app/secrets /etc/buildexecd /opt/buildexecd; do
+	if [ -e "$host_file" ] || [ -L "$host_file" ]; then
+		host_files="${host_files}${host_files:+,}\"${host_file}\""
+	fi
+done
+
+printf '{"uid":%s,"gid":%s,"interfaces":[%s],"egress_test":%s,"host_files":[%s],"errors":[%s]}\n' \
+	"$uid" "$gid" "$interfaces" "$egress_test" "$host_files" "$errors"
+`
 
 func (k *kciInstance) Destroy(ctx context.Context) (CleanupResult, error) {
 	existed, err := k.client.Delete(ctx, k.id)
