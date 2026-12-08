@@ -55,7 +55,8 @@ JSON 操作直接复用原 REST JSON 结果。`read_file` 与 `export` 的原始
 - 每个 agent 同时只允许一个长轮询和一个在途任务；重复轮询或任务结果不匹配返回 409。任务响应在传输中丢失时，agent 下一次轮询携带 `recover=true` 重新获取当前任务；过期在途任务由桥后台回收。exec 等待结果使用请求中的 `budget_seconds`，超时返回 504。
 - `read`、`write` 的文件路径必须位于 agent hello 回报的 `HOME`；reverse 导出也使用该路径，`SANDBOX_HOME` 仅供 envd fallback。agent 通过目录文件描述符、`O_NOFOLLOW` 和同目录原子替换落实边界。`write` 只接受 base64 内容，reverse 单文件读取上限为 40 MiB。
 - agent 只校验 argv 的形状，不维护命令白名单；具体命令是否允许由调用方负责。`agent_id` 与 `task_id` 是随机标识，agent 端点按这两个标识匹配在线通道与在途任务。
-- agent.py 以 uid 1001 运行，exec 与文件任务经 `setpriv --reuid=1000 --regid=1000 --clear-groups` 降权，并清空 inheritable/ambient capabilities 且设置 `no-new-privs`；任务环境显式移除 `AGENT_TOKEN` 与 `BRIDGE_TOKEN`。
+- agent.py 以 **root** 启动（`ensure_privileged`，非 root 且未设 `AGENT_ALLOW_NONROOT=1` 时直接退出码 2），exec 与文件任务经 `setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs` 降权；0→1000 的内核语义会清空 permitted/effective/ambient 三组 capability，任务无法升回 root 或 agent 身份，因此 `/proc/1/environ` 里的 `AGENT_TOKEN` 对任务不可读。任务环境另外显式移除 `AGENT_TOKEN` 与 `BRIDGE_TOKEN`。
+- 桥在 `/agent/hello` 校验 `euid`，非 0 直接 403 拒收（非 root 的 agent 无法降权，令牌会暴露给任务）。
 - `export` 在 reverse 模式下先通过 exec 枚举 `HOME` 下的普通文件，再逐文件排队读取并生成 tar；`delete` 销毁沙箱并清除反向绑定。
 - reverse 绑定丢失时返回 503 `reverse agent offline`，不切换到 envd。agent 非 timeout 错误以 502 和脱敏摘要返回。
 
@@ -63,10 +64,10 @@ JSON 操作直接复用原 REST JSON 结果。`read_file` 与 `export` 的原始
 
 | 组件 | 位置 | 说明 |
 | --- | --- | --- |
-| 沙箱模板 | `13763f74-c8c9-4975-acf5-1fedbc9a5f08` | 自定义工具模板，镜像 `hub.kce.ksyun.com/shipmate/kci-agent:v3` |
-| 反向 agent 镜像 | `kci-agent:v3` | `python:3.12-slim`，agent uid 1001 / 任务 uid 1000，构建时注入 `BRIDGE_URL` 与 `AGENT_TOKEN` |
-| 桥镜像 | `kci-bridge:v11` | 同时提供 `/agent/*`、`/invocations` 与 `/v1/sandboxes*` |
-| 桥部署 | ks `/etc/systemd/system/kci-bridge.service` | `docker run --env-file /etc/kci-bridge/bridge.env`，8080->8000 |
+| 沙箱模板 | `13763f74-c8c9-4975-acf5-1fedbc9a5f08` | 自定义工具模板，镜像 `hub.kce.ksyun.com/shipmate/kci-agent:latest` |
+| 反向 agent 镜像 | `kci-agent:latest` | `python:3.12-slim`，agent 以 root 起、任务 0→1000；构建参数注入 `BRIDGE_URL`、`AGENT_TOKEN`、`AGENT_VERSION` |
+| 桥镜像 | `kci-bridge:latest` | 同时提供 `/agent/*`、`/invocations` 与 `/v1/sandboxes*` |
+| 桥部署 | ks `tools/kci-bridge/deploy.sh docker start`（`--restart unless-stopped`） | `docker run --env-file /etc/kci-bridge/bridge.env`，8080->8000 |
 | 桥配置 | ks `/etc/kci-bridge/bridge.env`（0600） | `BRIDGE_TOKEN`、`AGENT_TOKEN`、`KCI_TEMPLATE_ID`、`KCI_API_KEY`、`EXEC_MODE=reverse`；`SANDBOX_HOME` 仅用于 envd fallback |
 
 ks 侧端口放行：云防火墙 8080 已开，系统 `ufw allow 8080/tcp`。
@@ -88,10 +89,22 @@ buildexecd 对应参数：
 `internal/sandbox/kci_live_test.go`（`KCI_LIVE=1 KCI_BASE_URL=http://<bridge-host>:8080 KCI_TOKEN=...`）真机结果：
 
 ```
-instance=9c3e58d0-55a8-48d3-9a3f-0e4dfb97c01a
 exec stdout="uid=1000(dev) gid=1000(dev) groups=1000(dev)\n" exit=0
 observe uid=1000 gid=1000 egress="allowed-by-design" docker_absent=true violations=[]
-PASS（60.14s，含冷启动）
+privilege probe: 1000 / CapPrm=0 / CapEff=0 / CapAmb=0 / environ_rc=1
+PASS（49.50s，含冷启动）
+```
+
+`privilege probe` 是负向断言：任务 uid 必须为 1000、三组 capability 必须为 0、
+`cat /proc/1/environ` 必须失败（否则 agent 令牌泄漏给任务）。
+
+### latest 热更（2026-12-08 实测）
+
+模板固定 `kci-agent:latest` 时，推新 `latest` 后新建沙箱即可拉到新镜像，无需改模板：
+
+```
+16:30  agent hello ... version=v4
+16:31  agent hello ... version=v5   （推新 latest 后新建）
 ```
 
 ### 与官方路径的差异

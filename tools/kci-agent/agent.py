@@ -237,10 +237,20 @@ def run_process(
 
 
 def task_command(argv: list[str]) -> list[str]:
-    # 非 root 时无法降权（本地调试），此时原样执行；生产镜像以 root 启动。
-    if os.geteuid() != 0:
-        return list(argv)
+    # 非 root 无法降权到任务身份，等于把 agent 令牌暴露给任务；
+    # 启动阶段已拒绝该情形（见 ensure_privileged），这里只保留 root 路径。
     return [*TASK_IDENTITY_PREFIX, *argv]
+
+
+def ensure_privileged() -> None:
+    """agent 必须以 root 启动，才能用 setpriv 把任务降到 1000 并清空 cap。"""
+    if os.geteuid() == 0:
+        return
+    if os.environ.get("AGENT_ALLOW_NONROOT") == "1":
+        logging.warning("agent runs unprivileged: tasks keep agent identity (debug only)")
+        return
+    logging.error("agent requires root to drop task privileges; set AGENT_ALLOW_NONROOT=1 only for local tests")
+    raise SystemExit(2)
 
 
 def task_environment(env: dict[str, str] | None) -> dict[str, str]:
@@ -347,7 +357,12 @@ def run_agent() -> None:
             if agent_id is None:
                 response = session.post(
                     base_url + "/agent/hello",
-                    json={"name": socket.gethostname(), "home": str(HOME), "version": AGENT_VERSION},
+                    json={
+                        "name": socket.gethostname(),
+                        "home": str(HOME),
+                        "version": AGENT_VERSION,
+                        "euid": os.geteuid(),
+                    },
                     headers=auth_headers(),
                     timeout=15,
                 )
@@ -422,6 +437,7 @@ if __name__ == "__main__":
         file_worker_main()
     else:
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+        ensure_privileged()
         signal.signal(signal.SIGTERM, handle_signal)
         signal.signal(signal.SIGINT, handle_signal)
         worker = threading.Thread(target=agent_worker, daemon=True)

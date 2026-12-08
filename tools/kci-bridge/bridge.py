@@ -441,15 +441,18 @@ def agent_hello() -> Any:
         body = _json_body()
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
-    name = body.get("name")
-    if not isinstance(name, str) or not name:
+    name = _bounded_label(body.get("name"), 64)
+    if not name:
         return jsonify(error="invalid name"), 400
     home_value = body.get("home")
     if not isinstance(home_value, str):
         return jsonify(error="invalid home"), 400
-    agent_version = body.get("version", "unknown")
-    if not isinstance(agent_version, str):
-        agent_version = "unknown"
+    agent_version = _bounded_label(body.get("version", "unknown"), 32)
+    agent_euid = body.get("euid")
+    if not isinstance(agent_euid, int) or agent_euid != 0:
+        # 非 root 的 agent 无法把任务降权，令牌会暴露给任务进程，直接拒收。
+        app.logger.warning("agent hello rejected euid=%r name=%s", agent_euid, _bounded_label(name, 64))
+        return jsonify(error="agent must run as root"), 403
     home = PurePosixPath(home_value)
     if not home.is_absolute() or str(home) == "/":
         return jsonify(error="invalid home"), 400
@@ -470,6 +473,14 @@ def agent_hello() -> Any:
         _agent_condition.notify_all()
     app.logger.info("agent hello name=%s version=%s id=%s", name, agent_version, agent_id[:8])
     return jsonify(agent_id=agent_id)
+
+
+def _bounded_label(value: Any, limit: int) -> str:
+    """把外部标签截断并剔除控制字符，避免日志注入与超长字段。"""
+    if not isinstance(value, str):
+        return ""
+    cleaned = "".join(ch for ch in value if ch.isprintable() and ch not in "\r\n")
+    return cleaned[:limit]
 
 
 def _refresh_task_expiry(task: dict[str, Any]) -> None:

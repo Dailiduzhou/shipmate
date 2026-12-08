@@ -3,6 +3,7 @@ package sandbox
 import (
 	"context"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -59,4 +60,32 @@ func TestKCILiveRoundtrip(t *testing.T) {
 		t.Fatalf("observe: %v", err)
 	}
 	t.Logf("uid=%d gid=%d egress=%q docker_absent=%v violations=%v", obs.UID, obs.GID, obs.NetworkEgress, obs.DockerSocketAbsent, obs.Violations)
+	if obs.UID != 1000 || obs.GID != 1000 {
+		t.Fatalf("unexpected identity uid=%d gid=%d", obs.UID, obs.GID)
+	}
+	if !obs.DockerSocketAbsent {
+		t.Fatal("docker socket visible inside sandbox")
+	}
+
+	// 负向断言：任务进程必须已降权且没有可提权的 cap，读不到 agent 进程环境。
+	probe := []string{"sh", "-c",
+		"id -u; grep -E '^(CapPrm|CapEff|CapAmb)' /proc/self/status; " +
+			"cat /proc/1/environ >/dev/null 2>&1; echo environ_rc=$?"}
+	pres, err := inst.Exec(ctx, probe, DefaultExecBudget())
+	if err != nil {
+		t.Fatalf("probe exec: %v", err)
+	}
+	out := string(pres.Stdout)
+	t.Logf("privilege probe: %s", out)
+	if !strings.Contains(out, "\n1000\n") && !strings.HasPrefix(out, "1000\n") {
+		t.Fatalf("task uid not 1000: %q", out)
+	}
+	for _, capLine := range []string{"CapPrm:\t0000000000000000", "CapEff:\t0000000000000000", "CapAmb:\t0000000000000000"} {
+		if !strings.Contains(out, strings.ReplaceAll(capLine, "\\t", "\t")) {
+			t.Fatalf("capability not cleared: %q", out)
+		}
+	}
+	if !strings.Contains(out, "environ_rc=1") && !strings.Contains(out, "environ_rc=13") {
+		t.Fatalf("agent environ readable from task: %q", out)
+	}
 }

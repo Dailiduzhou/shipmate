@@ -208,7 +208,7 @@ class BridgeTest(unittest.TestCase):
             while not FakeSandbox.created and time.monotonic() < deadline:
                 time.sleep(0.01)
             self.assertTrue(FakeSandbox.created)
-            hello = self.client.post("/agent/hello", json={"name": "sandbox-host", "home": home})
+            hello = self.client.post("/agent/hello", json={"name": "sandbox-host", "home": home, "euid": 0})
             self.assertEqual(hello.status_code, 200)
             agent_id = hello.get_json()["agent_id"]
             response = self.drive_future(future, agent_id, confirm_ping)
@@ -808,7 +808,7 @@ class BridgeTest(unittest.TestCase):
                 time.sleep(0.01)
             self.assertTrue(FakeSandbox.created)
             agent_id = self.client.post(
-                "/agent/hello", json={"name": "dead", "home": "/home/user"}
+                "/agent/hello", json={"name": "dead", "home": "/home/user", "euid": 0}
             ).get_json()["agent_id"]
             response = self.drive_future(
                 future,
@@ -864,7 +864,7 @@ class BridgeTest(unittest.TestCase):
                     time.sleep(0.01)
                 self.assertTrue(created_boxes)
                 first = self.client.post(
-                    "/agent/hello", json={"name": "first", "home": "/home/user"}
+                    "/agent/hello", json={"name": "first", "home": "/home/user", "euid": 0}
                 ).get_json()["agent_id"]
                 self.serve_task(first, ping)
                 deadline = time.monotonic() + 2
@@ -872,17 +872,25 @@ class BridgeTest(unittest.TestCase):
                     time.sleep(0.01)
                 self.assertEqual(len(created_boxes), 2)
                 second = self.client.post(
-                    "/agent/hello", json={"name": "second", "home": "/home/user"}
+                    "/agent/hello", json={"name": "second", "home": "/home/user", "euid": 0}
                 ).get_json()["agent_id"]
                 self.serve_task(second, ping)
                 responses = [future.result(5) for future in futures]
         self.assertTrue(all(response.status_code == 200 for response in responses))
         self.assertEqual(bridge._reverse_bindings, {"sbx-a": first, "sbx-b": second})
 
+    def test_reverse_rejects_unprivileged_agent(self):
+        """非 root 的 agent 无法降权，令牌会暴露给任务进程，必须拒收。"""
+        self.client.post("/agent/hello", json={"name": "x", "home": "/home/user", "euid": 1000})
+        response = self.client.post(
+            "/agent/hello", json={"name": "x", "home": "/home/user", "euid": 1000}
+        )
+        self.assertEqual(response.status_code, 403)
+
     def test_reverse_rejects_agent_from_before_create(self):
         bridge.EXEC_MODE = "reverse"
         old_agent = self.client.post(
-            "/agent/hello", json={"name": "old", "home": "/home/user"}
+            "/agent/hello", json={"name": "old", "home": "/home/user", "euid": 0}
         ).get_json()["agent_id"]
         with ThreadPoolExecutor(max_workers=1) as executor:
             future = executor.submit(
@@ -902,7 +910,7 @@ class BridgeTest(unittest.TestCase):
                 time.sleep(0.01)
             self.assertTrue(FakeSandbox.created)
             new_agent = self.client.post(
-                "/agent/hello", json={"name": "new", "home": "/home/user"}
+                "/agent/hello", json={"name": "new", "home": "/home/user", "euid": 0}
             ).get_json()["agent_id"]
             response = self.drive_future(
                 future,
@@ -920,7 +928,7 @@ class BridgeTest(unittest.TestCase):
         self.assertNotEqual(bridge._reverse_bindings[response.get_json()["id"]], old_agent)
 
     def test_agent_empty_poll_is_204(self):
-        agent_id = self.client.post("/agent/hello", json={"name": "idle", "home": "/home/user"}).get_json()["agent_id"]
+        agent_id = self.client.post("/agent/hello", json={"name": "idle", "home": "/home/user", "euid": 0}).get_json()["agent_id"]
         response = self.client.post(
             "/agent/task", json={"agent_id": agent_id, "wait_seconds": 1}
         )
@@ -952,7 +960,7 @@ class BridgeTest(unittest.TestCase):
     def test_bridge_and_agent_tokens_are_not_interchangeable(self):
         agent_response = bridge.app.test_client().post(
             "/agent/hello",
-            json={"name": "host", "home": "/home/user"},
+            json={"name": "host", "home": "/home/user", "euid": 0},
             headers={"Authorization": "Bearer bridge-test-token"},
         )
         self.assertEqual(agent_response.status_code, 401)
@@ -1002,7 +1010,7 @@ class BridgeTest(unittest.TestCase):
                         )
                         self.assertTrue(entered.wait(1))
                         hello = self.client.post(
-                            "/agent/hello", json={"name": "late", "home": "/home/user"}
+                            "/agent/hello", json={"name": "late", "home": "/home/user", "euid": 0}
                         )
                         self.assertEqual(hello.status_code, 200)
                         release.set()
