@@ -1018,6 +1018,11 @@ class Stage:
                 args += ["-kci-template", entry]
             if bx.kci_prewarm > 0:
                 args += ["-kci-prewarm", str(bx.kci_prewarm)]
+            args += [
+                "-kci-sandbox-home", bx.kci_sandbox_home,
+                "-kci-sandbox-uid", str(bx.kci_sandbox_uid),
+                "-kci-egress-policy", bx.kci_egress_policy,
+            ]
         if bx.postgres_ref:
             args += ["-postgres-ref", bx.postgres_ref]
         if bx.migrations_sha256:

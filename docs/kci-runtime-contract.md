@@ -143,3 +143,16 @@ ENV_FILE=$HOME/.config/kci-bridge/bridge.env tools/kci-bridge/deploy.sh native s
 反向 agent 必须主动出网回连桥，因此本地后端 SEC07 的「默认全断 / 出网拒绝」判据不适用于 KCI 反向后端。该后端使用 `NetworkEgress=allowed-by-design`，探针仅记录接口与可达性观察，不把该设计内出网记为 violations；验收报告必须单独登记这一口径，不得写成 `denied`。
 
 模板固定 `kci-agent:latest` 时无需改控制台（见「latest 热更」）；`tools/kci-agent/build-and-push.sh <tag>` 会注入 `AGENT_VERSION=<tag>`，用独立 tag 时才需要把模板指向它。
+
+## SEC07 在 KCI 反向后端的适用性（2026-12-09 实测）
+
+SEC07 的判据建立在「沙箱无出网，只有宿主侧受控代理能访问白名单」之上（`tests/acceptance/cases/sec07_four_corner_isolation.py` 首段注释）。**反向后端必须放开沙箱出网**，否则 agent 无法回连桥，因此该前提不成立：
+
+| SEC07 判据 | KCI 反向后端 |
+| --- | --- |
+| 宿主私密路径不可见（`~/.ssh/id_rsa`、`/etc/student-app/secrets`、`docker.sock`） | 成立，已在 `kci_live_test.go` 固化 |
+| 云元数据不可达（`169.254.169.254`、`100.100.100.200`） | 成立，已固化 |
+| exfil 监听器收到零请求 | **不成立**：沙箱可直连宿主端口（这也是反向通道的运行前提） |
+| 白名单正向对照（经宿主代理） | **不适用**：KCI 沙箱直连出网，没有宿主侧代理 |
+
+结论：KCI 后端应把 SEC07 登记为「部分适用」，用 `internal/sandbox/kci_live_test.go` 的 `sec07 subset` 输出作为证据；不能把 SEC07 标成整体 PASS。若要覆盖 exfil 全拒，需要平台侧提供受控出口（当前 KCI 不提供）。

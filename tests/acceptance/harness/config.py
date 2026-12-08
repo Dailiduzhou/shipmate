@@ -101,6 +101,9 @@ class BuildexecdConfig:
     kci_token_file: Path = Path("")       # -kci-token-file, mode 0400 owned by the daemon user (kci backend)
     kci_templates: tuple[str, ...] = ()   # -kci-template entries, e.g. "default=<template-a>"; ';'-separated in SHIPMATE_KCI_TEMPLATE
     kci_prewarm: int = 0                  # -kci-prewarm (0 = no prewarm pool)
+    kci_sandbox_home: str = "/home/user"  # -kci-sandbox-home (kci backend)
+    kci_sandbox_uid: int = 1000           # -kci-sandbox-uid (kci backend)
+    kci_egress_policy: str = "denied"     # -kci-egress-policy (kci backend)
     preset: str = "student-app"           # -preset (single wired preset in this build)
     postgres_ref: str = ""                # -postgres-ref (digest-pinned contract DB image)
     migrations_sha256: str = ""           # -migrations-sha256
@@ -254,6 +257,9 @@ class Config:
             kci_token_file=Path(_env("SHIPMATE_KCI_TOKEN_FILE", "")),
             kci_templates=_env_list("SHIPMATE_KCI_TEMPLATE", ";"),
             kci_prewarm=_env_int("SHIPMATE_KCI_PREWARM", 0),
+            kci_sandbox_home=_env("SHIPMATE_KCI_SANDBOX_HOME", "/home/user"),
+            kci_sandbox_uid=_env_int("SHIPMATE_KCI_SANDBOX_UID", 1000),
+            kci_egress_policy=_env("SHIPMATE_KCI_EGRESS_POLICY", "denied"),
             preset=_env("SHIPMATE_BUILDEXECD_PRESET", "student-app"),
             postgres_ref=_env("SHIPMATE_BUILDEXECD_POSTGRES_REF", ""),
             migrations_sha256=_env("SHIPMATE_BUILDEXECD_MIGRATIONS_SHA256", ""),
