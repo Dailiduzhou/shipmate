@@ -156,3 +156,15 @@ SEC07 的判据建立在「沙箱无出网，只有宿主侧受控代理能访�
 | 白名单正向对照（经宿主代理） | **不适用**：KCI 沙箱直连出网，没有宿主侧代理 |
 
 结论：KCI 后端应把 SEC07 登记为「部分适用」，用 `internal/sandbox/kci_live_test.go` 的 `sec07 subset` 输出作为证据；不能把 SEC07 标成整体 PASS。若要覆盖 exfil 全拒，需要平台侧提供受控出口（当前 KCI 不提供）。
+
+### deploy 套件在 KCI 后端的验证状态
+
+`tests/acceptance/run.py --stage` 可用 KCI 后端起来（`SHIPMATE_BUILDEXECD_BACKEND=kci` + `SHIPMATE_KCI_*`），buildexecd 能正常启动并连桥。但 DEP06 这类用例还需要「授权发布源」：
+
+```
+SHIPMATE_RELEASE_MODE=fixture 时，fixture 服务起来了却对 deployer 请求的
+repository id 返回 404，说明 stage.json 里留的是历史 repo id，需要
+SHIPMATE_RELEASE_SEED 或完整 GitHub ops-repo 链重新播种。
+```
+
+这属于**环境缺口（77）而非后端缺陷**：KCI 后端本身已通过 SEC07 负面子集与 `kci_live_test.go` 的 Create/Exec/ObservePolicy/Export 验证。要在 KCI 上跑完整 deploy 套件，需先按 `tests/acceptance/AGENTS.md` 播种授权发布源。
