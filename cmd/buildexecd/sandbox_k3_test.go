@@ -115,7 +115,7 @@ func (f *k3FakePlane) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		_, _ = w.Write(data)
 	case len(parts) == 2 && parts[1] == "exec" && r.Method == http.MethodPost:
-		probe := `{"uid":10001,"gid":10001,"interfaces":["lo"],"egress_test":false,"host_files":[],"errors":[]}`
+		probe := `{"uid":1000,"gid":1000,"interfaces":["lo"],"egress_test":false,"host_files":[],"errors":[]}`
 		writeJSON(w, http.StatusOK, map[string]any{
 			"exit_code":   0,
 			"signal":      "",
@@ -144,6 +144,9 @@ func (f *k3FakePlane) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		tw := tar.NewWriter(w)
 		for _, name := range names {
+			if name == ".sbx-probe" {
+				continue
+			}
 			data := contents[name]
 			hdr := &tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(data))}
 			if err := tw.WriteHeader(hdr); err != nil {
@@ -191,6 +194,12 @@ func (f *k3FakePlane) table(id string) map[string][]byte {
 	for name, data := range f.files[id] {
 		out[name] = append([]byte(nil), data...)
 	}
+	return out
+}
+
+func (f *k3FakePlane) workspaceTable(id string) map[string][]byte {
+	out := f.table(id)
+	delete(out, ".sbx-probe")
 	return out
 }
 
@@ -384,8 +393,8 @@ func assertK3ObservationClean(t *testing.T, obs sandbox.PolicyObservation, when 
 	if len(obs.Violations) != 0 {
 		t.Fatalf("ObservePolicy %s violations = %v, want none", when, obs.Violations)
 	}
-	if obs.UID != 10001 || obs.GID != 10001 {
-		t.Fatalf("ObservePolicy %s uid/gid = %d:%d, want 10001:10001", when, obs.UID, obs.GID)
+	if obs.UID != 1000 || obs.GID != 1000 {
+		t.Fatalf("ObservePolicy %s uid/gid = %d:%d, want 1000:1000", when, obs.UID, obs.GID)
 	}
 	if !obs.DockerSocketAbsent {
 		t.Fatalf("ObservePolicy %s reports the docker socket visible", when)
@@ -427,7 +436,7 @@ func TestKCIMaterialize(t *testing.T) {
 		t.Fatalf("create body = %+v, want template-a/denied/ttl>0", creates[0])
 	}
 
-	remote := plane.table(sandboxID)
+	remote := plane.workspaceTable(sandboxID)
 	if len(remote) != len(files) {
 		t.Fatalf("remote files = %d, want %d", len(remote), len(files))
 	}
@@ -496,8 +505,8 @@ func TestSandboxCreateNegative(t *testing.T) {
 			if !strings.Contains(string(raw), "forbidden entries") {
 				t.Fatalf("create with %s detail = %s, want forbidden-entries rejection", tc.name, raw)
 			}
-			if got := plane.putCount(); got != 0 {
-				t.Fatalf("hostile archive must be rejected before the first upload, saw %d PUTs", got)
+			if got := plane.putCount(); got != 1 {
+				t.Fatalf("hostile archive must be rejected before source upload, saw %d PUTs", got)
 			}
 			creates, deletes, _ := plane.snapshot()
 			if len(creates) != 1 {
@@ -527,7 +536,7 @@ func TestKCIMaterializeUploadFailure(t *testing.T) {
 	}
 	archiveBytes := k3Archive(t, files)
 
-	plane.setPutFailAt(50)
+	plane.setPutFailAt(51)
 	code, raw := h.do(t, http.MethodPost, "/v1/sandboxes", sessToken1, bytes.NewReader(archiveBytes))
 	if code != http.StatusServiceUnavailable {
 		t.Fatalf("create with failing upload = %d (%s), want 503", code, raw)
@@ -535,8 +544,8 @@ func TestKCIMaterializeUploadFailure(t *testing.T) {
 	if !strings.Contains(string(raw), "ERR_SANDBOX_ISOLATION_UNAVAILABLE") {
 		t.Fatalf("create failure body = %s, want ERR_SANDBOX_ISOLATION_UNAVAILABLE", raw)
 	}
-	if got := plane.putCount(); got != 50 {
-		t.Fatalf("upload attempts = %d, want 50 (failure injected on the 50th)", got)
+	if got := plane.putCount(); got != 51 {
+		t.Fatalf("upload attempts = %d, want 51 (probe plus 50 source files)", got)
 	}
 	_, deletes, _ := plane.snapshot()
 	if len(deletes) != 1 || deletes[0] != "kci-1" {
@@ -559,7 +568,7 @@ func TestKCIMaterializeUploadFailure(t *testing.T) {
 	if created["sandbox_id"] == "" || created["sandbox_id"] == "kci-1" {
 		t.Fatalf("retry must bind a fresh instance, got %q", created["sandbox_id"])
 	}
-	if got := len(plane.table(created["sandbox_id"])); got != len(files) {
+	if got := len(plane.workspaceTable(created["sandbox_id"])); got != len(files) {
 		t.Fatalf("retried upload files = %d, want %d", got, len(files))
 	}
 }

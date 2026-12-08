@@ -16,6 +16,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -448,5 +449,162 @@ func TestKCIInstanceDelegatesToClient(t *testing.T) {
 	}
 	if rep, err := p.Reconcile(context.Background()); err != nil || len(rep.DestroyedInstanceIDs) != 0 {
 		t.Fatalf("Reconcile 应恒空: %+v %v", rep, err)
+	}
+}
+
+func TestKCIConfigSandboxDefaults(t *testing.T) {
+	cfg := kciTestConfig("https://kci.example")
+	if err := cfg.normalize(); err != nil {
+		t.Fatalf("normalize: %v", err)
+	}
+	if cfg.SandboxUID != 1000 {
+		t.Fatalf("SandboxUID = %d, want 1000", cfg.SandboxUID)
+	}
+	if cfg.SandboxHome != "/home/user" {
+		t.Fatalf("SandboxHome = %q, want /home/user", cfg.SandboxHome)
+	}
+	if cfg.ProbePath != "/home/user/.sbx-probe" {
+		t.Fatalf("ProbePath = %q, want /home/user/.sbx-probe", cfg.ProbePath)
+	}
+}
+
+func TestKCIProviderInjectsProbeAndObservesConfiguredIdentity(t *testing.T) {
+	f := newKCIFake(t)
+	var uploadedPath, uploadedScript string
+	var execReq kciExecReq
+	f.setHooks(func(h *kciFakeHooks) {
+		h.write = func(w http.ResponseWriter, body []byte) {
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+		h.exec = func(w http.ResponseWriter, body []byte) {
+			if err := json.Unmarshal(body, &execReq); err != nil {
+				t.Fatalf("exec body: %v", err)
+			}
+			probe := `{"uid":1000,"gid":1000,"interfaces":["lo"],"egress_test":false,"host_files":[]}`
+			_, _ = w.Write([]byte(`{"exit_code":0,"stdout_b64":"` +
+				base64.StdEncoding.EncodeToString([]byte(probe)) + `"}`))
+		}
+	})
+	store, err := NewSnapshotStore(t.TempDir(), DefaultArchiveLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := NewKCIProvider(kciTestConfig(f.URL()), store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst, err := p.Create(context.Background(), SandboxSpec{SessionID: "s1", Template: "default"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	for _, req := range f.requests() {
+		if req.method != http.MethodPut {
+			continue
+		}
+		u, err := url.Parse(req.uri)
+		if err != nil {
+			t.Fatal(err)
+		}
+		uploadedPath = u.Query().Get("path")
+		uploadedScript = string(req.body)
+	}
+	if uploadedPath != ".sbx-probe" {
+		t.Fatalf("probe upload path = %q, want .sbx-probe", uploadedPath)
+	}
+	for _, field := range []string{"uid", "gid", "interfaces", "egress_test", "host_files"} {
+		if !strings.Contains(uploadedScript, field) {
+			t.Fatalf("probe script missing %s", field)
+		}
+	}
+	obs, err := inst.ObservePolicy(context.Background())
+	if err != nil {
+		t.Fatalf("ObservePolicy: %v", err)
+	}
+	if len(obs.Violations) != 0 {
+		t.Fatalf("ObservePolicy violations = %v", obs.Violations)
+	}
+	if obs.UID != 1000 || obs.GID != 1000 {
+		t.Fatalf("ObservePolicy uid/gid = %d:%d, want 1000:1000", obs.UID, obs.GID)
+	}
+	if len(execReq.Argv) != 2 || execReq.Argv[0] != "sh" || execReq.Argv[1] != "/home/user/.sbx-probe" {
+		t.Fatalf("probe argv = %v", execReq.Argv)
+	}
+	if execReq.Env["HOME"] != "/home/user" {
+		t.Fatalf("probe HOME = %q, want /home/user", execReq.Env["HOME"])
+	}
+}
+
+func TestKCIProviderUsesCustomProbePath(t *testing.T) {
+	f := newKCIFake(t)
+	var uploadedPath string
+	var execReq kciExecReq
+	f.setHooks(func(h *kciFakeHooks) {
+		h.exec = func(w http.ResponseWriter, body []byte) {
+			_ = json.Unmarshal(body, &execReq)
+			probe := `{"uid":1200,"gid":1200,"interfaces":[],"egress_test":false,"host_files":[]}`
+			_, _ = w.Write([]byte(`{"stdout_b64":"` +
+				base64.StdEncoding.EncodeToString([]byte(probe)) + `"}`))
+		}
+	})
+	store, err := NewSnapshotStore(t.TempDir(), DefaultArchiveLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := kciTestConfig(f.URL())
+	cfg.SandboxUID = 1200
+	cfg.SandboxHome = "/workspace"
+	cfg.ProbePath = "/workspace/tools/probe.sh"
+	p, err := NewKCIProvider(cfg, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst, err := p.Create(context.Background(), SandboxSpec{SessionID: "s1", Template: "default"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, req := range f.requests() {
+		if req.method == http.MethodPut {
+			u, _ := url.Parse(req.uri)
+			uploadedPath = u.Query().Get("path")
+		}
+	}
+	if uploadedPath != "tools/probe.sh" {
+		t.Fatalf("custom probe upload path = %q", uploadedPath)
+	}
+	if _, err := inst.ObservePolicy(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(execReq.Argv) != 2 || execReq.Argv[1] != cfg.ProbePath {
+		t.Fatalf("custom probe argv = %v", execReq.Argv)
+	}
+}
+
+func TestKCIProviderProbeInjectionFailureDestroysInstance(t *testing.T) {
+	f := newKCIFake(t)
+	f.setHooks(func(h *kciFakeHooks) {
+		h.write = func(w http.ResponseWriter, _ []byte) {
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	})
+	store, err := NewSnapshotStore(t.TempDir(), DefaultArchiveLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := NewKCIProvider(kciTestConfig(f.URL()), store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst, err := p.Create(context.Background(), SandboxSpec{SessionID: "s1", Template: "default"})
+	if !errors.Is(err, ErrIsolationSetup) || inst != nil {
+		t.Fatalf("Create = (%v, %v), want nil ErrIsolationSetup", inst, err)
+	}
+	var deletes int
+	for _, req := range f.requests() {
+		if req.method == http.MethodDelete {
+			deletes++
+		}
+	}
+	if deletes != 1 {
+		t.Fatalf("DELETE count = %d, want 1", deletes)
 	}
 }

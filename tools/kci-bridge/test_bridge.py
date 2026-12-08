@@ -1,0 +1,210 @@
+import base64
+import importlib.util
+import io
+import os
+import sys
+import tarfile
+import types
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+
+class FakeFiles:
+    def __init__(self):
+        self.data = {}
+
+    def read(self, path, format="text"):
+        value = self.data[path]
+        return value if format == "bytes" else value.decode()
+
+    def write(self, path, data):
+        self.data[path] = data.encode() if isinstance(data, str) else bytes(data)
+
+
+class FakeCommands:
+    def __init__(self, box):
+        self.box = box
+        self.calls = []
+
+    def run(self, command, envs=None, timeout=None):
+        self.calls.append((command, envs, timeout))
+        if self.box.command_error is not None:
+            raise self.box.command_error
+        if command.startswith("find "):
+            return SimpleNamespace(stdout=self.box.find_output, stderr="", exit_code=0)
+        return SimpleNamespace(
+            stdout=self.box.stdout,
+            stderr=self.box.stderr,
+            exit_code=self.box.exit_code,
+        )
+
+
+class FakeSandbox:
+    created = []
+
+    def __init__(self, sandbox_id="sbx-1"):
+        self.sandbox_id = sandbox_id
+        self.files = FakeFiles()
+        self.commands = FakeCommands(self)
+        self.find_output = ""
+        self.stdout = ""
+        self.stderr = ""
+        self.exit_code = 0
+        self.command_error = None
+        self.kill_error = None
+        self.killed = False
+
+    @classmethod
+    def create(cls, template, **kwargs):
+        cls.created.append((template, kwargs))
+        return cls()
+
+    def kill(self):
+        if self.kill_error is not None:
+            raise self.kill_error
+        self.killed = True
+
+
+fake_e2b = types.ModuleType("e2b")
+fake_e2b.Sandbox = FakeSandbox
+sys.modules["e2b"] = fake_e2b
+os.environ.update(
+    BRIDGE_TOKEN="bridge-test-token",
+    KCI_TEMPLATE_ID="template-test",
+    KCI_API_KEY="kci-test-key",
+)
+spec = importlib.util.spec_from_file_location(
+    "kci_bridge", Path(__file__).with_name("bridge.py")
+)
+bridge = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bridge)
+
+
+class BridgeTest(unittest.TestCase):
+    def setUp(self):
+        bridge._sandboxes.clear()
+        FakeSandbox.created.clear()
+        self.client = bridge.app.test_client()
+        self.auth = {"Authorization": "Bearer bridge-test-token"}
+
+    def register(self, box=None):
+        box = box or FakeSandbox()
+        bridge._sandboxes[box.sandbox_id] = box
+        return box
+
+    def test_health_auth_and_create(self):
+        self.assertEqual(self.client.get("/healthz").status_code, 200)
+        self.assertEqual(self.client.post("/v1/sandboxes", json={}).status_code, 401)
+        response = self.client.post(
+            "/v1/sandboxes",
+            headers=self.auth,
+            json={
+                "template": "template-test",
+                "session_id": "session-1",
+                "ttl_seconds": 90,
+                "network_mode": "denied",
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json(), {"id": "sbx-1"})
+        template, kwargs = FakeSandbox.created[0]
+        self.assertEqual(template, "template-test")
+        self.assertEqual(kwargs["timeout"], 90)
+        self.assertEqual(kwargs["api_key"], "kci-test-key")
+
+    def test_create_rejects_wrong_template_and_network(self):
+        for body in (
+            {"template": "other", "network_mode": "denied"},
+            {"template": "template-test", "network_mode": "allowed"},
+        ):
+            response = self.client.post("/v1/sandboxes", headers=self.auth, json=body)
+            self.assertEqual(response.status_code, 400)
+        self.assertEqual(FakeSandbox.created, [])
+
+    def test_exec_preserves_argv_and_caps_output(self):
+        box = self.register()
+        box.stdout = "abcdef"
+        box.stderr = "xy"
+        response = self.client.post(
+            "/v1/sandboxes/sbx-1/exec",
+            headers=self.auth,
+            json={
+                "argv": ["printf", "a b"],
+                "budget_seconds": 30,
+                "output_cap_bytes": 5,
+                "env": {"HOME": "/home/user"},
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+        self.assertEqual(base64.b64decode(payload["stdout_b64"]), b"abcde")
+        self.assertEqual(base64.b64decode(payload["stderr_b64"]), b"")
+        self.assertTrue(payload["truncated"])
+        self.assertEqual(
+            box.commands.calls,
+            [("'printf' 'a b'", {"HOME": "/home/user"}, 30)],
+        )
+
+    def test_exec_error_does_not_leak_secrets(self):
+        box = self.register()
+        box.command_error = RuntimeError("kci-test-key bridge-test-token")
+        response = self.client.post(
+            "/v1/sandboxes/sbx-1/exec", headers=self.auth, json={"argv": ["true"]}
+        )
+        self.assertEqual(response.status_code, 502)
+        body = response.get_data(as_text=True)
+        self.assertNotIn("kci-test-key", body)
+        self.assertNotIn("bridge-test-token", body)
+
+    def test_file_round_trip_is_binary_and_confined_to_home(self):
+        box = self.register()
+        payload = b"\x00\xffpayload"
+        response = self.client.put(
+            "/v1/sandboxes/sbx-1/file?path=dir/a.bin",
+            headers=self.auth,
+            data=payload,
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(box.files.data["/home/user/dir/a.bin"], payload)
+        response = self.client.get(
+            "/v1/sandboxes/sbx-1/file?path=dir/a.bin", headers=self.auth
+        )
+        self.assertEqual(response.data, payload)
+        response = self.client.get(
+            "/v1/sandboxes/sbx-1/file?path=../etc/passwd", headers=self.auth
+        )
+        self.assertEqual(response.status_code, 400)
+
+    def test_export_returns_workspace_tar_without_probe(self):
+        box = self.register()
+        box.find_output = ".sbx-probe\0dir/a.bin\0"
+        box.files.data = {
+            "/home/user/.sbx-probe": b"probe",
+            "/home/user/dir/a.bin": b"payload",
+        }
+        response = self.client.post("/v1/sandboxes/sbx-1/export", headers=self.auth)
+        self.assertEqual(response.status_code, 200)
+        with tarfile.open(fileobj=io.BytesIO(response.data), mode="r:") as archive:
+            self.assertEqual(archive.getnames(), ["dir/a.bin"])
+            self.assertEqual(archive.extractfile("dir/a.bin").read(), b"payload")
+
+    def test_delete_contract(self):
+        response = self.client.delete("/v1/sandboxes/missing", headers=self.auth)
+        self.assertEqual(response.status_code, 404)
+        box = self.register()
+        response = self.client.delete("/v1/sandboxes/sbx-1", headers=self.auth)
+        self.assertEqual(response.status_code, 204)
+        self.assertTrue(box.killed)
+        self.assertNotIn("sbx-1", bridge._sandboxes)
+
+    def test_failed_delete_keeps_instance_registered(self):
+        box = self.register()
+        box.kill_error = RuntimeError("kill failed")
+        response = self.client.delete("/v1/sandboxes/sbx-1", headers=self.auth)
+        self.assertEqual(response.status_code, 502)
+        self.assertIn("sbx-1", bridge._sandboxes)
+
+
+if __name__ == "__main__":
+    unittest.main()
