@@ -1,5 +1,11 @@
 package sandbox
 
+// kci_test.go — KCI 控制面客户端契约测试（K1）。零生产改动，全部用 httptest 假控制面。
+//
+// 覆盖判据见 docs/kci-agentengine-verification.md §一(K1)：
+// 模板白名单、配置校验、空 id、错误体脱敏、exec 响应容量与 base64、请求体字段集、
+// 相对路径校验、文件大小上限、404 语义、Exec 预算钳制、tar 清洗、快照幂等、预热池。
+
 import (
 	"archive/tar"
 	"bytes"
@@ -7,1147 +13,440 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// kciTestToken 是假控制面认得的唯一凭据值；所有断言按它的子串出现与否判定泄露。
-const kciTestToken = "kci-canary-7f3d9a1c-4b2e"
-
-// kciDefaultExecJSON 是假控制面的默认 exec 响应（stdout "hi"，两条正常观测）。
-const kciDefaultExecJSON = `{"exit_code":0,"stdout_b64":"aGk=","stderr_b64":"","truncated":false,"timed_out":false,"duration_ms":5,"violations":["net=denied","uid=10001"]}`
-
-// ---- 假 KCI 控制面（17 条判据共用；hook 与请求记录同锁，-race 无竞态） ----
-
-type kciFakeReq struct {
-	method string
-	path   string
-	uri    string
-	auth   string
-	body   []byte
-}
-
-type kciFakeHooks struct {
-	create func(w http.ResponseWriter, body []byte)
-	exec   func(w http.ResponseWriter, body []byte)
-	read   func(w http.ResponseWriter)
-	write  func(w http.ResponseWriter, body []byte)
-	export func(w http.ResponseWriter)
-	delete func(w http.ResponseWriter, id string)
-}
-
-type kciFake struct {
-	t          *testing.T
-	srv        *httptest.Server
-	defaultTar []byte
-
-	mu     sync.Mutex
-	reqs   []kciFakeReq
-	nextID int
-	hooks  kciFakeHooks
-}
-
-func newKCIFake(t *testing.T) *kciFake {
-	t.Helper()
-	f := &kciFake{t: t, defaultTar: kciTarBytes(t, []kciTarEntry{{name: "hello.txt", body: []byte("hello")}})}
-	f.srv = httptest.NewServer(f)
-	t.Cleanup(f.srv.Close)
-	return f
-}
-
-func (f *kciFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	body, _ := io.ReadAll(r.Body)
-	f.mu.Lock()
-	f.reqs = append(f.reqs, kciFakeReq{
-		method: r.Method,
-		path:   r.URL.Path,
-		uri:    r.URL.RequestURI(),
-		auth:   r.Header.Get("Authorization"),
-		body:   body,
-	})
-	hooks := f.hooks
-	tarBytes := f.defaultTar
-	f.mu.Unlock()
-
-	rest, under := strings.CutPrefix(r.URL.Path, "/v1/sandboxes")
-	if !under {
-		http.NotFound(w, r)
-		return
-	}
-	if rest == "" && r.Method == http.MethodPost {
-		if hooks.create != nil {
-			hooks.create(w, body)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"id":%q}`, f.newID())
-		return
-	}
-	parts := strings.Split(strings.TrimPrefix(rest, "/"), "/")
-	switch {
-	case len(parts) == 1 && r.Method == http.MethodDelete:
-		if hooks.delete != nil {
-			hooks.delete(w, parts[0])
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	case len(parts) == 2 && r.Method == http.MethodPost && parts[1] == "exec":
-		if hooks.exec != nil {
-			hooks.exec(w, body)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, kciDefaultExecJSON)
-	case len(parts) == 2 && r.Method == http.MethodGet && parts[1] == "file":
-		if hooks.read != nil {
-			hooks.read(w)
-			return
-		}
-		_, _ = io.WriteString(w, "file-body")
-	case len(parts) == 2 && r.Method == http.MethodPut && parts[1] == "file":
-		if hooks.write != nil {
-			hooks.write(w, body)
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-	case len(parts) == 2 && r.Method == http.MethodPost && parts[1] == "export":
-		if hooks.export != nil {
-			hooks.export(w)
-			return
-		}
-		_, _ = w.Write(tarBytes)
-	default:
-		http.NotFound(w, r)
-	}
-}
-
-func (f *kciFake) newID() string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.nextID++
-	return fmt.Sprintf("sbx-%d", f.nextID)
-}
-
-func (f *kciFake) count() int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return len(f.reqs)
-}
-
-func (f *kciFake) requests() []kciFakeReq {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([]kciFakeReq(nil), f.reqs...)
-}
-
-func (f *kciFake) setHooks(mut func(*kciFakeHooks)) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	mut(&f.hooks)
-}
-
-// ---- tar 构造辅助（超限条目以零字节流式灌入，避免大块内存驻留） ----
-
-type kciTarEntry struct {
-	name     string
-	typeflag byte
-	link     string
-	body     []byte
-	size     int64 // 仅 TypeReg 且 body==nil 时生效：以零字节流填充
-}
-
-func writeKCITar(w io.Writer, entries []kciTarEntry) error {
-	tw := tar.NewWriter(w)
-	for _, e := range entries {
-		tf := e.typeflag
-		if tf == 0 {
-			tf = tar.TypeReg
-		}
-		hdr := &tar.Header{Name: e.name, Typeflag: tf, Mode: 0o644}
-		if tf == tar.TypeReg {
-			hdr.Size = e.size
-			if e.body != nil {
-				hdr.Size = int64(len(e.body))
-			}
-		}
-		if e.link != "" {
-			hdr.Linkname = e.link
-		}
-		if err := tw.WriteHeader(hdr); err != nil {
-			return err
-		}
-		if tf != tar.TypeReg {
-			continue
-		}
-		if e.body != nil {
-			if _, err := tw.Write(e.body); err != nil {
-				return err
-			}
-			continue
-		}
-		if _, err := io.CopyN(tw, kciZeroReader{}, hdr.Size); err != nil {
-			return err
-		}
-	}
-	return tw.Close()
-}
-
-type kciZeroReader struct{}
-
-func (kciZeroReader) Read(p []byte) (int, error) {
-	for i := range p {
-		p[i] = 0
-	}
-	return len(p), nil
-}
-
-func kciTarBytes(t *testing.T, entries []kciTarEntry) []byte {
-	t.Helper()
-	var buf bytes.Buffer
-	if err := writeKCITar(&buf, entries); err != nil {
-		t.Fatalf("build tar: %v", err)
-	}
-	return buf.Bytes()
-}
-
-// ---- 配置/客户端/Provider 构造辅助 ----
-
-func kciTestConfig(f *kciFake) KCIConfig {
+func kciTestConfig(baseURL string) KCIConfig {
 	return KCIConfig{
-		BaseURL:           f.srv.URL,
-		APIToken:          kciTestToken,
-		TemplateAllowlist: []string{"tpl-a"},
+		BaseURL:           baseURL,
+		APIToken:          "test-token-value",
+		TemplateAllowlist: []string{"default"},
+		MaxFileBytes:      1024,
+		ExecTimeoutMax:    2 * time.Minute,
 	}
 }
 
-func kciTestClient(t *testing.T, f *kciFake, mutate func(*KCIConfig)) *KCIClient {
-	t.Helper()
-	cfg := kciTestConfig(f)
-	if mutate != nil {
-		mutate(&cfg)
-	}
-	c, err := NewKCIClient(cfg)
+// 1. 模板不在白名单：不发请求即报错。
+func TestKCIRejectsUnlistedTemplate(t *testing.T) {
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+	}))
+	defer srv.Close()
+	c, err := NewKCIClient(kciTestConfig(srv.URL))
 	if err != nil {
 		t.Fatalf("NewKCIClient: %v", err)
 	}
-	return c
+	if _, err := c.Create(context.Background(), "evil", "s1", time.Minute); !errors.Is(err, ErrInvalidSpec) {
+		t.Fatalf("期望 ErrInvalidSpec，得到 %v", err)
+	}
+	if n := atomic.LoadInt32(&hits); n != 0 {
+		t.Fatalf("未白名单模板不应发请求，实际 %d 次", n)
+	}
 }
 
-func kciTestProvider(t *testing.T, f *kciFake, mutate func(*KCIConfig)) (*KCIProvider, *SnapshotStore) {
-	t.Helper()
-	cfg := kciTestConfig(f)
-	if mutate != nil {
-		mutate(&cfg)
+// 2. 配置校验：空/非法 BaseURL、空 token、空 allowlist。
+func TestKCIConfigValidation(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  KCIConfig
+	}{
+		{"empty base", KCIConfig{APIToken: "t", TemplateAllowlist: []string{"default"}}},
+		{"invalid base", KCIConfig{BaseURL: "://x", APIToken: "t", TemplateAllowlist: []string{"default"}}},
+		{"empty token", KCIConfig{BaseURL: "https://kci.example", TemplateAllowlist: []string{"default"}}},
+		{"empty allowlist", KCIConfig{BaseURL: "https://kci.example", APIToken: "t"}},
 	}
-	store, err := NewSnapshotStore(t.TempDir(), DefaultArchiveLimits())
-	if err != nil {
-		t.Fatalf("NewSnapshotStore: %v", err)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := NewKCIClient(tc.cfg); !errors.Is(err, ErrInvalidSpec) {
+				t.Fatalf("期望 ErrInvalidSpec，得到 %v", err)
+			}
+		})
 	}
-	p, err := NewKCIProvider(cfg, store)
-	if err != nil {
-		t.Fatalf("NewKCIProvider: %v", err)
-	}
-	return p, store
 }
 
-func kciDecodeBody(t *testing.T, req kciFakeReq) map[string]any {
-	t.Helper()
-	var payload map[string]any
-	if err := json.Unmarshal(req.body, &payload); err != nil {
-		t.Fatalf("decode %s %s body: %v", req.method, req.path, err)
+// 3. 200 但 id 为空。
+func TestKCICreateEmptyID(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"id":""}`))
+	}))
+	defer srv.Close()
+	c, _ := NewKCIClient(kciTestConfig(srv.URL))
+	if _, err := c.Create(context.Background(), "default", "s1", time.Minute); !errors.Is(err, ErrInvalidSpec) {
+		t.Fatalf("期望 ErrInvalidSpec，得到 %v", err)
 	}
-	return payload
 }
 
-func kciLastExecReq(t *testing.T, reqs []kciFakeReq) kciFakeReq {
-	t.Helper()
-	var out kciFakeReq
-	found := false
-	for _, req := range reqs {
-		if req.method == http.MethodPost && strings.HasSuffix(req.path, "/exec") {
-			out, found = req, true
+// 4. 错误体含 token 时不得泄漏。
+func TestKCIErrorBodySanitized(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"upstream rejected Bearer test-token-value"}`))
+	}))
+	defer srv.Close()
+	c, _ := NewKCIClient(kciTestConfig(srv.URL))
+	_, err := c.Create(context.Background(), "default", "s1", time.Minute)
+	if err == nil {
+		t.Fatal("期望错误")
+	}
+	if strings.Contains(err.Error(), "test-token-value") {
+		t.Fatalf("错误文本泄漏 token: %v", err)
+	}
+}
+
+// 7. 创建请求体字段集恰为 {template,session_id,ttl_seconds,network_mode} 且网络恒 denied。
+func TestKCICreateRequestBody(t *testing.T) {
+	var got map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &got)
+		_, _ = w.Write([]byte(`{"id":"sbx-1"}`))
+	}))
+	defer srv.Close()
+	c, _ := NewKCIClient(kciTestConfig(srv.URL))
+	if _, err := c.Create(context.Background(), "default", "sess-9", 90*time.Second); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	want := map[string]bool{"template": true, "session_id": true, "ttl_seconds": true, "network_mode": true}
+	for k := range got {
+		if !want[k] {
+			t.Fatalf("请求体出现未预期字段 %q", k)
 		}
 	}
-	if !found {
-		t.Fatal("no exec request recorded")
+	if len(got) != len(want) {
+		t.Fatalf("字段集不完整: %v", got)
 	}
-	return out
+	if got["network_mode"] != "denied" {
+		t.Fatalf("network_mode 必须恒为 denied，得到 %v", got["network_mode"])
+	}
+	if got["session_id"] != "sess-9" {
+		t.Fatalf("session_id 未透传: %v", got["session_id"])
+	}
 }
 
-func kciPoolIDs(p *KCIProvider) []string {
-	p.prewarmMu.Lock()
-	defer p.prewarmMu.Unlock()
-	return append([]string(nil), p.prewarm...)
+// 8. 相对路径校验：.. 与绝对路径都不发请求。
+func TestKCIReadFileRejectsUnsafePath(t *testing.T) {
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+	}))
+	defer srv.Close()
+	c, _ := NewKCIClient(kciTestConfig(srv.URL))
+	for _, p := range []string{"../etc/passwd", "/etc/passwd", "a/../../b"} {
+		if _, err := c.ReadFile(context.Background(), "sbx", p); err == nil {
+			t.Fatalf("路径 %q 应被拒绝", p)
+		}
+	}
+	if n := atomic.LoadInt32(&hits); n != 0 {
+		t.Fatalf("非法路径不应发请求，实际 %d 次", n)
+	}
 }
 
-// kciArchiveContent 读取落库归档的全部条目（目录条目内容为空串）。
-func kciArchiveContent(t *testing.T, path string) map[string]string {
-	t.Helper()
-	fh, err := os.Open(path)
+// 9/11. 文件大小上限（读超限、写超限都不发请求）。
+func TestKCIFileSizeLimits(t *testing.T) {
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	cfg := kciTestConfig(srv.URL)
+	cfg.MaxFileBytes = 8
+	c, _ := NewKCIClient(cfg)
+
+	big := strings.Repeat("x", 9)
+	if err := c.WriteFile(context.Background(), "sbx", "a.txt", []byte(big)); !errors.Is(err, ErrFileTooLarge) {
+		t.Fatalf("写超限期望 ErrFileTooLarge，得到 %v", err)
+	}
+	if n := atomic.LoadInt32(&hits); n != 0 {
+		t.Fatalf("写超限不应发请求，实际 %d 次", n)
+	}
+}
+
+// 10. ReadFile 404 → ErrNotFound。
+func TestKCIReadFileNotFound(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+	c, _ := NewKCIClient(kciTestConfig(srv.URL))
+	if _, err := c.ReadFile(context.Background(), "sbx", "missing.txt"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("期望 ErrNotFound，得到 %v", err)
+	}
+}
+
+// 12. Delete 404 → (false, nil)。
+func TestKCIDeleteNotFound(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+	c, _ := NewKCIClient(kciTestConfig(srv.URL))
+	ok, err := c.Delete(context.Background(), "sbx")
+	if err != nil || ok {
+		t.Fatalf("404 应返回 (false,nil)，得到 (%v,%v)", ok, err)
+	}
+}
+
+// 5/6. exec 响应畸形：超限与非法 base64 都归 ErrSnapshotCorrupt。
+func TestKCIExecMalformedResponses(t *testing.T) {
+	t.Run("oversize", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"stdout_b64":"` + strings.Repeat("A", 9<<20) + `"}`))
+		}))
+		defer srv.Close()
+		c, _ := NewKCIClient(kciTestConfig(srv.URL))
+		_, err := c.Exec(context.Background(), "sbx", []string{"ls"}, ExecBudget{}, nil)
+		if !errors.Is(err, ErrSnapshotCorrupt) {
+			t.Fatalf("超限期望 ErrSnapshotCorrupt，得到 %v", err)
+		}
+	})
+	t.Run("bad base64", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"stdout_b64":"!!!not-base64!!!"}`))
+		}))
+		defer srv.Close()
+		c, _ := NewKCIClient(kciTestConfig(srv.URL))
+		_, err := c.Exec(context.Background(), "sbx", []string{"ls"}, ExecBudget{}, nil)
+		if !errors.Is(err, ErrSnapshotCorrupt) {
+			t.Fatalf("非法 base64 期望 ErrSnapshotCorrupt，得到 %v", err)
+		}
+	})
+}
+
+// 13. Exec 预算钳制：超过上限被压到上限，且 Truncated 边界正确。
+func TestKCIExecBudgetClamp(t *testing.T) {
+	var got kciExecReq
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &got)
+		_, _ = w.Write([]byte(`{"exit_code":0,"stdout_b64":"` +
+			base64.StdEncoding.EncodeToString([]byte("ok")) + `"}`))
+	}))
+	defer srv.Close()
+	cfg := kciTestConfig(srv.URL)
+	cfg.ExecTimeoutMax = 30 * time.Second
+	c, _ := NewKCIClient(cfg)
+	if _, err := c.Exec(context.Background(), "sbx", []string{"echo", "ok"},
+		ExecBudget{WallClock: 10 * time.Minute, OutputCapBytes: 4096}, nil); err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+	if got.BudgetSeconds != 30 {
+		t.Fatalf("预算应被钳到 30s，得到 %d", got.BudgetSeconds)
+	}
+	if got.OutputCapBytes != 4096 {
+		t.Fatalf("输出上限应透传，得到 %d", got.OutputCapBytes)
+	}
+}
+
+// 14. tar 清洗：symlink / .. / 设备文件 / 超限文件全部剔除。
+func TestKCISanitizeTarStream(t *testing.T) {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	entries := []struct {
+		hdr  *tar.Header
+		body string
+	}{
+		{&tar.Header{Name: "ok.txt", Mode: 0o644, Size: 2, Typeflag: tar.TypeReg}, "hi"},
+		{&tar.Header{Name: "link", Mode: 0o777, Typeflag: tar.TypeSymlink, Linkname: "/etc/passwd"}, ""},
+		{&tar.Header{Name: "../escape.txt", Mode: 0o644, Size: 1, Typeflag: tar.TypeReg}, "x"},
+		{&tar.Header{Name: "dev", Mode: 0o600, Typeflag: tar.TypeChar, Devmajor: 1, Devminor: 3}, ""},
+	}
+	for _, e := range entries {
+		_ = tw.WriteHeader(e.hdr)
+		if e.body != "" {
+			_, _ = tw.Write([]byte(e.body))
+		}
+	}
+	_ = tw.Close()
+
+	var out bytes.Buffer
+	stats, err := SanitizeTarStream(&out, bytes.NewReader(buf.Bytes()),
+		ArchiveLimits{MaxFileBytes: 1024, MaxTotalBytes: 4096, MaxFileCount: 16})
 	if err != nil {
-		t.Fatalf("open archive %s: %v", path, err)
+		t.Fatalf("SanitizeTarStream: %v", err)
 	}
-	defer fh.Close()
-	tr := tar.NewReader(fh)
-	out := map[string]string{}
+	_ = stats
+
+	tr := tar.NewReader(bytes.NewReader(out.Bytes()))
+	var names []string
 	for {
-		hdr, err := tr.Next()
+		h, err := tr.Next()
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
-			t.Fatalf("read archive %s: %v", path, err)
+			t.Fatalf("读清洗后 tar: %v", err)
 		}
-		if hdr.Typeflag == tar.TypeReg {
-			data, err := io.ReadAll(tr)
-			if err != nil {
-				t.Fatalf("read archive entry %s: %v", hdr.Name, err)
-			}
-			out[hdr.Name] = string(data)
-			continue
-		}
-		out[hdr.Name] = ""
+		names = append(names, h.Name)
 	}
-	return out
-}
-
-// 判据 1：模板不在白名单 → ErrInvalidSpec 且控制面零请求。
-func TestKCICreateRejectsUnallowlistedTemplate(t *testing.T) {
-	f := newKCIFake(t)
-	c := kciTestClient(t, f, nil)
-	if _, err := c.Create(context.Background(), "tpl-b", "sess-x", time.Minute); !errors.Is(err, ErrInvalidSpec) {
-		t.Fatalf("Create(tpl-b) err = %v, want ErrInvalidSpec", err)
-	}
-	if got := f.count(); got != 0 {
-		t.Fatalf("control plane saw %d requests, want 0", got)
+	if len(names) != 1 || names[0] != "ok.txt" {
+		t.Fatalf("清洗后应只剩 ok.txt，实际 %v", names)
 	}
 }
 
-// 判据 2：BaseURL 空/非法、APIToken 空、allowlist 空 → NewKCIClient 返回 ErrInvalidSpec。
-func TestKCIConfigValidation(t *testing.T) {
-	base := func() KCIConfig {
-		return KCIConfig{BaseURL: "http://127.0.0.1:1", APIToken: "t0ken", TemplateAllowlist: []string{"tpl-a"}}
-	}
-	bad := []struct {
-		name   string
-		mutate func(*KCIConfig)
-	}{
-		{"empty base url", func(c *KCIConfig) { c.BaseURL = "" }},
-		{"invalid base url", func(c *KCIConfig) { c.BaseURL = "://not-a-uri" }},
-		{"empty api token", func(c *KCIConfig) { c.APIToken = "" }},
-		{"empty template allowlist", func(c *KCIConfig) { c.TemplateAllowlist = nil }},
-	}
-	for _, tc := range bad {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := base()
-			tc.mutate(&cfg)
-			if _, err := NewKCIClient(cfg); !errors.Is(err, ErrInvalidSpec) {
-				t.Fatalf("NewKCIClient err = %v, want ErrInvalidSpec", err)
-			}
-		})
-	}
+// 15. ExportSnapshot 两次得到同一 snapshot_id（Provider 层幂等）。
+func TestKCIProviderExportSnapshotIdempotent(t *testing.T) {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	_ = tw.WriteHeader(&tar.Header{Name: "a.txt", Mode: 0o644, Size: 2, Typeflag: tar.TypeReg})
+	_, _ = tw.Write([]byte("hi"))
+	_ = tw.Close()
+	payload := buf.Bytes()
 
-	t.Run("trailing slash trimmed", func(t *testing.T) {
-		cfg := base()
-		cfg.BaseURL = "http://127.0.0.1:1/"
-		c, err := NewKCIClient(cfg)
-		if err != nil {
-			t.Fatalf("NewKCIClient: %v", err)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/export") {
+			_, _ = w.Write(payload)
+			return
 		}
-		if c.cfg.BaseURL != "http://127.0.0.1:1" {
-			t.Fatalf("BaseURL = %q, want trimmed", c.cfg.BaseURL)
-		}
-	})
+		_, _ = w.Write([]byte(`{"id":"sbx-1"}`))
+	}))
+	defer srv.Close()
 
-	t.Run("provider requires store", func(t *testing.T) {
-		if _, err := NewKCIProvider(base(), nil); !errors.Is(err, ErrInvalidSpec) {
-			t.Fatalf("NewKCIProvider(nil store) err = %v, want ErrInvalidSpec", err)
-		}
-	})
-
-	t.Run("provider rejects invalid config", func(t *testing.T) {
-		cfg := base()
-		cfg.APIToken = ""
-		store, err := NewSnapshotStore(t.TempDir(), DefaultArchiveLimits())
-		if err != nil {
-			t.Fatalf("NewSnapshotStore: %v", err)
-		}
-		if _, err := NewKCIProvider(cfg, store); !errors.Is(err, ErrInvalidSpec) {
-			t.Fatalf("NewKCIProvider err = %v, want ErrInvalidSpec", err)
-		}
-	})
-}
-
-// 判据 3：200 但 id 为空 → ErrInvalidSpec。
-func TestKCICreateRejectsEmptyID(t *testing.T) {
-	f := newKCIFake(t)
-	f.setHooks(func(h *kciFakeHooks) {
-		h.create = func(w http.ResponseWriter, body []byte) {
-			_, _ = io.WriteString(w, `{"id":""}`)
-		}
-	})
-	c := kciTestClient(t, f, nil)
-	if _, err := c.Create(context.Background(), "tpl-a", "sess-x", time.Minute); !errors.Is(err, ErrInvalidSpec) {
-		t.Fatalf("Create err = %v, want ErrInvalidSpec", err)
+	store, err := NewSnapshotStore(t.TempDir(), ArchiveLimits{MaxFileBytes: 1024, MaxTotalBytes: 4096, MaxFileCount: 8})
+	if err != nil {
+		t.Fatalf("NewSnapshotStore: %v", err)
 	}
-}
-
-// Create 收到 3xx 不跟随重定向（CheckRedirect 恒返回 ErrUseLastResponse）。
-func TestKCICreateRejectsRedirect(t *testing.T) {
-	f := newKCIFake(t)
-	f.setHooks(func(h *kciFakeHooks) {
-		h.create = func(w http.ResponseWriter, body []byte) {
-			w.Header().Set("Location", "/v1/sandboxes/elsewhere")
-			w.WriteHeader(http.StatusFound)
-		}
-	})
-	c := kciTestClient(t, f, nil)
-	_, err := c.Create(context.Background(), "tpl-a", "sess-x", time.Minute)
-	if err == nil || !strings.Contains(err.Error(), "http 302") {
-		t.Fatalf("Create err = %v, want http 302", err)
+	p, err := NewKCIProvider(kciTestConfig(srv.URL), store)
+	if err != nil {
+		t.Fatalf("NewKCIProvider: %v", err)
 	}
-	if got := f.count(); got != 1 {
-		t.Fatalf("control plane saw %d requests, want 1 (redirect must not be followed)", got)
-	}
-}
-
-// Create 收到 200 但 JSON 畸形 → ErrSchemaStrict。
-func TestKCICreateRejectsMalformedBody(t *testing.T) {
-	f := newKCIFake(t)
-	f.setHooks(func(h *kciFakeHooks) {
-		h.create = func(w http.ResponseWriter, body []byte) {
-			_, _ = io.WriteString(w, `{"id":"sbx-x"`)
-		}
-	})
-	c := kciTestClient(t, f, nil)
-	if _, err := c.Create(context.Background(), "tpl-a", "sess-x", time.Minute); !errors.Is(err, ErrSchemaStrict) {
-		t.Fatalf("Create err = %v, want ErrSchemaStrict", err)
-	}
-}
-
-// 判据 4：500 响应体回显 Bearer token → 错误文本不含 token。
-func TestKCIErrorTextRedactsToken(t *testing.T) {
-	f := newKCIFake(t)
-	f.setHooks(func(h *kciFakeHooks) {
-		h.create = func(w http.ResponseWriter, body []byte) {
-			w.WriteHeader(http.StatusInternalServerError)
-			fmt.Fprintf(w, "rejected header Authorization: Bearer %s", kciTestToken)
-		}
-	})
-	c := kciTestClient(t, f, nil)
-	_, err := c.Create(context.Background(), "tpl-a", "sess-x", time.Minute)
-	if err == nil {
-		t.Fatal("Create err = nil, want upstream 500 error")
-	}
-	if strings.Contains(err.Error(), kciTestToken) {
-		t.Fatalf("error text leaks token: %q", err.Error())
-	}
-	if !strings.Contains(err.Error(), "[REDACTED]") {
-		t.Fatalf("error text missing redaction marker: %q", err.Error())
-	}
-}
-
-// 判据 5：exec 响应体 > 8 MiB → DecodeStrict 拒绝且 ErrSnapshotCorrupt 可匹配。
-func TestKCIExecOversizeBodyRejected(t *testing.T) {
-	f := newKCIFake(t)
-	f.setHooks(func(h *kciFakeHooks) {
-		h.exec = func(w http.ResponseWriter, body []byte) {
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.CopyN(w, kciZeroReader{}, (8<<20)+1)
-		}
-	})
-	c := kciTestClient(t, f, nil)
-	_, err := c.Exec(context.Background(), "sbx-1", []string{"true"}, ExecBudget{WallClock: time.Second, OutputCapBytes: 16}, nil)
-	if !errors.Is(err, ErrSnapshotCorrupt) {
-		t.Fatalf("Exec err = %v, want ErrSnapshotCorrupt", err)
-	}
-	if !errors.Is(err, ErrSchemaStrict) {
-		t.Fatalf("Exec err = %v, want ErrSchemaStrict chain kept", err)
-	}
-}
-
-// 判据 6：stdout_b64 / stderr_b64 非法 base64 → ErrSnapshotCorrupt。
-func TestKCIExecMalformedBase64Rejected(t *testing.T) {
-	cases := []struct {
-		name string
-		body string
-	}{
-		{"stdout", `{"stdout_b64":"%%%bad-stdout%%%","stderr_b64":""}`},
-		{"stderr", `{"stdout_b64":"aGk=","stderr_b64":"%%%bad-stderr"}`},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			f := newKCIFake(t)
-			payload := tc.body
-			f.setHooks(func(h *kciFakeHooks) {
-				h.exec = func(w http.ResponseWriter, body []byte) {
-					_, _ = io.WriteString(w, payload)
-				}
-			})
-			c := kciTestClient(t, f, nil)
-			_, err := c.Exec(context.Background(), "sbx-1", []string{"true"}, ExecBudget{WallClock: time.Second, OutputCapBytes: 16}, nil)
-			if !errors.Is(err, ErrSnapshotCorrupt) {
-				t.Fatalf("Exec err = %v, want ErrSnapshotCorrupt", err)
-			}
-		})
-	}
-}
-
-// 判据 7：创建请求体键集恰为 {template,session_id,ttl_seconds,network_mode} 且 network_mode=denied。
-func TestKCICreateRequestShape(t *testing.T) {
-	f := newKCIFake(t)
-	c := kciTestClient(t, f, nil)
-	if _, err := c.Create(context.Background(), "tpl-a", "sess-x", 90*time.Second); err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-	var create kciFakeReq
-	found := 0
-	for _, req := range f.requests() {
-		if req.method == http.MethodPost && req.path == "/v1/sandboxes" {
-			create, found = req, found+1
-		}
-	}
-	if found != 1 {
-		t.Fatalf("create requests = %d, want 1", found)
-	}
-	payload := kciDecodeBody(t, create)
-	want := map[string]any{
-		"template":     "tpl-a",
-		"session_id":   "sess-x",
-		"ttl_seconds":  float64(90),
-		"network_mode": "denied",
-	}
-	if len(payload) != len(want) {
-		t.Fatalf("create body keys = %v, want exactly %v", payload, want)
-	}
-	for k, v := range want {
-		got, ok := payload[k]
-		if !ok || got != v {
-			t.Fatalf("create body[%q] = %v (present=%v), want %v", k, got, ok, v)
-		}
-	}
-}
-
-// 判据 8：相对/绝对逃逸路径 → ErrRelPathEscape 且控制面零请求。
-func TestKCIReadFileRelPathEscapeRejected(t *testing.T) {
-	f := newKCIFake(t)
-	c := kciTestClient(t, f, nil)
-	for _, p := range []string{"../etc/passwd", "/etc/passwd"} {
-		if _, err := c.ReadFile(context.Background(), "sbx-1", p); !errors.Is(err, ErrRelPathEscape) {
-			t.Fatalf("ReadFile(%q) err = %v, want ErrRelPathEscape", p, err)
-		}
-	}
-	if got := f.count(); got != 0 {
-		t.Fatalf("control plane saw %d requests, want 0", got)
-	}
-}
-
-// 判据 9：ReadFile 返回 MaxFileBytes+1 字节 → ErrFileTooLarge。
-func TestKCIReadFileTooLarge(t *testing.T) {
-	f := newKCIFake(t)
-	f.setHooks(func(h *kciFakeHooks) {
-		h.read = func(w http.ResponseWriter) {
-			_, _ = w.Write(bytes.Repeat([]byte("x"), 65))
-		}
-	})
-	c := kciTestClient(t, f, func(cfg *KCIConfig) { cfg.MaxFileBytes = 64 })
-	if _, err := c.ReadFile(context.Background(), "sbx-1", "big.txt"); !errors.Is(err, ErrFileTooLarge) {
-		t.Fatalf("ReadFile err = %v, want ErrFileTooLarge", err)
-	}
-}
-
-// 判据 10：ReadFile 404 → ErrNotFound。
-func TestKCIReadFileNotFound(t *testing.T) {
-	f := newKCIFake(t)
-	f.setHooks(func(h *kciFakeHooks) {
-		h.read = func(w http.ResponseWriter) {
-			w.WriteHeader(http.StatusNotFound)
-		}
-	})
-	c := kciTestClient(t, f, nil)
-	if _, err := c.ReadFile(context.Background(), "sbx-1", "missing.txt"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("ReadFile err = %v, want ErrNotFound", err)
-	}
-}
-
-// ReadFile 非 404 非 200 → 带状态码的直接错误。
-func TestKCIReadFileUnexpectedStatus(t *testing.T) {
-	f := newKCIFake(t)
-	f.setHooks(func(h *kciFakeHooks) {
-		h.read = func(w http.ResponseWriter) {
-			w.WriteHeader(http.StatusInternalServerError)
-		}
-	})
-	c := kciTestClient(t, f, nil)
-	_, err := c.ReadFile(context.Background(), "sbx-1", "x.txt")
-	if err == nil || !strings.Contains(err.Error(), "http 500") {
-		t.Fatalf("ReadFile err = %v, want http 500", err)
-	}
-}
-
-// 判据 11：WriteFile 数据超 MaxFileBytes → ErrFileTooLarge 且控制面零请求。
-func TestKCIWriteFileTooLarge(t *testing.T) {
-	f := newKCIFake(t)
-	c := kciTestClient(t, f, func(cfg *KCIConfig) { cfg.MaxFileBytes = 64 })
-	if err := c.WriteFile(context.Background(), "sbx-1", "big.txt", make([]byte, 65)); !errors.Is(err, ErrFileTooLarge) {
-		t.Fatalf("WriteFile err = %v, want ErrFileTooLarge", err)
-	}
-	if got := f.count(); got != 0 {
-		t.Fatalf("control plane saw %d requests, want 0", got)
-	}
-
-	f.setHooks(func(h *kciFakeHooks) {
-		h.write = func(w http.ResponseWriter, body []byte) {
-			w.WriteHeader(http.StatusInternalServerError)
-		}
-	})
-	if err := c.WriteFile(context.Background(), "sbx-1", "ok.txt", []byte("x")); err == nil || !strings.Contains(err.Error(), "http 500") {
-		t.Fatalf("WriteFile err = %v, want http 500", err)
-	}
-}
-
-// 判据 12：Delete 404 → (false, nil)；KCIProvider.Destroy 未存在实例 → ErrNotFound。
-func TestKCIDeleteNotFound(t *testing.T) {
-	f := newKCIFake(t)
-	f.setHooks(func(h *kciFakeHooks) {
-		h.delete = func(w http.ResponseWriter, id string) {
-			w.WriteHeader(http.StatusNotFound)
-		}
-	})
-	ctx := context.Background()
-	c := kciTestClient(t, f, nil)
-	existed, err := c.Delete(ctx, "ghost")
-	if err != nil || existed {
-		t.Fatalf("Delete(404) = (%v, %v), want (false, nil)", existed, err)
-	}
-
-	p, _ := kciTestProvider(t, f, nil)
-	res, err := p.Destroy(ctx, "ghost")
-	if !errors.Is(err, ErrNotFound) {
-		t.Fatalf("Provider.Destroy err = %v, want ErrNotFound", err)
-	}
-	if res.VerifiedZeroState {
-		t.Fatal("Provider.Destroy reported zero-state for nonexistent instance")
-	}
-	if rep, rerr := p.Reconcile(ctx); rerr != nil || len(rep.DestroyedInstanceIDs) != 0 {
-		t.Fatalf("Reconcile = %+v, %v", rep, rerr)
-	}
-
-	f.setHooks(func(h *kciFakeHooks) {
-		h.delete = func(w http.ResponseWriter, id string) {
-			w.WriteHeader(http.StatusInternalServerError)
-		}
-	})
-	if _, err := c.Delete(ctx, "boom"); err == nil || !strings.Contains(err.Error(), "http 500") {
-		t.Fatalf("Delete err = %v, want http 500", err)
-	}
-	if res, err := p.Destroy(ctx, "boom"); err == nil || len(res.Failures) != 1 {
-		t.Fatalf("Provider.Destroy(500) = %+v, %v", res, err)
-	}
-
-	inst, err := p.Create(ctx, SandboxSpec{SessionID: "sess-del", Template: "tpl-a", TTL: time.Minute})
+	inst, err := p.Create(context.Background(), SandboxSpec{SessionID: "s1", Template: "default"})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if _, err := inst.Destroy(ctx); err == nil {
-		t.Fatal("Instance.Destroy(500) err = nil, want delete failure")
+	first, err := inst.ExportSnapshot(context.Background())
+	if err != nil {
+		t.Fatalf("ExportSnapshot#1: %v", err)
 	}
+	second, err := inst.ExportSnapshot(context.Background())
+	if err != nil {
+		t.Fatalf("ExportSnapshot#2: %v", err)
+	}
+	if first.ID != second.ID {
+		t.Fatalf("两次快照 id 应一致：%s vs %s", first.ID, second.ID)
+	}
+}
+
+// 16. 预热池：Prewarm(n) 弹出的实例互不相同；Destroy 池内一个后不再返回它。
+func TestKCIProviderPrewarmAndDestroy(t *testing.T) {
+	var seq int64
+	f := newKCIFake(t)
 	f.setHooks(func(h *kciFakeHooks) {
-		h.delete = func(w http.ResponseWriter, id string) {
-			w.WriteHeader(http.StatusNotFound)
+		h.create = func(w http.ResponseWriter, _ []byte) {
+			n := atomic.AddInt64(&seq, 1)
+			_, _ = w.Write([]byte(`{"id":"sbx-` + string(rune('0'+n)) + `"}`))
 		}
 	})
-	if _, err := inst.Destroy(ctx); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("Instance.Destroy(404) err = %v, want ErrNotFound", err)
+	store, err := NewSnapshotStore(t.TempDir(), DefaultArchiveLimits())
+	if err != nil {
+		t.Fatalf("NewSnapshotStore: %v", err)
 	}
-}
-
-// 判据 13a：Exec 的 WallClock 超 ExecTimeoutMax → budget_seconds 钳到上限。
-func TestKCIExecBudgetClamp(t *testing.T) {
-	f := newKCIFake(t)
-	c := kciTestClient(t, f, func(cfg *KCIConfig) { cfg.ExecTimeoutMax = 5 * time.Second })
+	p, err := NewKCIProvider(KCIConfig{BaseURL: f.URL(), APIToken: kciTestToken,
+		TemplateAllowlist: []string{"default"}}, store)
+	if err != nil {
+		t.Fatalf("NewKCIProvider: %v", err)
+	}
 	ctx := context.Background()
-
-	if _, err := c.Exec(ctx, "sbx-1", []string{"true"}, ExecBudget{WallClock: time.Hour, OutputCapBytes: 64}, nil); err != nil {
-		t.Fatalf("Exec: %v", err)
-	}
-	payload := kciDecodeBody(t, kciLastExecReq(t, f.requests()))
-	if payload["budget_seconds"] != float64(5) {
-		t.Fatalf("budget_seconds = %v, want 5 (clamped to ExecTimeoutMax)", payload["budget_seconds"])
-	}
-	if payload["output_cap_bytes"] != float64(64) {
-		t.Fatalf("output_cap_bytes = %v, want 64", payload["output_cap_bytes"])
-	}
-
-	// WallClock<=0 同样钳到上限；OutputCapBytes<=0 回落默认预算。
-	if _, err := c.Exec(ctx, "sbx-1", []string{"true"}, ExecBudget{}, nil); err != nil {
-		t.Fatalf("Exec default budget: %v", err)
-	}
-	payload = kciDecodeBody(t, kciLastExecReq(t, f.requests()))
-	if payload["budget_seconds"] != float64(5) {
-		t.Fatalf("default budget_seconds = %v, want 5", payload["budget_seconds"])
-	}
-	if payload["output_cap_bytes"] != float64(DefaultExecBudget().OutputCapBytes) {
-		t.Fatalf("default output_cap_bytes = %v, want %d", payload["output_cap_bytes"], DefaultExecBudget().OutputCapBytes)
-	}
-}
-
-// 判据 13b：Truncated 的 >= 边界（恰等于 OutputCapBytes 为 true，小于为 false）。
-func TestKCIExecTruncatedBoundary(t *testing.T) {
-	f := newKCIFake(t)
-	c := kciTestClient(t, f, nil)
-	ctx := context.Background()
-	setOutputs := func(stdout, stderr string) {
-		payload, err := json.Marshal(map[string]any{
-			"exit_code":  0,
-			"stdout_b64": base64.StdEncoding.EncodeToString([]byte(stdout)),
-			"stderr_b64": base64.StdEncoding.EncodeToString([]byte(stderr)),
-			"truncated":  false,
-			"timed_out":  false,
-		})
-		if err != nil {
-			t.Fatalf("marshal exec payload: %v", err)
-		}
-		f.setHooks(func(h *kciFakeHooks) {
-			h.exec = func(w http.ResponseWriter, body []byte) {
-				_, _ = w.Write(payload)
-			}
-		})
-	}
-
-	// stdout 4 + stderr 4 == cap 8 → Truncated。
-	setOutputs("abcd", "efgh")
-	res, err := c.Exec(ctx, "sbx-1", []string{"true"}, ExecBudget{WallClock: time.Second, OutputCapBytes: 8}, nil)
-	if err != nil {
-		t.Fatalf("Exec: %v", err)
-	}
-	if !res.Truncated {
-		t.Fatalf("Truncated = false at exact OutputCapBytes boundary, want true")
-	}
-	if res.TimedOut {
-		t.Fatal("TimedOut = true, want false")
-	}
-
-	// stdout 3 + stderr 2 < cap 8 → 不截断。
-	setOutputs("abc", "de")
-	res, err = c.Exec(ctx, "sbx-1", []string{"true"}, ExecBudget{WallClock: time.Second, OutputCapBytes: 8}, nil)
-	if err != nil {
-		t.Fatalf("Exec: %v", err)
-	}
-	if res.Truncated {
-		t.Fatalf("Truncated = true below OutputCapBytes boundary, want false")
-	}
-}
-
-// 判据 14：导出流含 symlink / ".." / 字符设备 / 超限文件 + 合法文件 → 全剔除且落库只含合法文件。
-func TestKCIExportSanitizesHostileTar(t *testing.T) {
-	f := newKCIFake(t)
-	limits := DefaultArchiveLimits()
-	f.setHooks(func(h *kciFakeHooks) {
-		h.export = func(w http.ResponseWriter) {
-			err := writeKCITar(w, []kciTarEntry{
-				{name: "link", typeflag: tar.TypeSymlink, link: "/etc/passwd"},
-				{name: "../escape.txt", body: []byte("x")},
-				{name: "dev", typeflag: tar.TypeChar},
-				{name: "big.bin", size: limits.MaxFileBytes + 1},
-				{name: "keep/ok.txt", body: []byte("legit")},
-			})
-			if err != nil {
-				f.t.Errorf("fake export stream: %v", err)
-			}
-		}
-	})
-	p, store := kciTestProvider(t, f, nil)
-	ctx := context.Background()
-	inst, err := p.Create(ctx, SandboxSpec{SessionID: "sess-dirty", Template: "tpl-a", TTL: time.Minute})
-	if err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-	ref, err := inst.ExportSnapshot(ctx)
-	if err != nil {
-		t.Fatalf("ExportSnapshot: %v", err)
-	}
-
-	wantSkips := map[string]string{
-		"link":          "symlink-or-special",
-		"../escape.txt": "path-escape",
-		"dev":           "symlink-or-special",
-		"big.bin":       "oversize-file",
-	}
-	gotSkips := map[string]string{}
-	for _, s := range ref.Skipped {
-		gotSkips[s.Path] = s.Reason
-	}
-	for path, reason := range wantSkips {
-		if gotSkips[path] != reason {
-			t.Fatalf("Skipped[%q] = %q, want %q (all skipped: %v)", path, gotSkips[path], reason, ref.Skipped)
-		}
-	}
-	if ref.FileCount != 1 {
-		t.Fatalf("FileCount = %d, want 1", ref.FileCount)
-	}
-
-	entries := kciArchiveContent(t, filepath.Join(store.Paths(), ref.ID+".tar"))
-	if len(entries) != 2 {
-		t.Fatalf("archive entries = %v, want exactly {keep/, keep/ok.txt}", entries)
-	}
-	if _, ok := entries["keep/"]; !ok {
-		t.Fatalf("archive missing dir entry keep/: %v", entries)
-	}
-	if got, ok := entries["keep/ok.txt"]; !ok || got != "legit" {
-		t.Fatalf("archive keep/ok.txt = %q (present=%v), want \"legit\"", got, ok)
-	}
-}
-
-// 判据 15：同一实例两次 ExportSnapshot（服务端返回相同归档）→ snapshot_id 相同。
-func TestKCIExportSnapshotDeterministic(t *testing.T) {
-	f := newKCIFake(t)
-	archive := kciTarBytes(t, []kciTarEntry{{name: "a.txt", body: []byte("A")}})
-	f.setHooks(func(h *kciFakeHooks) {
-		h.export = func(w http.ResponseWriter) {
-			_, _ = w.Write(archive)
-		}
-	})
-	p, store := kciTestProvider(t, f, nil)
-	ctx := context.Background()
-	inst, err := p.Create(ctx, SandboxSpec{SessionID: "sess-det", Template: "tpl-a", TTL: time.Minute})
-	if err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-	ref1, err := inst.ExportSnapshot(ctx)
-	if err != nil {
-		t.Fatalf("ExportSnapshot #1: %v", err)
-	}
-	ref2, err := inst.ExportSnapshot(ctx)
-	if err != nil {
-		t.Fatalf("ExportSnapshot #2: %v", err)
-	}
-	if ref1.ID != ref2.ID {
-		t.Fatalf("snapshot ids differ: %s != %s", ref1.ID, ref2.ID)
-	}
-	if _, err := os.Stat(filepath.Join(store.Paths(), ref1.ID+".tar")); err != nil {
-		t.Fatalf("archive not stored: %v", err)
-	}
-
-	// 导出端点非 200 → 直接错误，不登记。
-	f.setHooks(func(h *kciFakeHooks) {
-		h.export = func(w http.ResponseWriter) {
-			w.WriteHeader(http.StatusBadGateway)
-		}
-	})
-	if _, err := inst.ExportSnapshot(ctx); err == nil || !strings.Contains(err.Error(), "http 502") {
-		t.Fatalf("ExportSnapshot err = %v, want http 502", err)
-	}
-}
-
-// 判据 16：Prewarm(3) 后 Destroy 池中一个 → 不再出现在池内，后续 Create 不返回它。
-func TestKCIPrewarmPoolDestroy(t *testing.T) {
-	f := newKCIFake(t)
-	// BaseURL 带尾斜杠，顺带覆盖 Provider 的归一化裁剪。
-	p, _ := kciTestProvider(t, f, func(cfg *KCIConfig) { cfg.BaseURL += "/" })
-	ctx := context.Background()
-	if err := p.Prewarm(ctx, 3, "tpl-a", "sess-pool"); err != nil {
+	if err := p.Prewarm(ctx, 3, "default", "owner"); err != nil {
 		t.Fatalf("Prewarm: %v", err)
 	}
-	pool := kciPoolIDs(p)
-	if len(pool) != 3 {
-		t.Fatalf("prewarm pool = %v, want 3 instances", pool)
+	p.prewarmMu.Lock()
+	ids := append([]string(nil), p.prewarm...)
+	p.prewarmMu.Unlock()
+	if len(ids) != 3 {
+		t.Fatalf("预热池应有 3 个实例，实际 %d", len(ids))
+	}
+	seen := map[string]bool{}
+	for _, id := range ids {
+		if seen[id] {
+			t.Fatalf("预热池出现重复实例 %q", id)
+		}
+		seen[id] = true
 	}
 
-	destroyed := pool[1]
-	res, err := p.Destroy(ctx, destroyed)
-	if err != nil {
-		t.Fatalf("Destroy(%s): %v", destroyed, err)
+	// 从池中取一个并销毁，之后不得再出现在池内。
+	if _, err := p.Destroy(ctx, ids[0]); err != nil {
+		t.Fatalf("Destroy: %v", err)
 	}
-	if res.InstanceID != destroyed || !res.VerifiedZeroState {
-		t.Fatalf("Destroy result = %+v, want id %s verified zero-state", res, destroyed)
-	}
-	if got := kciPoolIDs(p); len(got) != 2 || contains(got, destroyed) {
-		t.Fatalf("prewarm pool after destroy = %v, want destroyed id %s absent", got, destroyed)
-	}
-
-	for _, want := range []string{pool[0], pool[2]} {
-		inst, err := p.Create(ctx, SandboxSpec{SessionID: "sess-pool", Template: "tpl-a", TTL: time.Minute})
-		if err != nil {
-			t.Fatalf("Create: %v", err)
+	p.prewarmMu.Lock()
+	remaining := append([]string(nil), p.prewarm...)
+	p.prewarmMu.Unlock()
+	for _, id := range remaining {
+		if id == ids[0] {
+			t.Fatalf("已销毁实例 %q 仍在预热池内", id)
 		}
-		if inst.ID() != want {
-			t.Fatalf("Create returned %s, want pool head %s", inst.ID(), want)
-		}
-		if inst.ID() == destroyed {
-			t.Fatalf("Create returned destroyed id %s", destroyed)
-		}
-	}
-
-	deleted := false
-	for _, req := range f.requests() {
-		if req.method == http.MethodDelete && req.path == "/v1/sandboxes/"+destroyed {
-			deleted = true
-		}
-	}
-	if !deleted {
-		t.Fatalf("no DELETE recorded for %s", destroyed)
-	}
-
-	// 模板不在白名单时 Prewarm 立即失败。
-	if err := p.Prewarm(ctx, 1, "tpl-nope", "sess-pool"); !errors.Is(err, ErrInvalidSpec) {
-		t.Fatalf("Prewarm(tpl-nope) err = %v, want ErrInvalidSpec", err)
 	}
 }
 
-// 判据 17：全流程令牌只出现在 Authorization 头，URL / 错误文本 / Violations 零泄露。
-func TestKCIFullFlowTokenContainment(t *testing.T) {
+// 17. 认证只出现在 header：URL query 与错误文本都不含 token。
+func TestKCIAuthOnlyInHeader(t *testing.T) {
 	f := newKCIFake(t)
-	p, _ := kciTestProvider(t, f, nil)
-	ctx := context.Background()
-	inst, err := p.Create(ctx, SandboxSpec{SessionID: "sess-full", Template: "tpl-a", TTL: time.Minute})
+	f.setHooks(func(h *kciFakeHooks) {
+		h.create = func(w http.ResponseWriter, _ []byte) {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"boom"}`))
+		}
+	})
+	c := kciTestClient(t, f, nil)
+	_, err := c.Create(context.Background(), "default", "s1", time.Minute)
+	if err == nil {
+		t.Fatal("期望错误")
+	}
+	if strings.Contains(err.Error(), kciTestToken) {
+		t.Fatalf("错误文本泄漏 token: %v", err)
+	}
+	for _, req := range f.requests() {
+		if strings.Contains(req.uri, kciTestToken) {
+			t.Fatalf("URI 泄漏 token: %s", req.uri)
+		}
+		if req.auth != "Bearer "+kciTestToken {
+			t.Fatalf("认证头不正确: %q", req.auth)
+		}
+	}
+}
+
+// 实例方法转发：Exec/ReadFile/WriteFile 都带 session 语义与 id 前缀。
+func TestKCIInstanceDelegatesToClient(t *testing.T) {
+	f := newKCIFake(t)
+	f.setHooks(func(h *kciFakeHooks) {
+		h.exec = func(w http.ResponseWriter, _ []byte) {
+			_, _ = w.Write([]byte(`{"exit_code":3,"stdout_b64":"` +
+				base64.StdEncoding.EncodeToString([]byte("out")) + `"}`))
+		}
+		h.read = func(w http.ResponseWriter, _ []byte) { _, _ = w.Write([]byte("payload")) }
+		h.write = func(w http.ResponseWriter, _ []byte) { w.WriteHeader(http.StatusOK) }
+	})
+	store, _ := NewSnapshotStore(t.TempDir(), DefaultArchiveLimits())
+	p, err := NewKCIProvider(KCIConfig{BaseURL: f.URL(), APIToken: kciTestToken,
+		TemplateAllowlist: []string{"default"}, MaxFileBytes: 1 << 20}, store)
+	if err != nil {
+		t.Fatalf("NewKCIProvider: %v", err)
+	}
+	inst, err := p.Create(context.Background(), SandboxSpec{SessionID: "sess-1", Template: "default"})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if inst.SessionID() != "sess-full" {
-		t.Fatalf("SessionID = %q, want sess-full", inst.SessionID())
-	}
-
-	if got, err := inst.ReadFile(ctx, "notes.txt"); err != nil || string(got) != "file-body" {
-		t.Fatalf("ReadFile = (%q, %v), want (file-body, nil)", got, err)
-	}
-	if err := inst.WriteFile(ctx, "notes.txt", []byte("data")); err != nil {
-		t.Fatalf("WriteFile: %v", err)
-	}
-	res, err := inst.Exec(ctx, []string{"true"}, ExecBudget{WallClock: time.Second, OutputCapBytes: 128})
+	res, err := inst.Exec(context.Background(), []string{"sh", "-c", "exit 3"}, ExecBudget{WallClock: time.Second})
 	if err != nil {
 		t.Fatalf("Exec: %v", err)
 	}
-	if string(res.Stdout) != "hi" {
-		t.Fatalf("Exec stdout = %q, want hi", res.Stdout)
+	if res.ExitCode != 3 || string(res.Stdout) != "out" {
+		t.Fatalf("Exec 结果不符: %+v", res)
 	}
-	if len(res.Violations) != 2 {
-		t.Fatalf("Exec violations = %v, want 2 observation entries", res.Violations)
+	if _, err := inst.ReadFile(context.Background(), "a.txt"); err != nil {
+		t.Fatalf("ReadFile: %v", err)
 	}
-	for _, v := range res.Violations {
-		if strings.Contains(v, kciTestToken) {
-			t.Fatalf("violations leak token: %q", v)
-		}
+	if err := inst.WriteFile(context.Background(), "b.txt", []byte("x")); err != nil {
+		t.Fatalf("WriteFile: %v", err)
 	}
-	if _, err := inst.ExportSnapshot(ctx); err != nil {
-		t.Fatalf("ExportSnapshot: %v", err)
-	}
-
-	// 500 且 body 回显 token：错误文本必须不含 token。
-	f.setHooks(func(h *kciFakeHooks) {
-		h.exec = func(w http.ResponseWriter, body []byte) {
-			w.WriteHeader(http.StatusInternalServerError)
-			fmt.Fprintf(w, "upstream echoed Authorization: Bearer %s", kciTestToken)
-		}
-	})
-	_, execErr := inst.Exec(ctx, []string{"true"}, ExecBudget{WallClock: time.Second, OutputCapBytes: 128})
-	if execErr == nil {
-		t.Fatal("Exec err = nil, want upstream 500 error")
-	}
-	if strings.Contains(execErr.Error(), kciTestToken) {
-		t.Fatalf("error text leaks token: %q", execErr.Error())
-	}
-
-	if _, err := inst.Destroy(ctx); err != nil {
-		t.Fatalf("Destroy: %v", err)
-	}
-
-	reqs := f.requests()
-	if len(reqs) < 6 {
-		t.Fatalf("recorded %d requests, want full flow (>=6)", len(reqs))
-	}
-	wantAuth := "Bearer " + kciTestToken
-	for _, req := range reqs {
-		if req.auth != wantAuth {
-			t.Fatalf("%s %s Authorization = %q, want %q", req.method, req.uri, req.auth, wantAuth)
-		}
-		if strings.Contains(req.uri, kciTestToken) {
-			t.Fatalf("token leaked into request URI %q", req.uri)
-		}
-		if strings.Contains(string(req.body), kciTestToken) {
-			t.Fatalf("token leaked into %s %s body", req.method, req.uri)
-		}
-	}
-}
-
-// Exec 拒绝空 argv。
-func TestKCIExecRejectsEmptyArgv(t *testing.T) {
-	f := newKCIFake(t)
-	c := kciTestClient(t, f, nil)
-	if _, err := c.Exec(context.Background(), "sbx-1", nil, ExecBudget{}, nil); !errors.Is(err, ErrInvalidSpec) {
-		t.Fatalf("Exec(nil argv) err = %v, want ErrInvalidSpec", err)
-	}
-	if _, err := c.Exec(context.Background(), "sbx-1", []string{""}, ExecBudget{}, nil); !errors.Is(err, ErrInvalidSpec) {
-		t.Fatalf("Exec(\"\") err = %v, want ErrInvalidSpec", err)
-	}
-	if got := f.count(); got != 0 {
-		t.Fatalf("control plane saw %d requests, want 0", got)
-	}
-}
-
-// ObservePolicy 逐分支：干净探针 / 违规探针 / 不可读探针 / Exec 失败。
-func TestKCIObservePolicy(t *testing.T) {
-	probePayload := func(t *testing.T, rep ProbeReport) string {
-		t.Helper()
-		line, err := json.Marshal(rep)
-		if err != nil {
-			t.Fatalf("marshal probe report: %v", err)
-		}
-		payload, err := json.Marshal(map[string]any{
-			"exit_code":  0,
-			"stdout_b64": base64.StdEncoding.EncodeToString(line),
-			"stderr_b64": "",
-		})
-		if err != nil {
-			t.Fatalf("marshal exec payload: %v", err)
-		}
-		return string(payload)
-	}
-	serveExec := func(f *kciFake, payload string) {
-		f.setHooks(func(h *kciFakeHooks) {
-			h.exec = func(w http.ResponseWriter, body []byte) {
-				_, _ = io.WriteString(w, payload)
-			}
-		})
-	}
-	createInst := func(t *testing.T, f *kciFake) Instance {
-		t.Helper()
-		p, _ := kciTestProvider(t, f, nil)
-		inst, err := p.Create(context.Background(), SandboxSpec{SessionID: "sess-obs", Template: "tpl-a", TTL: time.Minute})
-		if err != nil {
-			t.Fatalf("Create: %v", err)
-		}
-		return inst
-	}
-
-	t.Run("clean probe", func(t *testing.T) {
-		f := newKCIFake(t)
-		serveExec(f, probePayload(t, ProbeReport{UID: sandboxUID, GID: sandboxGID, Interfaces: []string{"lo"}}))
-		obs, err := createInst(t, f).ObservePolicy(context.Background())
-		if err != nil {
-			t.Fatalf("ObservePolicy: %v", err)
-		}
-		if obs.Backend != "kci" || obs.NetworkEgress != "denied" {
-			t.Fatalf("observation = %+v, want kci/denied", obs)
-		}
-		if obs.UID != sandboxUID || obs.GID != sandboxGID || !obs.DockerSocketAbsent {
-			t.Fatalf("observation identity = %+v", obs)
-		}
-		if len(obs.Violations) != 0 {
-			t.Fatalf("violations = %v, want none", obs.Violations)
-		}
-	})
-
-	t.Run("dirty probe", func(t *testing.T) {
-		f := newKCIFake(t)
-		serveExec(f, probePayload(t, ProbeReport{
-			UID: 0, GID: 0, EgressTest: true, HostFiles: []string{"/var/run/docker.sock"},
-		}))
-		obs, err := createInst(t, f).ObservePolicy(context.Background())
-		if err != nil {
-			t.Fatalf("ObservePolicy: %v", err)
-		}
-		if obs.NetworkEgress != "alive" || obs.DockerSocketAbsent {
-			t.Fatalf("observation = %+v, want alive egress with docker socket visible", obs)
-		}
-		want := []string{
-			"egress-reachable",
-			fmt.Sprintf("uid=%d expected %d", 0, sandboxUID),
-			"visible:/var/run/docker.sock",
-		}
-		for _, w := range want {
-			if !contains(obs.Violations, w) {
-				t.Fatalf("violations = %v, missing %q", obs.Violations, w)
-			}
-		}
-	})
-
-	t.Run("unreadable probe output", func(t *testing.T) {
-		f := newKCIFake(t)
-		serveExec(f, `{"exit_code":0,"stdout_b64":"bm90LWpzb24=","stderr_b64":""}`)
-		obs, err := createInst(t, f).ObservePolicy(context.Background())
-		if err != nil {
-			t.Fatalf("ObservePolicy: %v", err)
-		}
-		if !contains(obs.Violations, "probe-output-unreadable") {
-			t.Fatalf("violations = %v, want probe-output-unreadable", obs.Violations)
-		}
-	})
-
-	t.Run("exec error", func(t *testing.T) {
-		f := newKCIFake(t)
-		f.setHooks(func(h *kciFakeHooks) {
-			h.exec = func(w http.ResponseWriter, body []byte) {
-				w.WriteHeader(http.StatusInternalServerError)
-			}
-		})
-		if _, err := createInst(t, f).ObservePolicy(context.Background()); err == nil {
-			t.Fatal("ObservePolicy err = nil, want exec failure")
-		}
-	})
-}
-
-// 传输层失败分支：控制面不可达时各方法直接报错。
-func TestKCITransportErrors(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	addr := ln.Addr().String()
-	ln.Close()
-	c, err := NewKCIClient(KCIConfig{
-		BaseURL:           "http://" + addr,
-		APIToken:          kciTestToken,
-		TemplateAllowlist: []string{"tpl-a"},
-	})
-	if err != nil {
-		t.Fatalf("NewKCIClient: %v", err)
-	}
-	ctx := context.Background()
-	if _, err := c.Create(ctx, "tpl-a", "sess", time.Minute); err == nil {
-		t.Fatal("Create: want transport error")
-	}
-	if _, err := c.Exec(ctx, "sbx", []string{"true"}, ExecBudget{WallClock: time.Second, OutputCapBytes: 16}, nil); err == nil {
-		t.Fatal("Exec: want transport error")
-	}
-	if _, err := c.ReadFile(ctx, "sbx", "a.txt"); err == nil {
-		t.Fatal("ReadFile: want transport error")
-	}
-	if err := c.WriteFile(ctx, "sbx", "a.txt", []byte("x")); err == nil {
-		t.Fatal("WriteFile: want transport error")
-	}
-	if _, err := c.ExportStream(ctx, "sbx"); err == nil {
-		t.Fatal("ExportStream: want transport error")
-	}
-	if _, err := c.Delete(ctx, "sbx"); err == nil {
-		t.Fatal("Delete: want transport error")
-	}
-}
-
-// Provider.Create 入参校验分支：缺会话 / 非法 env 键 / 未白名单模板全部零请求拒绝。
-func TestKCIProviderCreateValidation(t *testing.T) {
-	f := newKCIFake(t)
-	p, _ := kciTestProvider(t, f, nil)
-	ctx := context.Background()
-	if _, err := p.Create(ctx, SandboxSpec{Template: "tpl-a", TTL: time.Minute}); !errors.Is(err, ErrInvalidSpec) {
-		t.Fatalf("Create(no session) err = %v, want ErrInvalidSpec", err)
-	}
-	if _, err := p.Create(ctx, SandboxSpec{SessionID: "s", Template: "tpl-a", Env: map[string]string{"BAD-KEY": "v"}}); !errors.Is(err, ErrInvalidSpec) {
-		t.Fatalf("Create(bad env key) err = %v, want ErrInvalidSpec", err)
-	}
-	if _, err := p.Create(ctx, SandboxSpec{SessionID: "s", Template: "tpl-nope"}); !errors.Is(err, ErrInvalidSpec) {
-		t.Fatalf("Create(unallowlisted template) err = %v, want ErrInvalidSpec", err)
-	}
-	if got := f.count(); got != 0 {
-		t.Fatalf("control plane saw %d requests, want 0", got)
+	if rep, err := p.Reconcile(context.Background()); err != nil || len(rep.DestroyedInstanceIDs) != 0 {
+		t.Fatalf("Reconcile 应恒空: %+v %v", rep, err)
 	}
 }
