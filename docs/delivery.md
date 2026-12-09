@@ -1,0 +1,190 @@
+# 交付说明
+
+本文件是交付时的总入口：交付了什么、验收结论怎么读、怎么从零复现、还剩哪些风险。
+细节分别见 [`acceptance-report.md`](acceptance-report.md)（验收结论与证据边界）、
+[`handoff.md`](handoff.md)（接手与运维）、[`host-provisioning.md`](host-provisioning.md)（宿主红线）、
+[`kci-backend-results.md`](kci-backend-results.md)（KCI 后端实测）。
+
+## 一、交付范围
+
+Agent-in-the-Loop 容器化持续交付系统，单台 Linux 云主机自持全部角色：
+
+```
+GitHub 双仓（student-app 应用 / student-ops 运维）
+  -> broker（GitHub App 铸造安装令牌、校验发布请求）
+  -> buildexecd（沙箱内构建、候选镜像、审计日志）
+  -> deployer（五项核验、备份门禁、迁移、候选槽、观察窗、切流）
+  -> notifier（告警与唤醒 agent）
+  -> Caddy 蓝绿路由 + PostgreSQL 16
+```
+
+两种沙箱后端均已实现并验收：本地 `local`（独立 UID + namespaces + 白名单 egress 代理）与
+KCI 云沙箱 `kci`（反向 agent 长轮询通道）。
+
+## 二、交付物
+
+| 位置 | 内容 |
+| --- | --- |
+| 仓库 `github.com/Dailiduzhou/shipmate`（`main`） | 全部源码、单测、验收用例、文档、镜像构建脚本 |
+| `docs/` | 交付说明（本文）、验收报告、接手说明、宿主搭建、KCI 契约与实测、验证计划 |
+| `tests/acceptance/` | 22 套用例 + harness + 自测；`make self-check` 可离线跑 |
+| `internal/sandbox/kci_live_test.go` | KCI 后端真机判据（SEC07 五类目标 + 正向对照） |
+| `tools/agentkit-probe/` | AgentEngine 运行时探针镜像（A2/F02 实测用，可复用） |
+| 仓库 `evidence/summaries/` | 22 套用例的 `summary.json` 摘要（逐条 checks），`.gitignore` 显式反忽略保留 |
+| 验证主机 `~/Projects/shipmate-acceptance-evidence/`（不入库） | 完整 run 目录、控制台日志、生产探针日志、事故存档（约 93M，另有 tar.gz） |
+| 生产主机 `/opt/student-app`、`/var/lib/student-deployer`、`/etc/student-app` | 运行态、状态机、secrets |
+
+`evidence/` 整体被 `.gitignore` 排除，只有 `evidence/summaries/**` 反忽略入库，仓库里不留其它运行产物。
+
+## 三、验收结论
+
+### 本地 sandbox 后端（封版 2026-12-02）
+
+```
+22 套用例 / 244 条 checks        全 PASS（SEC01-10、DEP01-07、DATA01-03、OPS01-02）
+阶段六 20 轮真实获批发布         20/20 一次上线（判据 ≥19/20，隔离改造后重跑）
+阶段七 空白 Ubuntu 复现          成立
+生产                              readyz 200、active_generation=80、active_slot=green
+```
+
+### KCI 沙箱后端（2026-12-09）
+
+```
+DEP01-08 + DATA01-03             11 套 / 134 checks 全 PASS（回归复跑同样 11/11）
+DEP07 通道断连                   回退 8.6s，独立通道送达含回退标识与 runbook
+SEC07（PRD 五类目标）            全拒 + 正向对照通，真机 71s（`SHIPMATE_SEC07_ALLOW_URL` 指向桥 healthz）
+F03 审计                         自有链式审计（42 条含 seq/prev_hash）+ 平台 Trace 双证
+A2 唤醒                          平台网关原样透传 resume/branch/reason/event（自建镜像运行时节）
+F02 上下文                       平台 Langfuse 完整保存 input/output 原文（自建镜像运行时节）
+session 并发                     40 并发全 200；同 session 10 并发 1s
+```
+
+### 范围限定（重要）
+
+A2 / F02 的 PASS 是在**自建镜像运行时**（`tools/agentkit-probe`）上取得的，用来隔离「平台能力」与
+「框架实现选择」：平台网关确实透传恢复字段，平台侧确实能存上下文原文。交付时实际使用的托管 Harness
+（Codex）自身既不支持断点恢复、也不上报模型输入输出，在它上面这两项依然是 77。
+换句话说：**平台具备能力，换框架才拿得到内容**，结论不能推广成「托管 Harness 上已验证」。
+
+### 唯一未验证项
+
+```
+Checkpoint 导出   77
+原因   平台断点恢复仅支持 LangGraph / LangChain / DeepAgent / ADK，且必须用
+       AgentEngine CLI 部署（agentengine.yaml 声明 framework）；控制台创建自定义镜像
+       不提供框架选项，CLI 又需要 IAM AK/SK，而验收账号是子账户
+补齐   子账户开通 AK/SK（或主账户跑一次 CLI 部署）后，用 AgentEngine CLI 建 LangGraph 工程：
+       agentengine init -> build --push -> deploy，并在控制台开断点恢复指向 PostgreSQL，
+       跑一轮后 dump checkpoint 表核对 state 原文。探针镜像不含 checkpoint 能力，不能拿来补这一项
+```
+
+## 四、怎么复现
+
+### 离线门禁（不需要 docker 与云主机，10 分钟内）
+
+```bash
+git clone https://github.com/Dailiduzhou/shipmate.git && cd shipmate
+make self-check          # go test -race + 全部 Python 单测 + 脚本自检
+```
+
+「离线」指不需要真实 GitHub App、镜像仓库与云主机；仓库没有 vendor 目录，首次执行
+`go test -mod=readonly` 与 `go -C student-app`（`student-app/go.mod` 带 toolchain 指令）会拉模块与
+toolchain，之后可断网重复。
+
+### 全套验收（需要真宿主）
+
+```bash
+# 1. 宿主前提（守护账号、secrets、stage 目录、PKI、本地 registry）
+bash scripts/preflight.sh
+bash scripts/bootstrap.sh --dry-run
+
+# 2. 一次性 staging
+make stage
+
+# 3. 分组跑（每组跑完看 summary.json 与 run 目录）
+make verify-sec verify-deploy verify-dr evidence-pack
+# 或单套：python3 -B tests/acceptance/run.py --suite deploy --case DEP07 --out evidence
+
+# 4. 退出码语义：0 全过 / 1 有失败 / 77 前置缺失（门禁按未验证处理，不当通过）
+```
+
+### KCI 后端
+
+```bash
+# 宿主侧环境变量（名字以 tests/acceptance/harness/config.py 为准）
+export SHIPMATE_BUILDEXECD_BACKEND=kci
+export SHIPMATE_KCI_BASE_URL=https://mgr.cn-beijing-6.sandbox.ksyun.com
+export SHIPMATE_KCI_TOKEN_FILE=/root/kci-token        # 0400
+export SHIPMATE_KCI_TEMPLATE='kci=allow1,allow2'      # 模板名=允许出网列表，分号分隔多模板
+export SHIPMATE_KCI_EGRESS_POLICY=allowed-by-design   # 默认 denied 会把设计内回连判成违规
+
+# buildexecd 必填三个 flag（缺任一个直接启动失败，见 cmd/buildexecd/sandbox.go）
+buildexecd -sandbox-backend kci \
+           -kci-token-file /root/kci-token \
+           -kci-template 'kci=allow1,allow2' \
+           -kci-egress-policy allowed-by-design
+```
+
+`allowed-by-design` 必须显式给，默认 `denied` 会把设计内回连误判成违规。桥的部署与变量见
+[`handoff.md`](handoff.md) 第四节、[`kci-runtime-contract.md`](kci-runtime-contract.md)。
+
+复跑前必读 [`kci-backend-results.md`](kci-backend-results.md) 的「重跑前提」四条：宿主 fixture 必须落在
+stage 目录内、重建验收库走 `Stage._ensure_database`、`PATH` 要有 go、宿主内存 1975 MB 别并行清容器。
+不按这四条走，整套会变成 77 或 ERROR。
+
+### AgentEngine 运行时探针（A2/F02）
+
+```bash
+cd tools/agentkit-probe && ./build-and-push.sh v3   # 需要 KCR 登录态
+# 控制台建 Agent：镜像 = 你推的 tag（实测记录用的是 v2），公网访问
+# 打点：POST https://<ar-xxx>.agent.kspmas.ksyun.com/invocations
+#        Header: Authorization: Bearer ak-...
+#        带 resume/branch/event 就是 A2 现场；Langfuse 里看 input/output 就是 F02 现场
+```
+
+## 五、运行值班
+
+```
+健康     GET /readyz（内部与外部都应为 200）、GET /version（app_id/source_sha/build_id）
+状态     /var/lib/student-deployer/state.json 的 active_generation / active_slot / manual_required
+告警     notifier 独立通道；DEP07 已验证通道断连时仍能送达并带 runbook
+备份     scripts/backup-db.sh + age 加密；scripts/restore-verify.sh 做 read-back 校验（RTO/RPO 已验）
+回滚     deployer 观察窗内自动回退（DEP02 实测 8.5s）；人工回滚走 ops 仓 requests 重放
+```
+
+## 六、凭据交接与轮换
+
+仓库与文档里不出现明文；宿主侧凭据在 `/etc/student-app/secrets/`（0400）与
+`/etc/kci-bridge/bridge.env`（0600）。以下凭据在验收过程中经过聊天通道，**建议全部轮换**：
+
+```
+KCI API Key、BRIDGE_TOKEN、AGENT_TOKEN、KCR 口令、验收 PG 口令、AgentEngine API Key、
+Langfuse 探针项目的 pk/sk（曾以明文进过公开仓库，必须重建）
+```
+
+轮换后按顺序验证：`bash scripts/preflight.sh` -> `make self-check` -> 单套无害用例（DEP06 或 SEC07）。
+
+## 七、残留风险（不掩盖）
+
+1. **Checkpoint 导出未验**（见第三节）。
+2. **KCI 后端不能断言「任意公网出站全拒」**：反向后端必须回连桥，按 PRD FR-04 豁免；
+   SEC07 只判五类具体目标。若需彻底断网，需平台提供受控出口。
+3. **单一宿主、单一网络**：生产、构建、沙箱、验收同机，无第三方干净环境复核。
+4. **阶段六无重复性区间**：改造前后各一轮（19/20、20/20）。
+5. **沙箱并发上限**：本地后端 8，长跑会撞容量，`ReapStale` 已缓解但缺观测指标。
+6. **外部依赖**：用例依赖 GitHub / GHCR，抖动与缺陷需人工归因。
+7. **平台观测面板**：「Trace 分析」页签数据源未接通（Langfuse 有数据），已报工单；
+   不影响 F02 结论，该结论取的是 Langfuse API。
+8. **阶段七是推理不是实测**：空白 Ubuntu 复现发生在隔离改造之前，未在改造后复跑；
+   依据是改造只动验收侧前缀/端口/admin，生产默认值经单测与生产快照比对未变。
+9. **五例属后补覆盖**：`data02 / dep01 / dep06 / sec09 / sec10` 在 2026-12-01 之后才纳入验收矩阵。
+10. **探针镜像曾把 Langfuse key 写进 Dockerfile**（`22287be`，仓库公开）：该对 key 视同已泄露，
+    现版本改为构建参数注入，key 需在 Langfuse 侧删除重建。
+
+## 八、后续可选工作
+
+1. 子账户开通 IAM AK/SK 后补 Checkpoint 导出，并把 77 清零
+2. 沙箱回收阈值与容量观测指标
+3. 验收侧 Caddy 生命周期自动化（现为按需启动）
+4. 阶段六补第二轮重复采样，给出重复性区间
+5. 平台侧「Trace 分析」面板数据源修复后的复验（工单跟踪）

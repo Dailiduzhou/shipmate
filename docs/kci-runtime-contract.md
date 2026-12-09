@@ -142,6 +142,8 @@ ENV_FILE=$HOME/.config/kci-bridge/bridge.env tools/kci-bridge/deploy.sh native s
 
 反向 agent 必须主动出网回连桥，因此本地后端 SEC07 的「默认全断 / 出网拒绝」判据不适用于 KCI 反向后端。该后端使用 `NetworkEgress=allowed-by-design`，探针仅记录接口与可达性观察，不把该设计内出网记为 violations；验收报告必须单独登记这一口径，不得写成 `denied`。
 
+> 本节是**判据适用性**登记；具体判据与实测结论见下节「SEC07 在 KCI 反向后端的适用性（2026-12-09 实测）」，两节合起来读，不冲突。
+
 模板固定 `kci-agent:latest` 时无需改控制台（见「latest 热更」）；`tools/kci-agent/build-and-push.sh <tag>` 会注入 `AGENT_VERSION=<tag>`，用独立 tag 时才需要把模板指向它。
 
 ## SEC07 在 KCI 反向后端的适用性（2026-12-09 实测）
@@ -163,12 +165,10 @@ PRD FR-04 明确「反向 agent 回连部署显式使用 `allowed-by-design`，�
 
 ### deploy 套件在 KCI 后端的验证状态
 
-`tests/acceptance/run.py --stage` 可用 KCI 后端起来（`SHIPMATE_BUILDEXECD_BACKEND=kci` + `SHIPMATE_KCI_*`），buildexecd 能正常启动并连桥。但 DEP06 这类用例还需要「授权发布源」：
+2026-12-09 已全量跑通：DEP01-08 + DATA01-03 共 11 套 / 134 条 checks，首轮
+`20261209T073343Z-deploy`、回归 `20261209T111735Z-deploy` 均全 PASS，见
+[`docs/kci-backend-results.md`](kci-backend-results.md)。
 
-```
-SHIPMATE_RELEASE_MODE=fixture 时，fixture 服务起来了却对 deployer 请求的
-repository id 返回 404，说明 stage.json 里留的是历史 repo id，需要
-SHIPMATE_RELEASE_SEED 或完整 GitHub ops-repo 链重新播种。
-```
-
-这属于**环境缺口（77）而非后端缺陷**：KCI 后端本身已通过 SEC07 负面子集与 `kci_live_test.go` 的 Create/Exec/ObservePolicy/Export 验证。要在 KCI 上跑完整 deploy 套件，需先按 `tests/acceptance/AGENTS.md` 播种授权发布源。
+早前「fixture 对 deployer 请求的 repository id 返回 404、整套变 77」的原因是宿主策略与 stage fixture
+不一致，已修在 harness（`tests/acceptance/harness/hostpolicy.py` 起服务前比对 repo id，不一致直接 77 并点名
+`SHIPMATE_HOST_POLICY`）。复跑前仍需留意的四件事见 `kci-backend-results.md` 的「重跑前提」。

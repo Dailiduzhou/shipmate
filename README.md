@@ -52,6 +52,15 @@ flowchart LR
 | [**PRD.md**](./PRD.md) | 产品需求（FR-01–08）、核心 JSON 数据契约（`manifest` / `candidate` / `requests/prod` / `journal` / `deploy-events`）与验收矩阵 |
 | [**implementation.md**](./implementation.md) | 三仓拓扑集成、全局凭证归属表、统一错误码字典、七阶段推进路线与十道硬门禁（`F01–F10`） |
 
+交付与验收入口（先读索引）：
+
+| 文档 | 内容定位 |
+| --- | --- |
+| [**docs/README.md**](./docs/README.md) | 文档索引：按「第一次进来读什么」排序 |
+| [**docs/delivery.md**](./docs/delivery.md) | 交付说明：交付物、验收结论、复现路径、残留风险 |
+| [**docs/acceptance-report.md**](./docs/acceptance-report.md) | 验收报告：22 套用例、阶段六七、KCI 后端补验、证据边界 |
+| [**docs/handoff.md**](./docs/handoff.md) | 接手说明：环境拓扑、怎么跑验收、已知的坑、待办 |
+
 ### 2. 各模块目录与专属规范
 
 | 模块目录 | 专属文档 | 模块职责概要 |
@@ -71,7 +80,7 @@ flowchart LR
 
 ## 三、标准化开发与验证命令（`Makefile` 契约）
 
-当前实现可运行 `make self-check` 与 `make dev-up` → `make smoke` → `make dev-down`。`self-check` 运行 Go 单测、分析器回归、迁移门禁黑盒用例和自举计划，不启动生产服务。下面的 `verify-*` 和 `evidence-pack` 是全链路验收契约，尚未接入当前 Makefile。
+当前实现可运行 `make self-check` 与 `make dev-up` → `make smoke` → `make dev-down`。`self-check` 运行 Go 单测、分析器回归、迁移门禁黑盒用例和自举计划，不启动生产服务。`make stage` / `verify-sec` / `verify-deploy` / `verify-dr` / `evidence-pack` 是全链路验收入口，已接入 Makefile，但需要真实宿主、镜像仓库与云沙箱；复现步骤见 [`docs/delivery.md`](./docs/delivery.md) 第四节。
 
 ```bash
 # 本地无秘密闭环（仅使用 student-app/config/example.yaml）

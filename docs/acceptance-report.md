@@ -5,12 +5,16 @@
 Agent-in-the-Loop 容器化持续交付系统在单台 Linux 云主机上完成交付验收：
 
 - **22 套验收用例全部通过**（SEC01–10、DEP01–07、DATA01–03、OPS01–02），244 条 checks，零失败
+  （封版后补充的 DEP08 唤醒闭环 44 条 checks 另行记在验证计划，计入总数即为 23 套 / 288 条）
 - **阶段六：20 轮连续真实获批发布，20 轮一次上线成功**（判据 ≥19/20；隔离改造后重跑一轮，20/20）
 - **阶段七：空白 Ubuntu 主机按文档从零复现成立**
-- 生产当前 `active_generation=60`、`active_slot=green`、`manual_required=false`，
-  内部与外部 `/readyz` 均为 200
+- 生产当前 `active_generation=80`、`active_slot=green`、`manual_required=false`
+  （12-02 阶段六开跑前为 60，20 轮重跑后到 80，其后无新增发布，见第十节），内部与外部 `/readyz` 均为 200
 
 22 套用例与阶段六（20 轮重跑）的运行目录均产生于验收环境隔离改造**之后**（12-02）；阶段七的证据产生于改造之前，边界见第六节。
+
+> 2026-12-09 追加：KCI 沙箱后端（反向后端）跑通同一套用例的 DEP01-08 + DATA01-03 共 **11 套 / 134 条 checks 全 PASS**，
+> 并补验了 A2 唤醒与 F02 上下文上报，见第十二节。本报告第一节的数字（22 套 / 244 checks）指本地 sandbox 后端。
 
 ## 二、验收环境
 
@@ -169,3 +173,24 @@ KCI 反向 agent 必须主动出网回连桥，本地后端 SEC07 的「默认�
 私网），并有正向对照，**判 PASS**；证据与判据固化在 `internal/sandbox/kci_live_test.go`，
 详见 [`docs/kci-runtime-contract.md`](kci-runtime-contract.md) 的「SEC07 在 KCI 反向后端的适用性」。
 仍不适用的只有「任意公网出站全拒」，该残留风险在上一段登记，不掩盖。
+
+## 十二、KCI 沙箱后端补验（2026-12-09）
+
+本地 sandbox 后端（namespaces + 白名单代理）之外的第二种后端：金山云 KCI 沙箱 + 自建反向 agent 通道。
+
+| 项 | 结果 | 证据 |
+| --- | --- | --- |
+| DEP01-08 + DATA01-03（11 套 / 134 checks） | 全 PASS，零失败 | run `20261209T073343Z-deploy`（首轮全量）、`20261209T111735Z-deploy`（回归复跑），见 [`docs/kci-backend-results.md`](kci-backend-results.md) |
+| DEP07 通道断连告警 | PASS 14/14，回退 8.6s，独立通道送达含回退标识与 runbook | run `20261209T031852Z-deploy` |
+| SEC07（PRD 五类目标） | PASS，五类目标全拒 + 正向对照通，真机 71s | `internal/sandbox/kci_live_test.go` |
+| F03 审计 | 自有链式审计（42 条，含 seq/prev_hash）+ 平台 Trace 双证 | `buildexecd -audit` |
+| A2 唤醒 | PASS，平台网关原样透传 `resume/branch/reason/event` | 自建镜像运行时实测 |
+| F02 上下文 | PASS，平台 Langfuse 完整保存 `input`/`output` 原文 | Langfuse trace `probe.turn` |
+| session 并发 | 40 并发全 200；同 session 10 并发 1s 无阻塞 | 实测，未测到上限 |
+| Checkpoint 导出 | 77，平台断点恢复仅支持 CLI 部署的 LangGraph 系框架，验收账号为子账户无 AK/SK | 见 `kci-backend-results.md` 未验证项 |
+
+差异说明：本地后端的「沙箱出网全拒」判据在反向后端不成立（沙箱必须回连桥），
+按 PRD FR-04 的 `allowed-by-design` 豁免口径改为判五类具体目标；该残留风险不掩盖。
+
+结论：KCI 后端的用例覆盖面是本地后端的子集（不含 SEC 全套与 OPS），
+两者合起来不改变第一节的交付结论，但补充了「换后端仍成立」的证据。
