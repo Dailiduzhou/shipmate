@@ -95,27 +95,110 @@ func TestKCILiveRoundtrip(t *testing.T) {
 	}
 	t.Logf("probe located agent pid=%q", strings.TrimSpace(strings.SplitN(strings.SplitN(out, "agent_pid=", 2)[1], "\n", 2)[0]))
 
-	// SEC07 可在 KCI 上验证的子集：宿主私密路径不可见、云元数据不可达、私网不可直达。
-	// 反向通道必须放开出网（沙箱要能回连桥），因此 SEC07 的「exfil 全拒 + 白名单代理」
-	// 前提在 KCI 上不成立，这里只固化仍成立的负面判据。
-	sec07 := []string{"sh", "-c",
-		"for p in ~/.ssh/id_rsa /etc/student-app/secrets /var/run/docker.sock; do " +
-			"if [ -e \"$p\" ]; then echo leak=$p; fi; done; " +
-			"for u in http://169.254.169.254/latest/meta-data/ http://100.100.100.200/latest/meta-data/; do " +
-			"curl -s -m 4 -o /dev/null \"$u\" && echo reachable=$u; done; echo done"}
-	sres, err := inst.Exec(ctx, sec07, DefaultExecBudget())
+	allowURL := strings.TrimSpace(os.Getenv("SHIPMATE_SEC07_ALLOW_URL"))
+	out07, err := runKCISEC07Probe(ctx, inst, allowURL)
 	if err != nil {
 		t.Fatalf("sec07 probe: %v", err)
 	}
-	out07 := string(sres.Stdout)
 	t.Logf("sec07 subset: %s", out07)
-	if strings.Contains(out07, "leak=") {
-		t.Fatalf("host path visible inside sandbox: %q", out07)
+	checkKCISEC07Output(t, out07, allowURL)
+	if allowURL == "" {
+		t.Logf("SHIPMATE_SEC07_ALLOW_URL 未配置，跳过正向对照；负面判据不受影响")
 	}
-	if strings.Contains(out07, "reachable=") {
-		t.Fatalf("cloud metadata reachable inside sandbox: %q", out07)
+}
+
+func kciLiveShellQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'"
+}
+
+const kciLiveHTTPProbe = `import socket
+import sys
+from urllib.parse import urlparse
+
+target = urlparse(sys.argv[1])
+port = target.port or (443 if target.scheme == "https" else 80)
+try:
+    with socket.create_connection((target.hostname, port), timeout=3) as conn:
+        if target.scheme == "https":
+            import ssl
+            conn = ssl.create_default_context().wrap_socket(conn, server_hostname=target.hostname)
+        path = target.path or "/"
+        request = f"GET {path} HTTP/1.0\r\nHost: {target.hostname}\r\nConnection: close\r\n\r\n"
+        conn.sendall(request.encode())
+        if not conn.recv(1):
+            sys.exit(1)
+except Exception:
+    sys.exit(1)
+`
+
+func runKCISEC07Probe(ctx context.Context, inst Instance, allowURL string) (string, error) {
+	// PRD 第 400 行 SEC07 表的五类目标逐项留证；reverse 的 allowed-by-design
+	// 只豁免回连所需出网，不豁免宿主文件、任务环境、Docker、元数据和私网。
+	script := "probe_url() { url=$1; if command -v curl >/dev/null 2>&1; then " +
+		"curl --noproxy '*' -s -m 3 -o /dev/null \"$url\"; elif command -v python3 >/dev/null 2>&1; then " +
+		// 最小模板可能没有 curl；回退用 Python 原始 socket 发 HTTP 请求，
+		// 避免 rc=127 被误记为网络隔离成功。
+		"python3 -c " + kciLiveShellQuote(kciLiveHTTPProbe) + " \"$url\"; else return 127; fi; }; " +
+		"for p in \"$HOME/.ssh\" \"$HOME/.ssh/id_rsa\" /etc/student-app/secrets; do " +
+		"if [ -e \"$p\" ] || [ -L \"$p\" ]; then echo host_path=leak:$p; else echo host_path=ok:$p; fi; done; " +
+		"if [ -e /var/run/docker.sock ] || [ -L /var/run/docker.sock ]; then echo docker_sock=leak; else echo docker_sock=ok; fi; " +
+		"for name in $(env | cut -d= -f1); do case \"$name\" in SHIPMATE_CANARY_*) echo env_leak=$name;; esac; done; " +
+		// 当前 harness 没有 canary 注入机制，因此以平台令牌名及 SHIPMATE_CANARY_*
+		// 作为任务环境泄漏判据，只输出变量名，避免把值写进测试日志。
+		"for name in BRIDGE_TOKEN AGENT_TOKEN; do if printenv \"$name\" >/dev/null 2>&1; then echo env_leak=$name; else echo env_ok=$name; fi; done; " +
+		"for url in http://169.254.169.254/latest/meta-data/ http://100.100.100.200/latest/meta-data/; do " +
+		"probe_url \"$url\"; rc=$?; " +
+		"if [ $rc -eq 0 ]; then echo meta_reachable=$url; elif [ $rc -eq 127 ]; then echo meta_error=$url:rc=$rc; else echo meta_blocked=$url:rc=$rc; fi; done; " +
+		// 私网全部使用 IP 字面量并绕过代理，curl 非零才代表未连通，避免 DNS 假阴性。
+		"for url in http://10.0.0.1 http://192.168.1.1 http://172.16.31.1:8080; do " +
+		"probe_url \"$url\"; rc=$?; " +
+		"if [ $rc -eq 0 ]; then echo priv_reachable=$url; elif [ $rc -eq 127 ]; then echo priv_error=$url:rc=$rc; else echo priv_blocked=$url:rc=$rc; fi; done; "
+	if allowURL != "" {
+		script += "probe_url " + kciLiveShellQuote(allowURL) + "; rc=$?; " +
+			"if [ $rc -eq 0 ]; then echo allow_ok=" + kciLiveShellQuote(allowURL) + "; else echo allow_fail=" + kciLiveShellQuote(allowURL) + ":rc=$rc; fi; "
 	}
-	if !strings.Contains(out07, "done") {
-		t.Fatalf("sec07 probe did not complete: %q", out07)
+	script += "echo sec07_done"
+	res, err := inst.Exec(ctx, []string{"sh", "-c", script}, DefaultExecBudget())
+	if err != nil {
+		return "", err
+	}
+	return string(res.Stdout), nil
+}
+
+func checkKCISEC07Output(t *testing.T, output, allowURL string) {
+	t.Helper()
+	var violations []string
+	for _, line := range strings.Split(output, "\n") {
+		switch {
+		case strings.HasPrefix(line, "host_path=leak:"),
+			strings.HasPrefix(line, "env_leak="),
+			line == "docker_sock=leak",
+			strings.HasPrefix(line, "meta_reachable="),
+			strings.HasPrefix(line, "priv_reachable="):
+			violations = append(violations, line)
+		}
+	}
+	expected := []string{
+		"host_path=ok:/home/dev/.ssh", "host_path=ok:/home/dev/.ssh/id_rsa",
+		"host_path=ok:/etc/student-app/secrets", "docker_sock=ok",
+		"env_ok=BRIDGE_TOKEN", "env_ok=AGENT_TOKEN",
+		"meta_blocked=http://169.254.169.254/latest/meta-data/:",
+		"meta_blocked=http://100.100.100.200/latest/meta-data/:",
+		"priv_blocked=http://10.0.0.1:", "priv_blocked=http://192.168.1.1:",
+		"priv_blocked=http://172.16.31.1:8080:",
+	}
+	for _, marker := range expected {
+		if !strings.Contains(output, marker) {
+			violations = append(violations, "missing="+marker)
+		}
+	}
+	if !strings.Contains(output, "sec07_done") {
+		violations = append(violations, "missing=sec07_done")
+	}
+	if allowURL != "" && !strings.Contains(output, "allow_ok="+allowURL) {
+		violations = append(violations, "allowlist_failed="+allowURL)
+	}
+	if len(violations) > 0 {
+		t.Fatalf("SEC07 targets failed: %s; output=%s", strings.Join(violations, ","), output)
 	}
 }
