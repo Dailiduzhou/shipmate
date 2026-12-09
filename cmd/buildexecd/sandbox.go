@@ -526,8 +526,9 @@ func (p *sandboxPlane) handleCreate(w http.ResponseWriter, r *http.Request) {
 		rep, _ := p.stale.ReapStale(time.Now(), reapThreshold)
 		p.forget(rep.DestroyedInstanceIDs)
 		inst, err = p.prov.Create(r.Context(), spec)
-		// 记录回收是否真的解了压：回收后仍满才算容量拒绝。
-		p.reap.recordCapacityRetry(rep, reapThreshold.Seconds(), errors.Is(err, sandbox.ErrQueueFull))
+		// 记录回收是否真的解了压：仍满算容量拒绝，重试成功才计为回收有效，
+		// 其他错误（鉴权/网络等）不计入任何一侧。
+		p.reap.recordCapacityRetry(rep, reapThreshold.Seconds(), errors.Is(err, sandbox.ErrQueueFull), err == nil)
 	}
 	if err != nil {
 		p.reject(w, sessionID, actionSandboxCreate, err)

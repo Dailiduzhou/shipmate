@@ -32,25 +32,26 @@ type reapSnapshot struct {
 	Rejected          uint64  `json:"rejected"`
 	LastReapIdleSecs  float64 `json:"last_reap_idle_seconds"`
 	LastDestroyed     int     `json:"last_destroyed"`
-	LastReapThreshold float64 `json:"last_reap_threshold_seconds"`
 }
 
-// recordCapacityRetry 记录一次容量重试：rep 为回收报告，rejected 表示回收后仍然满。
-// idleSecs 是本次回收中可回收实例的空闲时长下界（调用方按阈值估算），0 表示未回收。
-func (s *reapStats) recordCapacityRetry(rep sandbox.ReapReport, threshold float64, rejected bool) {
+// recordCapacityRetry 记录一次容量重试：rep 为回收报告，rejected 表示重试后仍然满。
+// retryOK 区分「重试成功」与其他错误：只有在回收后重试确实创建成功时才计入
+// Succeeded，避免把鉴权、网络等失败错误算成回收有效。
+func (s *reapStats) recordCapacityRetry(rep sandbox.ReapReport, threshold float64, rejected, retryOK bool) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.triggered++
-	if rejected {
+	switch {
+	case rejected:
 		s.rejected++
-	} else {
+	case retryOK:
 		s.succeeded++
 	}
+	// 其他错误既不进 Succeeded 也不进 Rejected：计数只反映容量语义。
 	s.lastDestroyed = len(rep.DestroyedInstanceIDs)
-	s.lastReapThreshold = threshold
 	if len(rep.DestroyedInstanceIDs) > 0 && threshold > 0 {
 		s.lastReapIdleSecs = threshold
 	} else {
@@ -69,7 +70,6 @@ func (s *reapStats) snapshot() reapSnapshot {
 		Succeeded:         s.succeeded,
 		Rejected:          s.rejected,
 		LastReapIdleSecs:  s.lastReapIdleSecs,
-		LastDestroyed:     s.lastDestroyed,
-		LastReapThreshold: s.lastReapThreshold,
+		LastDestroyed:    s.lastDestroyed,
 	}
 }
