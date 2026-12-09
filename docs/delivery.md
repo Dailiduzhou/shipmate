@@ -31,7 +31,7 @@ KCI 云沙箱 `kci`（反向 agent 长轮询通道）。
 | `internal/sandbox/kci_live_test.go` | KCI 后端真机判据（SEC07 五类目标 + 正向对照） |
 | `tools/agentkit-probe/` | AgentEngine 运行时探针镜像（A2 唤醒与内容上报实测用） |
 | `tools/langgraph-probe/` | LangGraph 运行时镜像（checkpoint 累积与状态原文实测用） |
-| 仓库 `evidence/summaries/` | 22 套用例摘要 + DEP08（44 checks）+ F10 异地恢复计时（含应用 Smoke），`.gitignore` 反忽略保留 |
+| 仓库 `evidence/summaries/` | 22 套用例摘要 + DEP08（KCI 与本地各 44 checks）+ F10 异地恢复计时（含应用 Smoke）+ F04 构建链 run 记录 + 平台能力探测结果，`.gitignore` 反忽略保留 |
 | 交付证据包（不入库，单独传输） | 完整 run 目录、控制台日志、生产探针日志、事故存档、内部材料（约 39M tar.gz，附 SHA256） |
 | 生产主机 `/opt/student-app`、`/var/lib/student-deployer`、`/etc/student-app` | 运行态、状态机、secrets |
 
@@ -75,7 +75,8 @@ PRD 9.1/9.2 的 22 套用例全 PASS；十道硬门禁中 F04 与 F10 已于 202
 F04  无特权构建    PASS。internal/builder/buildkit_live_test.go 在 Linux 宿主真跑：
                  OCI 层预置 -> rootlesskit --net=none 启动 buildkitd -> 构建候选归档 ->
                  docker load -> 契约黑盒（migrate/hardening/livez/readyz/version/smoke/SIGTERM）
-                 两次独立运行 110.57s / 113.74s（run 记录见 `evidence/summaries/f04-buildkit-live-run-record.txt`）；
+                 两次独立运行分别约 110.6s 与 113.6s，其中 113.6s 那次的 run 记录已入库
+                 （`evidence/summaries/f04-buildkit-live-run-record.txt`），另一次只有观测记录未归档；
                  build 失败与 contract 失败两类分类正确；
                  job 目录、runDir、容器、候选镜像、buildkitd 进程均零残留；
                  基础镜像本机既有时不删除、只记日志（共享宿主上不假定镜像可删）
@@ -84,7 +85,7 @@ F10  异地备份恢复  PASS。备份经 age 加密上传对象存储，空白 
                  行数与迁移版本逐项断言通过，应用容器 /livez /readyz /version 与
                  /internal/smoke 全过（app_smoke=pass，t_smoke=1s），
                  篡改期望 SHA256 的负向用例 exit 1 并打印期望/实际两个值；
-                 正反两向的镜像引用、备份时刻、对象存储路径与 PG 版本都记在
+                 正向的镜像引用、备份时刻、对象存储路径与 PG 版本都记在
                  `evidence/summaries/f10-remote-restore-20261210.json`
 ```
 
@@ -93,12 +94,18 @@ F02 的判据是「模型上下文原文可被平台侧读取」，而平台观�
 （控制面无观测查询动作、Langfuse 项目级密钥不能跨项目使用），因此判据核心缺证据。
 已分别验证的子项：Code 运行时可用、同 session 记忆成立、网关不拒绝 resume 类字段、
 自建镜像运行时上平台 Langfuse 能保存 input/output 原文。
-另有平台托管 checkpoint 存储不存在这一限制：F02 见下方「唯一未验证项」与残留风险第 10 条，
+另有平台托管 checkpoint 这一限制：两项都列在下方「未验证项」，F02 另见残留风险第 10 条，
 checkpoint 见残留风险第 1 条。
 
-### 唯一未验证项
+### 未验证项
 
 ```
+F02 真实 AgentEngine 段   77
+原因   判据要求「平台侧可读模型上下文原文」，但平台无观测查询接口，
+       Langfuse 项目级密钥只在控制台可见；可读内容能力已在自建镜像运行时上验证
+补齐   拿到该 Agent 观测项目的密钥后可复验：跑一轮对话 -> 读 /api/public/traces
+       看 input/output 是否落库
+
 Checkpoint 导出   77
 原因   平台断点恢复仅支持 LangGraph / LangChain / DeepAgent / ADK，且必须用
        AgentEngine CLI 部署（agentengine.yaml 声明 framework）；控制台创建自定义镜像
@@ -107,7 +114,8 @@ Checkpoint 导出   77
        控制面 `DescribeAgentCheckpoints` / `ListCheckpoints` / `ResumeAgent` 等动作一律返回
        「action 或版本不合法」，运行日志显示会话状态落在容器本地（SQLite）；平台自带托管运行时
        用的是 `dsh-native` 而非 LangGraph。这不等于平台绝对没有该能力（也可能是权限或版本差异），
-       探测脚本与输出见 `tools/agentengine-probe/`。运行时侧 checkpoint 累积与状态原文可读
+       探测脚本见 `tools/agentengine-probe/probe.sh`，输出见
+`evidence/summaries/agentengine-capability-probe-20261210.json`。运行时侧 checkpoint 累积与状态原文可读
        已由 `tools/langgraph-probe` 实测
 ```
 
@@ -230,9 +238,9 @@ Langfuse 探针项目的 pk/sk（曾以明文进过公开仓库；2026-12-09 已
    `GET /v1/sandboxes/stats` 只读端点（触发/成功/拒绝/最近销毁数），但尚无长期采集与告警。
 6. **外部依赖**：用例依赖 GitHub / GHCR，抖动与缺陷需人工归因。
 7. **异地备份的首次运行跳过了应用 Smoke**：首轮以 `--skip-app-smoke` 执行（本地 registry 镜像当时无
-   digest）；后续提供带 digest 的镜像重跑，应用容器 `livez`/`readyz`/`version`/`internal/smoke`
-   全过（`evidence/summaries/f10-remote-restore-20261210.json` 的 `app_smoke=pass`；
-   该 JSON 未记录镜像引用，镜像 digest 需从验证机记录追溯）。
+   digest）；后续用带 digest 的镜像重跑，应用容器 `livez`/`readyz`/`version`/`internal/smoke`
+   全过（`evidence/summaries/f10-remote-restore-20261210.json` 的 `app_smoke=pass`，
+   镜像引用记在该文件的 `positive_app_image` 字段）。
 8. **平台观测面板**：「Trace 分析」页签数据源未接通（Langfuse 有数据），已报工单；
    不影响 F02 结论，该结论取的是 Langfuse API。
 9. **阶段七是推理不是实测**：空白 Ubuntu 复现发生在隔离改造之前，未在改造后复跑；

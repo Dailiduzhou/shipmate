@@ -17,7 +17,8 @@
   },
   "app_smoke": "pass",
   "pass": true,
-  "fail_reason": ""
+  "fail_reason": "",
+  "t_smoke_seconds": 1
  },
  "positive_app_image": "127.0.0.1:5000/student-app@sha256:65b8018a73893d17dac5e8d5d0b5f1f9b925a2e92fc988de03693422b9b4fa3a",
  "positive_app_config": "prod-cfg-v2.yaml（db.host 由脚本改指向一次性恢复实例）",
@@ -29,6 +30,8 @@
   "tampered_expectation": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
   "actual_plain_sha256": "f64e4b9a45c37dc133b1a8e6f2e8db8b3805fc143396bf05cb34fbba29a2eb84",
   "exit_code": 1,
-  "tail": "[FAIL] SHA256 不匹配：期望 deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef，实际 f64e4b9a45c37dc133b1a8e6f2e8db8b3805fc143396bf05cb34fbba29a2eb84"
- }
+  "tail": "[FAIL] SHA256 不匹配：期望 deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef，实际 f64e4b9a45c37dc133b1a8e6f2e8db8b3805fc143396bf05cb34fbba29a2eb84",
+  "app_image": "同正向（负向在 SHA256 校验阶段即退出，未拉起应用容器）"
+ },
+ "positive_registry_note": "127.0.0.1:5000 为验收宿主上的回环 registry，不是内网地址"
 }
