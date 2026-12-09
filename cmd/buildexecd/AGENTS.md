@@ -165,7 +165,7 @@ type BuildExecutor interface {
 triggered              进入容量重试分支的次数
 succeeded              回收后重试创建成功的次数
 rejected               回收后仍然满、最终以 ERR_SANDBOX_CAPACITY 拒绝的次数
-last_reap_idle_seconds 最近一次成功回收的空闲阈值（秒），0 表示没有回收任何实例
+last_reap_idle_seconds 最近一次发生回收时的空闲阈值（秒），0 表示没有回收任何实例
 last_destroyed         最近一次回收销毁的实例数
 ```
 

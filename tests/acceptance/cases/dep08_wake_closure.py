@@ -10,9 +10,9 @@
 Broker 是 harness 的脚本化替身（离线无 LLM / GitHub），不属于本用例的判定对象。
 
 """
-# 注意：本用例大量使用 res.require(name, condition, expected, failure_note)，
-# 第 4 个参数是「条件不成立时的说明文案」，落到 summary.json 的 observed 字段里。
-# 判定以 ok 为准；读者不要把 observed 里的否定语句当成失败记录。
+# 注意：res.require(name, condition, expected, observed) 的第 4 个参数就是 observed。
+# 本用例有部分调用把「条件不成立时的说明文案」塞进了 observed 槽位，也有调用记录真实测量值，
+# 因此 summary.json 里的 observed 可能是否定语句。判定以 ok 字段为准。
 
 from __future__ import annotations
 

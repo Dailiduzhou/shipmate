@@ -19,10 +19,11 @@
 
 ## 字段语义（重要）
 
-`checks[].observed` 在多数用例中是实测值，但 `DEP08` 唤醒闭环沿用
-`res.require(name, condition, expected, failure_note)` 的写法：第 4 个参数是**条件不成立时的说明文案**，
-不是实测值。因此该用例的 `observed` 会出现「状态机被推进」「运行时 API Key 出现」这类语句，
-判定一律以 `ok` 字段为准，不要按字面理解成失败。
+`res.require(name, condition, expected, observed)` 的第 4 个参数就是 `observed`，成功与失败都会记录。
+`DEP08` 唤醒闭环有部分调用把**条件不成立时的说明文案**塞进了 `observed` 槽位，因此该用例的
+`observed` 里会出现「状态机被推进」「运行时 API Key 出现」这类否定语句，同时另一些调用记录的是真实
+测量值（如 `termination=ci_pending rounds=0 builds=1`）。判定一律以 `ok` 为准，不要按字面理解。
 
-目录内另有 2026-12-09 的 `dep08-*`（KCI 后端全量 run 中的唤醒闭环 44 条）
-与 2026-12-10 的 `f10-remote-restore-*`（异地备份恢复计时与 app_smoke 结果）。
+目录内另有 2026-12-09 的 `dep08-*`（KCI 后端全量 run 中的唤醒闭环 44 条，命名沿用 UTC 时间戳）
+与 `f10-remote-restore-*`（异地备份恢复计时与 app_smoke 结果，文件名用本地日期，
+JSON 内的 `restore_id` 才是 UTC）。

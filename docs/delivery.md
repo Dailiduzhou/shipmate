@@ -85,7 +85,8 @@ F10  异地备份恢复  PASS。备份经 age 加密上传对象存储，空白 
 ```
 
 因此当前口径是：**PRD 用例矩阵全 PASS；十道门禁九项 PASS，F02 真实 AgentEngine 段为 77**。
-另有平台托管 checkpoint 存储不存在这一限制，两者都见下方「唯一未验证项」与残留风险第 10 条。
+另有平台托管 checkpoint 存储不存在这一限制：F02 见下方「唯一未验证项」与残留风险第 10 条，
+checkpoint 见残留风险第 1 条。
 
 ### 唯一未验证项
 
@@ -156,14 +157,21 @@ buildexecd -sandbox-backend kci \
 ### F04 真机构建链（env-gated）
 
 ```bash
-# 需要 Linux 宿主 + rootlesskit/buildkitd/buildctl/docker；用专用非 root 账号运行
-# （root 没有 subuid 映射，rootlesskit 会直接失败）
+# 前提：Linux 宿主；PATH 上有 rootlesskit/buildkitd/buildctl/docker；
+#       另需 /usr/local/bin/buildctl、/usr/bin/docker 这两个绝对路径可用（测试内硬编码），
+#       以及 python3 与 bash（构建期包装脚本使用）。
+# 身份：用专用非 root 账号运行。以 root 运行时 rootlesskit 常因缺少 subuid 段而
+#       报 "no subuid ranges found"，测试会直接失败而不是跳过。
+# 源码：SOURCE 需含 vendor 与 .dockerignore；仓库不带 vendor，先执行
+#       `go -C student-app mod vendor`（需要网络）。
 export SHIPMATE_BUILDKIT_LIVE=1
 export SHIPMATE_BUILDKIT_LIVE_ROOT=/var/tmp/f04-work        # 工作目录（首次会拉基础镜像）
-export SHIPMATE_BUILDKIT_LIVE_SOURCE=/path/to/student-app   # 需含 vendor 与 .dockerignore
-export SHIPMATE_BUILDKIT_LIVE_PG_REF=<registry>/postgres:16@sha256:...   # 必须钉 digest
+export SHIPMATE_BUILDKIT_LIVE_SOURCE=/path/to/student-app   # 含 vendor 的源码树
+# PG 引用必须是 postgres:16 且钉 digest：契约库密码探针只在该组合下执行，
+# 换成其他 tag 会静默跳过该探针。
+export SHIPMATE_BUILDKIT_LIVE_PG_REF=<registry>/postgres:16@sha256:...
 export SHIPMATE_BUILDKIT_LIVE_GOLANG_REF=1.27.4-alpine       # 可选，默认即此值
-go test -count=1 -timeout 30m -run TestBuildkitLiveF04 -v ./internal/builder/
+go test -count=1 -timeout 45m -run TestBuildkitLiveF04 -v ./internal/builder/
 ```
 
 不设这些变量时该测试跳过并打印缺什么，不会在无宿主环境里假绿。同一 `ROOT` 不能并发跑两次
@@ -212,8 +220,9 @@ Langfuse 探针项目的 pk/sk（曾以明文进过公开仓库；2026-12-09 已
    `GET /v1/sandboxes/stats` 只读端点（触发/成功/拒绝/最近销毁数），但尚无长期采集与告警。
 6. **外部依赖**：用例依赖 GitHub / GHCR，抖动与缺陷需人工归因。
 7. **异地备份的首次运行跳过了应用 Smoke**：首轮以 `--skip-app-smoke` 执行（本地 registry 镜像当时无
-   digest）；后续用钉 digest 的镜像重跑，应用容器 `livez`/`readyz`/`version`/`internal/smoke`
-   全过（`evidence/summaries/f10-remote-restore-20261210.json` 的 `app_smoke=pass`）。
+   digest）；后续提供带 digest 的镜像重跑，应用容器 `livez`/`readyz`/`version`/`internal/smoke`
+   全过（`evidence/summaries/f10-remote-restore-20261210.json` 的 `app_smoke=pass`；
+   该 JSON 未记录镜像引用，镜像 digest 需从验证机记录追溯）。
 8. **平台观测面板**：「Trace 分析」页签数据源未接通（Langfuse 有数据），已报工单；
    不影响 F02 结论，该结论取的是 Langfuse API。
 9. **阶段七是推理不是实测**：空白 Ubuntu 复现发生在隔离改造之前，未在改造后复跑；
@@ -221,9 +230,10 @@ Langfuse 探针项目的 pk/sk（曾以明文进过公开仓库；2026-12-09 已
 10. **F02 真实 AgentEngine 段为 77**：平台托管 Code 运行时在子账户下因服务端自动创建调用密钥
     失败而不可用，A2/F02 的 PASS 仅在自建镜像运行时上成立。
 11. **DEP08 只有 KCI 后端那一份证据**：本地后端那次 run 的目录在验证机临时目录，已随环境清理丢失，
-    仓库内只有 KCI 全量 run 里的 44 条 checks；本地后端要复跑需按 `tests/acceptance` 的 DEP08 前置准备。
-12. **F01 / F05 只剩 run 记录没有产物**：真实 GitHub 审批与 GHCR 发布两次运行的归档路径在验证机临时
-    目录，已随环境清理丢失，仓库内只有 run 号与结论，无法逐条复查。
+    仓库内只有 KCI 全量 run 里的 44 条 checks；本地后端复跑需 `make stage` 先备好宿主，
+    并保证 `PATH` 有 go（DEP08 探针缺 go 时会记 ERROR 而不是跳过）。
+12. **F01 / F05 只剩结论文字**：真实 GitHub 审批与 GHCR 发布两次运行的归档都在验证机临时目录，
+    已随环境清理丢失；仓库内连 run 号都没有，只有结论，无法逐条复查。
 13. **F08 的外部端口扫描没有归档产物**：自举与端口扫描在隔离改造前执行，扫描输出未随证据包保存，
     当前只有结论文字；要复查需在空白实例重跑一次自举并做外部扫描。
 14. **五例属后补覆盖**：`data02 / dep01 / dep06 / sec09 / sec10` 在 2026-12-01 之后才纳入验收矩阵。
