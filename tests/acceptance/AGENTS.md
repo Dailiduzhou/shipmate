@@ -55,8 +55,8 @@ python3 tests/acceptance/run.py --suite sec --case SEC08     # 单用例
 **会话登记平面已接线**：`cmd/broker` 提供受限管理面（`BROKER_ADMIN_ADDR`/`BROKER_ADMIN_TOKEN`，仅回环、强制 Bearer），harness 通过 `SHIPMATE_BROKER_ADMIN_TOKEN` 携带同一令牌调用 `/admin/sessions`、`/revoke`、`/snapshots`（`snapshot_id = sha256(归档字节)`，与 `buildexecd` 同址）。
 
 **仍需真实环境**：本驱动不启动 broker/buildexecd/notifier 守护端（其启停与 GitHub 双仓、`production` 审批由运维环境提供），
-缺失时 `verify-*` 返回 `77`（未验证），不会假绿。完整前置清单与 `77` 原因对照见
-[`docs/handoff.md §九`](../../docs/handoff.md)。
+缺失时 `verify-*` 返回 `77`（未验证），不会假绿。宿主前置清单见
+[`docs/host-provisioning.md §12`](../../docs/host-provisioning.md)，`77` 原因对照由交付方保存。
 
 ---
 
