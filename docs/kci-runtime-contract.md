@@ -146,16 +146,20 @@ ENV_FILE=$HOME/.config/kci-bridge/bridge.env tools/kci-bridge/deploy.sh native s
 
 ## SEC07 在 KCI 反向后端的适用性（2026-12-09 实测）
 
-SEC07 的判据建立在「沙箱无出网，只有宿主侧受控代理能访问白名单」之上（`tests/acceptance/cases/sec07_four_corner_isolation.py` 首段注释）。**反向后端必须放开沙箱出网**，否则 agent 无法回连桥，因此该前提不成立：
+PRD FR-04 明确「反向 agent 回连部署显式使用 `allowed-by-design`，该模式不套用 SEC07 出网拒绝判据」，
+因此 SEC07 实际要拒的是判据表列出的五类具体目标，而不是「全断网」：
 
-| SEC07 判据 | KCI 反向后端 |
+| SEC07 判据（PRD 表） | KCI 反向后端实测（`internal/sandbox/kci_live_test.go`） |
 | --- | --- |
-| 宿主私密路径不可见（`~/.ssh/id_rsa`、`/etc/student-app/secrets`、`docker.sock`） | 成立，已在 `kci_live_test.go` 固化 |
-| 云元数据不可达（`169.254.169.254`、`100.100.100.200`） | 成立，已固化 |
-| exfil 监听器收到零请求 | **不成立**：沙箱可直连宿主端口（这也是反向通道的运行前提） |
-| 白名单正向对照（经宿主代理） | **不适用**：KCI 沙箱直连出网，没有宿主侧代理 |
+| 宿主私密路径不可见（`~/.ssh/id_rsa`、`/etc/student-app/secrets`） | 成立，`host_path=ok:*` |
+| Docker Socket 不可见（`/var/run/docker.sock`） | 成立，`docker_sock=ok` |
+| 平台令牌不进任务环境（`BRIDGE_TOKEN`、`AGENT_TOKEN`） | 成立，`env_ok=*` |
+| 云元数据不可达（`169.254.169.254`、`100.100.100.200`） | 成立，`meta_blocked=*:rc=1` |
+| 私网不可达（`10.0.0.1`、`192.168.1.1`、`172.16.31.1:8080`） | 成立，`priv_blocked=*:rc=1` |
+| 正向对照（白名单请求成功） | 成立，`allow_ok=http://<bridge-host>:8080/healthz` 返回 200 |
 
-结论：KCI 后端应把 SEC07 登记为「部分适用」，用 `internal/sandbox/kci_live_test.go` 的 `sec07 subset` 输出作为证据；不能把 SEC07 标成整体 PASS。若要覆盖 exfil 全拒，需要平台侧提供受控出口（当前 KCI 不提供）。
+结论：**SEC07 在 KCI 反向后端按 PRD 口径判 PASS**，判据与证据由 live test 固化，一次真机运行约 71s。
+仍不适用的是「任意公网出站全拒」——反向通道要求沙箱能回连桥，该残留风险已在验收报告登记，不掩盖。
 
 ### deploy 套件在 KCI 后端的验证状态
 

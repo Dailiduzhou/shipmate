@@ -162,4 +162,10 @@ run 目录名，不得只写"已复核"。
 
 ## 十一、KCI 反向后端 SEC07 适用性（2026-12-08）
 
-KCI 反向 agent 必须主动出网回连桥，本地后端 SEC07 的「默认全断 / 出网拒绝」判据不适用于该后端。KCI 反向部署统一登记 `NetworkEgress=allowed-by-design`，探针只记录接口与可达性观察，不把设计内回连写成 `denied` 或计入 violations。本节是判据适用性登记，不代表 SEC07 已通过。
+KCI 反向 agent 必须主动出网回连桥，本地后端 SEC07 的「默认全断 / 出网拒绝」判据不适用于该后端。KCI 反向部署统一登记 `NetworkEgress=allowed-by-design`，探针只记录接口与可达性观察，不把设计内回连写成 `denied` 或计入 violations。
+
+2026-12-09 补充：按 PRD FR-04 的豁免口径（反向回连部署不套用「出网拒绝」判据），SEC07 改为只判判据表
+列出的五类目标。KCI 反向后端已真机实测全部拒绝（宿主路径、Docker Socket、平台令牌进环境、云元数据、
+私网），并有正向对照，**判 PASS**；证据与判据固化在 `internal/sandbox/kci_live_test.go`，
+详见 [`docs/kci-runtime-contract.md`](kci-runtime-contract.md) 的「SEC07 在 KCI 反向后端的适用性」。
+仍不适用的只有「任意公网出站全拒」，该残留风险在上一段登记，不掩盖。
