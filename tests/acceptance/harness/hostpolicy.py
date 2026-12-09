@@ -77,6 +77,43 @@ def build(cfg) -> dict:
     }
 
 
+def assert_policy_matches(cfg) -> None:
+    """校验运行期读到的宿主策略与 fixture 服务的 repo id 一致。
+
+    策略文件路径由 ``SHIPMATE_HOST_POLICY``（缺省落在 ``SHIPMATE_HOST_CONF_DIR`` 下）决定。
+    当它指到生产 ``/etc/student-app/host-policy.json`` 时，deployer 要求的是真实 repo id，
+    而 stage-owned fixture 只服务固定 id，表现为 ``resolve repository ...: 404`` +
+    ``ERR_MANIFEST_FETCH_FAILED``（exit 12，整个套件 77），症状离根因很远。
+    因此这里提前比对并在不一致时点名 ``SHIPMATE_HOST_POLICY``；策略文件不存在时保持
+    既有行为（由 deployer 自己的 fail-closed 报错），不在此处提前抛。
+    """
+    deployer = getattr(cfg, "deployer", None)
+    policy_file = getattr(deployer, "policy_file", None)
+    if not policy_file:
+        # 离线单测用 SimpleNamespace 构造最小 cfg，无策略文件可比对。
+        return
+    path = Path(policy_file)
+    try:
+        policy = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(policy, dict):
+        # 合法 JSON 但不是对象（null/数组/字符串）交给 deployer 自己的严格解码报错。
+        return
+    ids = repo_ids(cfg)
+    fields = ("app_repo_id", "ops_repo_id", "release_workflow_id")
+    diff = [f"{f}: policy={policy.get(f)!r} fixture={ids[f]!r}"
+            for f in fields if str(policy.get(f, "")) != str(ids[f])]
+    if diff:
+        raise EnvNotProvisioned(
+            f"host policy repo ids disagree with the release fixture ({path}): "
+            + "; ".join(diff)
+            + " — fixture 模式需要把 SHIPMATE_HOST_POLICY（或 SHIPMATE_HOST_CONF_DIR）"
+              "指到 stage 内的 conf 目录；要复用别的宿主策略，image 前缀、config revision "
+              "与 backup sha256 也得跟 fixture 一致，否则会推到 ERR_MANIFEST_UNAUTHORIZED",
+            "SHIPMATE_HOST_POLICY")
+
+
 def write(cfg, path) -> dict:
     policy = build(cfg)
     p = Path(path)

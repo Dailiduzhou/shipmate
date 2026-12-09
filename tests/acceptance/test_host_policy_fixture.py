@@ -280,6 +280,30 @@ class FixtureReleaseModeTest(unittest.TestCase):
         finally:
             factory.close()
 
+    def test_fixture_refuses_mismatched_host_policy(self):
+        """策略 id 与 fixture 不一致时，必须在绑端口前 77 并点名 SHIPMATE_HOST_POLICY。
+
+        真实故障形态是 deployer 侧 `resolve repository ...: 404` + exit 12，
+        整个套件 77；这里锁住「提前拦下」这个接线不被误删。
+        """
+        policy = self.dir / "host-policy.json"
+        policy.write_text(json.dumps({
+            "app_repo_id": hostpolicy.FIXTURE_APP_REPO_ID,
+            "ops_repo_id": "1475104729",
+            "release_workflow_id": hostpolicy.FIXTURE_RELEASE_WORKFLOW_ID,
+        }), encoding="utf-8")
+        self.cfg.deployer.policy_file = policy
+        factory = ReleaseFactory(self.cfg, self.ev)
+        try:
+            with self.assertRaises(EnvNotProvisioned) as ctx:
+                factory.fixture_base_url
+            msg = str(ctx.exception)
+            self.assertIn("SHIPMATE_HOST_POLICY", msg)
+            self.assertIn("ops_repo_id", msg)
+            self.assertIsNone(factory._fixture)
+        finally:
+            factory.close()
+
     def test_generation_is_monotonic_across_mints(self):
         factory = ReleaseFactory(self.cfg, self.ev)
         try:

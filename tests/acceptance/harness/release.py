@@ -117,6 +117,7 @@ class ReleaseFactory:
         if self.mode != "fixture":
             return ""
         if self._fixture is None:
+            hostpolicy.assert_policy_matches(self.cfg)
             ids = hostpolicy.repo_ids(self.cfg)
             self._fixture = ReleaseFixture(
                 ops_repo_id=int(ids["ops_repo_id"]),
