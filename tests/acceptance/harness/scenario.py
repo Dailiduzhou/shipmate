@@ -255,13 +255,17 @@ class DeployScenario:
         d = Path(self.cfg.deployer.state_dir)
         archive = self.cfg.stage_dir / "logs" / f"state-archive-{time.strftime('%H%M%S')}"
         archive.mkdir(parents=True, exist_ok=True)
-        for name in ("journal.json", "state.json",
-                     "alerts.jsonl.offset", "alerts.jsonl.lock"):
+        for name in ("journal.json", "state.json"):
             src = d / name
             if src.exists():
                 shutil.move(str(src), str(archive / name))
         for f in d.glob("*.jsonl"):
             shutil.move(str(f), str(archive / f.name))
+        # 先让内容失效、最后让游标失效，避免中断留下新内容配旧游标。
+        for name in ("alerts.jsonl.offset", "alerts.jsonl.lock"):
+            src = d / name
+            if src.exists():
+                shutil.move(str(src), str(archive / name))
         conf = Path(self.cfg.deployer.conf_dir)
         for name in ("Caddyfile", "Caddyfile.prev", "Caddyfile.next"):
             src = conf / name
