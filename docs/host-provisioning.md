@@ -357,7 +357,7 @@ sudo install -d -m 700 /etc/kci-bridge
 sudo tee /etc/kci-bridge/bridge.env >/dev/null <<'EOF'
 BRIDGE_TOKEN=<随机串，0400 落盘给 buildexecd>
 AGENT_TOKEN=<反向 agent 独立令牌>
-KCI_TEMPLATE_ID=13763f74-c8c9-4975-acf5-1fedbc9a5f08
+KCI_TEMPLATE_ID=<template-id>
 KCI_API_KEY=<KCI API Key>
 EXEC_MODE=reverse
 # 仅 envd fallback 使用；reverse 以 agent hello 回报的 HOME 为准
@@ -372,7 +372,7 @@ sudo install -m 0400 -o buildexecd /dev/null /etc/shipmate/kci-token
 # 3) buildexecd 启动参数追加
 #   -sandbox-backend kci -kci-base-url http://<bridge>:8080 \
 #   -kci-token-file /etc/shipmate/kci-token \
-#   -kci-template shipmate=13763f74-c8c9-4975-acf5-1fedbc9a5f08 \
+#   -kci-template shipmate=<template-id> \
 #   -kci-sandbox-home /home/dev -kci-sandbox-uid 1000 \
 #   -kci-egress-policy allowed-by-design
 

@@ -5,7 +5,7 @@
 事故现场存档，约 72M）不入库，`.gitignore` 已排除 `evidence/` 与 `evidence-pack/`，需要时向验证方索取。
 
 - 结论与边界：`docs/acceptance-report.md`
-- 判据定义：`docs/verification-plan.md`
+- 判据定义：验证计划由交付方保存，不随仓库公开
 - 环境搭建与运维红线：`docs/host-provisioning.md`
 
 | 类别 | 套件 |

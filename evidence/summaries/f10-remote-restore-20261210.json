@@ -1,0 +1,20 @@
+{
+  "restore_id": "student-dr-20261209T232233Z",
+  "restore_started_at_epoch": 1796858553,
+  "database": "student_app",
+  "backup_path": "/tmp/student-dr.6aIdqn/downloaded.dump.age",
+  "backup_sha256": "f64e4b9a45c37dc133b1a8e6f2e8db8b3805fc143396bf05cb34fbba29a2eb84",
+  "backup_size_bytes": 6043,
+  "schema_migrations_max_version": 2,
+  "table_rows": {"schema_migrations":2,"smoke_probes":0,"tasks":58},
+  "app_smoke": "pass",
+  "t_decrypt_seconds": 0,
+  "t_restore_seconds": 1,
+  "t_smoke_seconds": 0,
+  "rto_seconds": 5,
+  "rto_budget_seconds": 3600,
+  "rpo_seconds": 35115,
+  "rpo_budget_seconds": 86400,
+  "pass": true,
+  "fail_reason": ""
+}

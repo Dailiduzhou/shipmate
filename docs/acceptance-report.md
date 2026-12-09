@@ -5,7 +5,8 @@
 Agent-in-the-Loop 容器化持续交付系统在单台 Linux 云主机上完成交付验收：
 
 - **22 套验收用例全部通过**（SEC01–10、DEP01–07、DATA01–03、OPS01–02），244 条 checks，零失败
-  （封版后补充的 DEP08 唤醒闭环 44 条 checks 另行记在验证计划，计入总数即为 23 套 / 288 条）
+  （封版后补充 DEP08 唤醒闭环 44 条 checks，计入即为 23 套 / 288 条；DEP08 的本地后端 run
+  在交付方证据包内，KCI 后端的 44 条见第十二节，两者不重复计入 244 条）
 - **阶段六：20 轮连续真实获批发布，20 轮一次上线成功**（判据 ≥19/20；隔离改造后重跑一轮，20/20）
 - **阶段七：空白 Ubuntu 主机按文档从零复现成立**
 - 生产当前 `active_generation=80`、`active_slot=green`、`manual_required=false`
@@ -27,7 +28,7 @@ Agent-in-the-Loop 容器化持续交付系统在单台 Linux 云主机上完成�
 | 沙箱 | 独立系统账号 + namespaces + 白名单 egress 代理 |
 
 生产与验收的每一项运行时资源（compose 工程名前缀、槽位端口、数据库、DB 网络、Caddy admin 端口）
-都有独立默认值，接手文档中列明（详细记录由交付方单独保存，不随仓库公开）。
+都有独立默认值，具体默认值见交付方保存的接手文档。
 
 ## 三、用例结果
 
@@ -186,7 +187,7 @@ KCI 反向 agent 必须主动出网回连桥，本地后端 SEC07 的「默认�
 | A2 唤醒 | PASS，平台网关原样透传 `resume/branch/reason/event` | 自建镜像运行时实测 |
 | F02 上下文 | PASS，平台 Langfuse 完整保存 `input`/`output` 原文 | Langfuse trace `probe.turn` |
 | session 并发 | 40 并发全 200；同 session 10 并发 1s 无阻塞 | 实测，未测到上限 |
-| Checkpoint 导出 | 77，平台断点恢复仅支持 CLI 部署的 LangGraph 系框架，验收账号为子账户无 AK/SK | 见交付方保存的未验证项清单 |
+| Checkpoint 导出 | 77（平台侧无此能力）：控制面无 checkpoint 相关动作，平台自带托管运行时为 `dsh-native`；运行时侧 checkpoint 累积与状态原文已实测 | 平台无托管 checkpoint 存储，运行时侧 checkpoint 已实测 |
 
 差异说明：本地后端的「沙箱出网全拒」判据在反向后端不成立（沙箱必须回连桥），
 按 PRD FR-04 的 `allowed-by-design` 豁免口径改为判五类具体目标；该残留风险不掩盖。

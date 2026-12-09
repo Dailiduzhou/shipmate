@@ -47,7 +47,7 @@ JSON 操作直接复用原 REST JSON 结果。`read_file` 与 `export` 的原始
 
 ## 反向 agent 通道
 
-`cn-beijing-6.instance.sandbox.ksyun.com` 在 ks 与平台运行时内均 DNS 失败，e2b SDK 的 exec/file 无法到达 envd。反向通道让沙箱内 agent 主动连接桥的 `/agent/*` 端点，桥不再依赖 envd 执行操作。
+`<kci-instance-domain>` 在 ks 与平台运行时内均 DNS 失败，e2b SDK 的 exec/file 无法到达 envd。反向通道让沙箱内 agent 主动连接桥的 `/agent/*` 端点，桥不再依赖 envd 执行操作。
 
 - `EXEC_MODE=reverse` 为默认模式；`EXEC_MODE=envd` 保留原 SDK 直连路径。reverse 创建时开启沙箱出站供 agent 回连，`network_mode` 字段保留既有 Go REST 形状。
 - agent 启动后携带 `Authorization: Bearer <AGENT_TOKEN>` 发送 `POST /agent/hello`，并回报自己的 `HOME`；随后以 `POST /agent/task` 长轮询任务，`204` 表示空转；执行后通过 `POST /agent/result` 回传 `exit_code`、base64 输出、截断标记与错误文本。agent 镜像通过 `ARG AGENT_TOKEN` 在构建时写入该值，镜像只进入私有 KCR。
@@ -55,7 +55,7 @@ JSON 操作直接复用原 REST JSON 结果。`read_file` 与 `export` 的原始
 - 每个 agent 同时只允许一个长轮询和一个在途任务；重复轮询或任务结果不匹配返回 409。任务响应在传输中丢失时，agent 下一次轮询携带 `recover=true` 重新获取当前任务；过期在途任务由桥后台回收。exec 等待结果使用请求中的 `budget_seconds`，超时返回 504。
 - `read`、`write` 的文件路径必须位于 agent hello 回报的 `HOME`；reverse 导出也使用该路径，`SANDBOX_HOME` 仅供 envd fallback。agent 通过目录文件描述符、`O_NOFOLLOW` 和同目录原子替换落实边界。`write` 只接受 base64 内容，reverse 单文件读取上限为 40 MiB。
 - agent 只校验 argv 的形状，不维护命令白名单；具体命令是否允许由调用方负责。`agent_id` 与 `task_id` 是随机标识，agent 端点按这两个标识匹配在线通道与在途任务。
-- agent.py 以 **root** 启动（`ensure_privileged`，非 root 且未设 `AGENT_ALLOW_NONROOT=1` 时直接退出码 2），exec 与文件任务经 `setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs` 降权；0→1000 的内核语义会清空 permitted/effective/ambient 三组 capability，任务无法升回 root 或 agent 身份，因此 `/proc/1/environ` 里的 `AGENT_TOKEN` 对任务不可读。任务环境另外显式移除 `AGENT_TOKEN` 与 `BRIDGE_TOKEN`。
+- agent.py 以 **root** 启动（`ensure_privileged`，非 root 且未设 `AGENT_ALLOW_NONROOT=1` 时直接退出码 2），exec 与文件任务经 `setpriv --reuid=1000 --regid=1000 --cle<agent-id-prefix>groups --no-new-privs` 降权；0→1000 的内核语义会清空 permitted/effective/ambient 三组 capability，任务无法升回 root 或 agent 身份，因此 `/proc/1/environ` 里的 `AGENT_TOKEN` 对任务不可读。任务环境另外显式移除 `AGENT_TOKEN` 与 `BRIDGE_TOKEN`。
 - 桥在 `/agent/hello` 校验 agent 自报的 `euid`，非 0 返回 403。**这是挡误配，不是挡恶意镜像**：`euid` 是 agent 自报字段，桥无法独立验证；信任边界仍是「镜像来自我们自己的 KCR 命名空间」。`AGENT_ALLOW_NONROOT=1` 只对本地测试桩有效，真桥会拒收。
 - `export` 在 reverse 模式下先通过 exec 枚举 `HOME` 下的普通文件，再逐文件排队读取并生成 tar；`delete` 销毁沙箱并清除反向绑定。
 - reverse 绑定丢失时返回 503 `reverse agent offline`，不切换到 envd。agent 非 timeout 错误以 502 和脱敏摘要返回。
@@ -64,7 +64,7 @@ JSON 操作直接复用原 REST JSON 结果。`read_file` 与 `export` 的原始
 
 | 组件 | 位置 | 说明 |
 | --- | --- | --- |
-| 沙箱模板 | `13763f74-c8c9-4975-acf5-1fedbc9a5f08` | 自定义工具模板，镜像 `hub.kce.ksyun.com/shipmate/kci-agent:latest` |
+| 沙箱模板 | `<template-id>` | 自定义工具模板，镜像 `<registry>/<namespace>/kci-agent:latest` |
 | 反向 agent 镜像 | `kci-agent:latest` | `python:3.12-slim`，agent 以 root 起、任务 0→1000；构建参数注入 `BRIDGE_URL`、`AGENT_TOKEN`、`AGENT_VERSION` |
 | 桥镜像 | `kci-bridge:latest` | 同时提供 `/agent/*`、`/invocations` 与 `/v1/sandboxes*` |
 | 桥部署 | ks `tools/kci-bridge/deploy.sh docker start`（`--restart unless-stopped`） | `docker run --env-file /etc/kci-bridge/bridge.env`，8080->8000 |
@@ -77,8 +77,8 @@ buildexecd 对应参数：
 ```bash
 -sandbox-backend kci \
 -kci-base-url http://<bridge-host>:8080 \
--kci-token-file /etc/shipmate/kci-token \   # 0400，内容为 BRIDGE_TOKEN
--kci-template shipmate=13763f74-c8c9-4975-acf5-1fedbc9a5f08 \
+-kci-token-file /etc/kci-bridge/kci-token \   # 0400，内容为 BRIDGE_TOKEN
+-kci-template shipmate=<template-id> \
 -kci-sandbox-home /home/dev \
 -kci-sandbox-uid 1000 \
 -kci-egress-policy allowed-by-design
@@ -109,7 +109,7 @@ PASS（49.50s，含冷启动）
 
 ### 与官方路径的差异
 
-- 数据面**不走 envd**：`cn-beijing-6.instance.sandbox.ksyun.com` 在 ks 与平台运行时内均 `gaierror`，e2b SDK 只能建/删沙箱，`exec`/文件读写不可用；反向通道是当前环境下唯一可用的执行路径。
+- 数据面**不走 envd**：`<kci-instance-domain>` 在 ks 与平台运行时内均 `gaierror`，e2b SDK 只能建/删沙箱，`exec`/文件读写不可用；反向通道是当前环境下唯一可用的执行路径。
 - 未做镜像二次改造：自定义镜像从 `python:3.12-slim` 起，不继承 `sandbox-entrypoint.sh`，因此沙箱内没有官方 envd/ksadk；本项目不需要它们。
 - Create 使用串行化 + 入池时序过滤，仍无法替代平台侧沙箱身份注入；等待超时与 ping 失败都会清理对应 agent。
 
@@ -123,7 +123,7 @@ sudo install -d -m 700 /etc/kci-bridge
 sudo tee /etc/kci-bridge/bridge.env >/dev/null <<'EOF'
 BRIDGE_TOKEN=<与 buildexecd 的 kci-token 一致>
 AGENT_TOKEN=<反向 agent 独立令牌>
-KCI_TEMPLATE_ID=13763f74-c8c9-4975-acf5-1fedbc9a5f08
+KCI_TEMPLATE_ID=<template-id>
 KCI_API_KEY=<KCI API Key>
 EXEC_MODE=reverse
 # 仅 envd fallback 使用；reverse 以 agent hello 的 HOME 为准

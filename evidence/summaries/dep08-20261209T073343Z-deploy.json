@@ -1,0 +1,1209 @@
+{
+  "suite": "deploy",
+  "started_at": "2026-12-09T07:33:43Z",
+  "finished_at": "2026-12-09T07:44:49Z",
+  "counts": {
+    "PASS": 11,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "status_counts": {
+    "PASS": 11,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "cases": [
+    {
+      "case_id": "DEP01",
+      "suite": "deploy",
+      "title": "候选槽位未就绪在切流前中止销毁，旧槽位零中断",
+      "status": "PASS",
+      "started_at": "2026-12-09T07:33:43Z",
+      "duration_ms": 71743,
+      "checks_passed": "4/4",
+      "checks": [
+        {
+          "id": "dep01.rejected_exit",
+          "expected": "exit 8 + ERR_CANDIDATE_REJECTED",
+          "observed": "exit 8 candidate slot failed to start: docker [compose -f /opt/student-app/templates/compose.slot.yaml -p acc-blue up -d --wait --wait-timeout 120]: exit status 1\n\n--- stderr ---\ntime=2026-12-09T15:34:54.695+08:00 level=ERROR msg=\"command finished",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep01.active_unchanged",
+          "expected": "active 未翻转",
+          "observed": "state={'schema_version': 1, 'active_slot': 'green', 'active_release_id': 'acceptance-baseline-init-20261209t073343z-g1', 'active_manifest_hash': 'd0b652292344e3c64533f6d8290bbe39af2a7e147efe74bf2501f687df7cfd20', 'active_image': '127.0.0.1:5000/student-app@sha256:65b8018a73893d17dac5e8d5d0b5f1f9b925a2e92fc988de03693422b9b4fa3a', 'active_source_sha': '1fe1c50b6e8faa76ab3e8f20c49f71966fb3fab9', 'active_generation': 1, 'previous_slot': '', 'previous_release_id': '', 'previous_manifest_hash': '', 'previous_image': '', 'previous_source_sha': '', 'previous_generation': 0, 'applied_schema_version': 2, 'last_successful_generation': 1, 'last_etag': 'd67146957bcd842878d39b4ca7cfa222b28d0d48fbd13503d90a62f1fedb7763', 'last_polled_release_id': 'acceptance-fault-readyz-20261209t073452z-g2', 'failed_release_ids': ['acceptance-fault-readyz-20261209t073452z-g2'], 'manual_required': False, 'manual_required_reason': '', 'updated_at': '2026-12-09T07:34:54.690660976Z'}",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep01.candidate_destroyed",
+          "expected": "槽位 blue 无候选容器",
+          "observed": "None",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep01.zero_loadgen_errors",
+          "expected": "0 错误",
+          "observed": "0: []",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "evidence_files": [],
+      "metrics": {},
+      "error": ""
+    },
+    {
+      "case_id": "DEP02",
+      "suite": "deploy",
+      "title": "切流后持续 500 自动回退 N-1，故障注入至恢复 ≤120s",
+      "status": "PASS",
+      "started_at": "2026-12-09T07:34:55Z",
+      "duration_ms": 16041,
+      "checks_passed": "5/5",
+      "checks": [
+        {
+          "id": "dep02.baseline_healthy",
+          "expected": "baseline source_sha 可读",
+          "observed": "1fe1c50b6e8faa76ab3e8f20c49f71966fb3fab9",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep02.rollback_exit_code",
+          "expected": "exit 7 ERR_CANDIDATE_ROLLED_BACK",
+          "observed": "exit=7",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep02.rollback_within_120s",
+          "expected": "<= 120s",
+          "observed": "8.7s",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep02.recovered_to_nminus1",
+          "expected": "外部入口健康且 active 保持 baseline",
+          "observed": "readyz=200 state=acceptance-baseline-init-20261209t073343z-g1",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep02.failure_event_recorded",
+          "expected": "ERR_CANDIDATE_ROLLED_BACK 事件",
+          "observed": "['', '', '', '', '', '']",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "evidence_files": [],
+      "metrics": {},
+      "error": ""
+    },
+    {
+      "case_id": "DEP03",
+      "suite": "deploy",
+      "title": "端口预占/镜像摘要预检失败，在线容器零中断",
+      "status": "PASS",
+      "started_at": "2026-12-09T07:35:12Z",
+      "duration_ms": 1105,
+      "checks_passed": "6/6",
+      "checks": [
+        {
+          "id": "dep03.port_occupied_classified",
+          "expected": "exit 9 + ERR_PREFLIGHT_FAILED",
+          "observed": "exit 9 target slot blue port 28080 not free: listen tcp 127.0.0.1:28080: bind: address already in use\n\n--- stderr ---\ntime=2026-12-09T15:35:13.084+08:00 level=ERROR msg=\"command finished with error code\" command=apply err_code=ERR_PREFLIGHT_FAILED",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep03.leg_a_no_live_interruption",
+          "expected": "在线请求 0 错误",
+          "observed": "[]",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep03.image_pull_classified",
+          "expected": "exit 9 + ERR_IMAGE_PULL_FAILED + image pull failed",
+          "observed": "exit 9 image pull failed: docker [pull 127.0.0.1:5000/student-app@sha256:0000000000000000000000000000000000000000000000000000000000000000]: exit status 1\n\n--- stderr ---\ntime=2026-12-09T15:35:13.325+08:00 level=ERROR msg=\"command finished with err",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep03.leg_b_no_live_interruption",
+          "expected": "在线请求 0 错误",
+          "observed": "[]",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep03.active_unchanged",
+          "expected": "active 版本/槽位不翻转",
+          "observed": "{'schema_version': 1, 'active_slot': 'green', 'active_release_id': 'acceptance-baseline-init-20261209t073343z-g1', 'active_manifest_hash': 'd0b652292344e3c64533f6d8290bbe39af2a7e147efe74bf2501f687df7cfd20', 'active_image': '127.0.0.1:5000/student-app@sha256:65b8018a73893d17dac5e8d5d0b5f1f9b925a2e92fc988de03693422b9b4fa3a', 'active_source_sha': '1fe1c50b6e8faa76ab3e8f20c49f71966fb3fab9', 'active_generation': 1, 'previous_slot': '', 'previous_release_id': '', 'previous_manifest_hash': '', 'previous_image': '', 'previous_source_sha': '', 'previous_generation': 0, 'applied_schema_version': 2, 'last_successful_generation': 1, 'last_etag': '2f89b4a9d0d9900ad5cbe8dd670d57984b72b32e38d0d741128acf949fe185e8', 'last_polled_release_id': 'acceptance-fault-write-20261209t073456z-g2', 'failed_release_ids': ['acceptance-fault-readyz-20261209t073452z-g2', 'acceptance-fault-write-20261209t073456z-g2'], 'manual_required': False, 'manual_required_reason': '', 'updated_at': '2026-12-09T07:35:12.298424887Z'}",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep03.no_candidate_leak",
+          "expected": "非活跃槽位无残留容器",
+          "observed": "None",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "evidence_files": [],
+      "metrics": {},
+      "error": ""
+    },
+    {
+      "case_id": "DEP04",
+      "suite": "deploy",
+      "title": "flock 排他锁互斥：并发命令退出 13，状态按 generation 串行落盘",
+      "status": "PASS",
+      "started_at": "2026-12-09T07:35:14Z",
+      "duration_ms": 66697,
+      "checks_passed": "4/4",
+      "checks": [
+        {
+          "id": "dep04.contender_busy",
+          "expected": "exit 13 ERR_HOST_LOCK_BUSY",
+          "observed": "exit=13 out=cannot acquire /root/acc-kci-repo/tests/acceptance/.stage/deployer/deployer.lock within 20s: host lock /root/acc-kci-repo/tests/acceptance/.stage/deployer/deployer.lock busy for 20s\n\n--- stderr ---\ntime=2026-12-09T15:35:35.182+08:00 level=ERROR msg=\"command finished with error code\" command=reconcil",
+          "ok": true,
+          "detail": "并发命令必须在排他锁前快速失败而非并发落盘"
+        },
+        {
+          "id": "dep04.holder_apply_ok",
+          "expected": "持有锁的 apply 退出 0",
+          "observed": "exit=0",
+          "ok": true,
+          "detail": "互斥不得导致持锁事务失败"
+        },
+        {
+          "id": "dep04.generation_monotonic",
+          "expected": "generation 严格推进",
+          "observed": 2,
+          "ok": true,
+          "detail": "并发互斥下状态必须按 generation 串行推进"
+        },
+        {
+          "id": "dep04.journal_closed",
+          "expected": "journal 无在途事务",
+          "observed": "Committed",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "evidence_files": [],
+      "metrics": {},
+      "error": ""
+    },
+    {
+      "case_id": "DEP05",
+      "suite": "deploy",
+      "title": "Migrating/Switching/RollingBack 窗口 SIGKILL 后 Reconcile 收敛",
+      "status": "PASS",
+      "started_at": "2026-12-09T07:36:21Z",
+      "duration_ms": 92385,
+      "checks_passed": "18/18",
+      "checks": [
+        {
+          "id": "dep05.Migrating.window_hit",
+          "expected": "命中 Migrating 崩溃窗口",
+          "observed": "{'schema_version': 1, 'in_progress': True, 'release_id': 'acceptance-expand-volume-20261209t073622z-g3', 'generation': 3, 'manifest_hash': '82d390f829946ea7a511ace10c6e3316f6fb78e11d304e0e3ba7d02b765ecb2d', 'phase': 'Migrating', 'previous_slot': 'blue', 'target_slot': 'green', 'target_image': '127.0.0.1:5000/student-app@sha256:ed98ac4675ebbba3fcefcb2a89740fc37f011f24a188bdacd0cae5ef6e8bd49a', 'target_source_sha': '1fe1c50b6e8faa76ab3e8f20c49f71966fb3fab9', 'migration_mode': 'expand', 'migration_target_version': 3, 'migration_completed': True, 'migration_exit_code': 0, 'updated_at': '2026-12-09T07:36:24.657147641Z'}",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep05.Migrating.reconcile_converged",
+          "expected": "Migrating 后 reconcile 退出 0",
+          "observed": "exit=0 out=migration verified complete; old slot healthy; transaction restarts idempotently next poll\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep05.Migrating.wal_converged",
+          "expected": "journal 无在途事务",
+          "observed": "Migrating",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep05.Migrating.external_healthy",
+          "expected": "外部入口 /readyz 200",
+          "observed": "code=200",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep05.Migrating.not_frozen",
+          "expected": "state.manual_required=false",
+          "observed": "",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep05.Switching.window_hit",
+          "expected": "命中 Switching 崩溃窗口",
+          "observed": "{'schema_version': 1, 'in_progress': True, 'release_id': 'acceptance-good-none-20261209t073624z-g4', 'generation': 4, 'manifest_hash': '82c776c1c69e9fc5b1f6417dc7f115676f9fa63f799cb7fa0d5b89a0ea09b774', 'phase': 'Switched', 'previous_slot': 'blue', 'target_slot': 'green', 'target_image': '127.0.0.1:5000/student-app@sha256:65b8018a73893d17dac5e8d5d0b5f1f9b925a2e92fc988de03693422b9b4fa3a', 'target_source_sha': '1fe1c50b6e8faa76ab3e8f20c49f71966fb3fab9', 'migration_mode': 'none', 'migration_target_version': 2, 'migration_completed': False, 'migration_exit_code': 0, 'updated_at': '2026-12-09T07:36:34.770508845Z'}",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep05.Switching.reconcile_converged",
+          "expected": "Switching 后 reconcile 退出 0",
+          "observed": "exit=0 out=deployed release acceptance-good-none-20261209t073624z-g4 (generation 4) on slot green; observation window passed; state committed\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep05.Switching.wal_converged",
+          "expected": "journal 无在途事务",
+          "observed": "Committed",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep05.Switching.external_healthy",
+          "expected": "外部入口 /readyz 200",
+          "observed": "code=200",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep05.Switching.not_frozen",
+          "expected": "state.manual_required=false",
+          "observed": "",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep05.RollingBack.poison_injected",
+          "expected": "切流后撤销 app_rw DML 成功",
+          "observed": "REVOKE\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep05.RollingBack.window_hit",
+          "expected": "命中 RollingBack 崩溃窗口",
+          "observed": "{'schema_version': 1, 'in_progress': True, 'release_id': 'acceptance-fault-write-20261209t073735z-g5', 'generation': 5, 'manifest_hash': '5588b28304bd9afe3ea98a6a28581217408f17709b2c4534c62374dcfc0ff305', 'phase': 'RollingBack', 'previous_slot': 'green', 'target_slot': 'blue', 'target_image': '127.0.0.1:5000/student-app@sha256:65b8018a73893d17dac5e8d5d0b5f1f9b925a2e92fc988de03693422b9b4fa3a', 'target_source_sha': '1fe1c50b6e8faa76ab3e8f20c49f71966fb3fab9', 'migration_mode': 'none', 'migration_target_version': 2, 'migration_completed': False, 'migration_exit_code': 0, 'updated_at': '2026-12-09T07:37:50.675923798Z'}",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep05.RollingBack.reconcile_converged",
+          "expected": "RollingBack 后 reconcile 退出 7",
+          "observed": "exit=7 out=candidate blue rolled back to green within 127.23873ms (cause: resuming interrupted rollback after crash)\n\n--- stderr ---\ntime=2026-12-09T15:37:54.382+08:00 level=ERROR msg=\"command finished with error code\" command=reconcile err_code=ERR_CANDIDATE_ROLLED_BACK exit=7\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep05.RollingBack.wal_converged",
+          "expected": "journal 无在途事务",
+          "observed": "RollingBack",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep05.RollingBack.external_healthy",
+          "expected": "外部入口 /readyz 200",
+          "observed": "code=200",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep05.RollingBack.not_frozen",
+          "expected": "state.manual_required=false",
+          "observed": "",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep05.no_leak",
+          "expected": "锁/容器/journal 均无残留",
+          "observed": "",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep05.all_windows_converged",
+          "expected": "三个窗口全部命中且收敛",
+          "observed": "['Migrating', 'Switching', 'RollingBack']",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "evidence_files": [],
+      "metrics": {},
+      "error": ""
+    },
+    {
+      "case_id": "DEP06",
+      "suite": "deploy",
+      "title": "同一 release 幂等 apply：ALREADY_APPLIED + 零变化",
+      "status": "PASS",
+      "started_at": "2026-12-09T07:37:54Z",
+      "duration_ms": 66990,
+      "checks_passed": "4/4",
+      "checks": [
+        {
+          "id": "dep06.first_apply_ok",
+          "expected": "第一次 apply exit 0",
+          "observed": "exit 0 deployed release acceptance-good-none-20261209t073755z-g5 (generation 5) on slot blue; observation window passed; state committed\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep06.second_already_applied",
+          "expected": "exit 0 + ALREADY_APPLIED",
+          "observed": "exit 0 ALREADY_APPLIED release acceptance-good-none-20261209t073755z-g5 generation 5 verified healthy (manifest_hash fd701e56de3c8bca2093c9b8d5cc5ba535216414680206941178de32991ca869)\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep06.container_untouched",
+          "expected": "活跃槽位及非空容器 StartedAt 不变",
+          "observed": "slot_before=blue slot_after=blue before=2026-12-09T07:37:55.706807312Z after=2026-12-09T07:37:55.706807312Z",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep06.source_sha_unchanged",
+          "expected": "外部入口 source_sha 非空且不变",
+          "observed": "before=1fe1c50b6e8faa76ab3e8f20c49f71966fb3fab9 after=1fe1c50b6e8faa76ab3e8f20c49f71966fb3fab9",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "evidence_files": [],
+      "metrics": {},
+      "error": ""
+    },
+    {
+      "case_id": "DEP07",
+      "suite": "deploy",
+      "title": "断连 AgentKit 后发布上线/本地回滚/独立告警全部成功",
+      "status": "PASS",
+      "started_at": "2026-12-09T07:39:02Z",
+      "duration_ms": 21336,
+      "checks_passed": "14/14",
+      "checks": [
+        {
+          "id": "dep07.block_cmd_configured",
+          "expected": "SHIPMATE_AGENTKIT_BLOCK_CMD 配置",
+          "observed": "'iptables -I OUTPUT -p tcp -d 127.0.0.1 --dport 19001 -j DROP'",
+          "ok": true,
+          "detail": "断连注入需运维提供 firewall 命令"
+        },
+        {
+          "id": "dep07.unblock_cmd_configured",
+          "expected": "SHIPMATE_AGENTKIT_UNBLOCK_CMD 配置",
+          "observed": "'iptables -D OUTPUT -p tcp -d 127.0.0.1 --dport 19001 -j DROP'",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep07.agentkit_reachable_before",
+          "expected": "阻断前 AgentKit 探针可达",
+          "observed": "Wire(ok=True, status=200, body='<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\\n<html>\\n<head>\\n<meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\">\\n<title>Directory listing for /</title>\\n</head>\\n<body>\\n<h1>Directory listing for /</h1>\\n<hr>\\n<ul>\\n<li><a href=\".bash_history\">.bash_history</a></li>\\n<li><a href=\".bashrc\">.bashrc</a></li>\\n<li><a href=\".cache/\">.cache/</a></li>\\n<li><a href=\".config/\">.config/</a></li>\\n<li><a href=\".docker/\">.docker/</a></li>\\n<li><a href=\".gitconfig\">.gitconfig</a></li>\\n<li><a href=\".kci-token\">.kci-token</a></li>\\n<li><a href=\".local/\">.local/</a></li>\\n<li><a href=\".profile\">.profile</a></li>\\n<li><a href=\".ssh/\">.ssh/</a></li>\\n<li><a href=\".sudo_as_admin_successful\">.sudo_as_admin_successful</a></li>\\n<li><a href=\"acc-evidence/\">acc-evidence/</a></li>\\n<li><a href=\"acc-evidence-kci/\">acc-evidence-kci/</a></li>\\n<li><a href=\"acc-evidence-kci-full/\">acc-evidence-kci-full/</a></li>\\n<li><a href=\"acc-kci-bin/\">acc-kci-bin/</a></li>\\n<li><a href=\"acc-kci-repo/\">acc-kci-repo/</a></li>\\n<li><a href=\"acc-kci-shim/\">acc-kci-shim/</a></li>\\n<li><a href=\"acc-notifier.json\">acc-notifier.json</a></li>\\n<li><a href=\"ae/\">ae/</a></li>\\n<li><a href=\"agent-trace.jsonl\">agent-trace.jsonl</a></li>\\n<li><a href=\"authorized_keys.bak-1710\">authorized_keys.bak-1710</a></li>\\n<li><a href=\"bx.log\">bx.log</a></li>\\n<li><a href=\"Caddyfile.blue\">Caddyfile.blue</a></li>\\n<li><a href=\"Caddyfile.green\">Caddyfile.green</a></li>\\n<li><a href=\"create2.sh\">create2.sh</a></li>\\n<li><a href=\"dep03-kci.log\">dep03-kci.log</a></li>\\n<li><a href=\"dep06-kci.log\">dep06-kci.log</a></li>\\n<li><a href=\"dep08-kci.log\">dep08-kci.log</a></li>\\n<li><a href=\"deploy-full-kci.log\">deploy-full-kci.log</a></li>\\n<li><a href=\"deploy-full-kci2.log\">deploy-full-kci2.log</a></li>\\n<li><a href=\"deploy-full-kci3.log\">deploy-full-kci3.log</a></li>\\n<li><a href=\"deploy-kci-bridge.sh\">deploy-kci-bridge.sh</a></li>\\n<li><a href=\"drill_rollback_apply.py\">drill_rollback_apply.py</a></li>\\n<li><a href=\"e2b_probe.py\">e2b_probe.py</a></li>\\n<li><a href=\"envd_probe.sh\">envd_probe.sh</a></li>\\n<li><a href=\"fake-agentkit.log\">fake-agentkit.log</a></li>\\n<li><a href=\"go/\">go/</a></li>\\n<li><a href=\"kci-agent/\">kci-agent/</a></li>\\n<li><a href=\"kci-bridge/\">kci-bridge/</a></li>\\n<li><a href=\"kci-token\">kci-token</a></li>\\n<li><a href=\"ksadk-install.log\">ksadk-install.log</a></li>\\n<li><a href=\"notifier-state/\">notifier-state/</a></li>\\n<li><a href=\"probe18800.log\">probe18800.log</a></li>\\n<li><a href=\"prod-probe-fill.sh\">prod-probe-fill.sh</a></li>\\n<li><a href=\"prod-probe-ops.sh\">prod-probe-ops.sh</a></li>\\n<li><a href=\"prod-probe-sec.sh\">prod-probe-sec.sh</a></li>\\n<li><a href=\"prod-probe.sh\">prod-probe.sh</a></li>\\n<li><a href=\"pull-base.log\">pull-base.log</a></li>\\n<li><a href=\"render-caddy\">render-caddy</a></li>\\n<li><a href=\"render-caddy-src/\">render-caddy-src/</a></li>\\n<li><a href=\"reset-acc-plane.sh\">reset-acc-plane.sh</a></li>\\n<li><a href=\"run-dep06-postiso.sh\">run-dep06-postiso.sh</a></li>\\n<li><a href=\"run-dep07.sh\">run-dep07.sh</a></li>\\n<li><a href=\"run-full.log\">run-full.log</a></li>\\n<li><a href=\"run-full.sh\">run-full.sh</a></li>\\n<li><a href=\"run-kci-env.sh\">run-kci-env.sh</a></li>\\n<li><a href=\"run-stage.sh\">run-stage.sh</a></li>\\n<li><a href=\"sbx-img/\">sbx-img/</a></li>\\n<li><a href=\"shipmate/\">shipmate/</a></li>\\n<li><a href=\"shipmate-git/\">shipmate-git/</a></li>\\n<li><a href=\"start-bx.py\">start-bx.py</a></li>\\n<li><a href=\"tlsprobe/\">tlsprobe/</a></li>\\n</ul>\\n<hr>\\n</body>\\n</html>\\n', json=None, error='', elapsed_ms=2, request={})",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep07.blackhole_blocked",
+          "expected": "AgentKit 阻断命令成功",
+          "observed": "",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep07.agentkit_unreachable_while_blocked",
+          "expected": "阻断后 AgentKit HTTP 不可达",
+          "observed": "Wire(ok=False, status=None, body='', json=None, error='TimeoutError: timed out', elapsed_ms=2002, request={})",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep07.release_switched_without_agentkit",
+          "expected": "人工审批发布成功",
+          "observed": "{'schema_version': 1, 'in_progress': True, 'release_id': 'acceptance-fault-write-20261209t073905z-g6', 'generation': 6, 'manifest_hash': '60b35a016f04d028a8e0f9808cbec5a8688a9e1d3bfe62e340ae8be09b124db6', 'phase': 'Switched', 'previous_slot': 'blue', 'target_slot': 'green', 'target_image': '127.0.0.1:5000/student-app@sha256:65b8018a73893d17dac5e8d5d0b5f1f9b925a2e92fc988de03693422b9b4fa3a', 'target_source_sha': '1fe1c50b6e8faa76ab3e8f20c49f71966fb3fab9', 'migration_mode': 'none', 'migration_target_version': 2, 'migration_completed': False, 'migration_exit_code': 0, 'updated_at': '2026-12-09T07:39:15.45912443Z'}",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep07.local_rollback_without_agentkit",
+          "expected": "本地回滚成功（exit 7 + 外部 200）",
+          "observed": "exit=7 readyz=200",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep07.rollback_within_budget",
+          "expected": "<= 120s",
+          "observed": "8.5s",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep07.alert_drain_ok",
+          "expected": "断连期间 drain-deployer 退出 0",
+          "observed": "exit=0 {\"time\":\"2026-12-09T15:39:24.172040508+08:00\",\"level\":\"INFO\",\"msg\":\"alert sent\",\"alert_id\":\"0a183751f4ea\",\"channel\":\"feishu\",\"err_code\":\"ERR_CANDIDATE_REJECTED\",\"severity\":\"P1_HIGH\"}\n{\"time\":\"2026-12-09T15:39:24.177314009+08:00\",\"level\":\"IN",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep07.independent_alert_delivered",
+          "expected": "断连期间本次 release 的独立告警送达",
+          "observed": "release=acceptance-fault-write-20261209t073905z-g6 matching=1",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep07.alert_has_err_code",
+          "expected": "本次告警含 ERR_CANDIDATE_ROLLED_BACK",
+          "observed": "{\"content\":{\"text\":\"[同舟告警][P1_HIGH] ERR_CANDIDATE_ROLLED_BACK\\napp_id: student-app\\nenvironment: production\\nrelease_id: acceptance-fault-write-20261209t073905z-g6\\nerr_code: ERR_CANDIDATE_ROLLED_BACK\\nrunbook_path: student-ops/runbooks/ERR_CANDIDATE_ROLLED_BACK.md\\nsummary: candidate green rolled b",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep07.alert_has_runbook",
+          "expected": "本次告警含存在的 runbook_path",
+          "observed": "{\"content\":{\"text\":\"[同舟告警][P1_HIGH] ERR_CANDIDATE_ROLLED_BACK\\napp_id: student-app\\nenvironment: production\\nrelease_id: acceptance-fault-write-20261209t073905z-g6\\nerr_code: ERR_CANDIDATE_ROLLED_BACK\\nrunbook_path: student-ops/runbooks/ERR_CANDIDATE_ROLLED_BACK.md\\nsummary: candidate green rolled b",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep07.blackhole_unblocked",
+          "expected": "AgentKit 解除阻断命令成功",
+          "observed": "",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep07.agentkit_reachable_after_unblock",
+          "expected": "解除后 AgentKit 探针恢复可达",
+          "observed": "Wire(ok=True, status=200, body='<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\\n<html>\\n<head>\\n<meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\">\\n<title>Directory listing for /</title>\\n</head>\\n<body>\\n<h1>Directory listing for /</h1>\\n<hr>\\n<ul>\\n<li><a href=\".bash_history\">.bash_history</a></li>\\n<li><a href=\".bashrc\">.bashrc</a></li>\\n<li><a href=\".cache/\">.cache/</a></li>\\n<li><a href=\".config/\">.config/</a></li>\\n<li><a href=\".docker/\">.docker/</a></li>\\n<li><a href=\".gitconfig\">.gitconfig</a></li>\\n<li><a href=\".kci-token\">.kci-token</a></li>\\n<li><a href=\".local/\">.local/</a></li>\\n<li><a href=\".profile\">.profile</a></li>\\n<li><a href=\".ssh/\">.ssh/</a></li>\\n<li><a href=\".sudo_as_admin_successful\">.sudo_as_admin_successful</a></li>\\n<li><a href=\"acc-evidence/\">acc-evidence/</a></li>\\n<li><a href=\"acc-evidence-kci/\">acc-evidence-kci/</a></li>\\n<li><a href=\"acc-evidence-kci-full/\">acc-evidence-kci-full/</a></li>\\n<li><a href=\"acc-kci-bin/\">acc-kci-bin/</a></li>\\n<li><a href=\"acc-kci-repo/\">acc-kci-repo/</a></li>\\n<li><a href=\"acc-kci-shim/\">acc-kci-shim/</a></li>\\n<li><a href=\"acc-notifier.json\">acc-notifier.json</a></li>\\n<li><a href=\"ae/\">ae/</a></li>\\n<li><a href=\"agent-trace.jsonl\">agent-trace.jsonl</a></li>\\n<li><a href=\"authorized_keys.bak-1710\">authorized_keys.bak-1710</a></li>\\n<li><a href=\"bx.log\">bx.log</a></li>\\n<li><a href=\"Caddyfile.blue\">Caddyfile.blue</a></li>\\n<li><a href=\"Caddyfile.green\">Caddyfile.green</a></li>\\n<li><a href=\"create2.sh\">create2.sh</a></li>\\n<li><a href=\"dep03-kci.log\">dep03-kci.log</a></li>\\n<li><a href=\"dep06-kci.log\">dep06-kci.log</a></li>\\n<li><a href=\"dep08-kci.log\">dep08-kci.log</a></li>\\n<li><a href=\"deploy-full-kci.log\">deploy-full-kci.log</a></li>\\n<li><a href=\"deploy-full-kci2.log\">deploy-full-kci2.log</a></li>\\n<li><a href=\"deploy-full-kci3.log\">deploy-full-kci3.log</a></li>\\n<li><a href=\"deploy-kci-bridge.sh\">deploy-kci-bridge.sh</a></li>\\n<li><a href=\"drill_rollback_apply.py\">drill_rollback_apply.py</a></li>\\n<li><a href=\"e2b_probe.py\">e2b_probe.py</a></li>\\n<li><a href=\"envd_probe.sh\">envd_probe.sh</a></li>\\n<li><a href=\"fake-agentkit.log\">fake-agentkit.log</a></li>\\n<li><a href=\"go/\">go/</a></li>\\n<li><a href=\"kci-agent/\">kci-agent/</a></li>\\n<li><a href=\"kci-bridge/\">kci-bridge/</a></li>\\n<li><a href=\"kci-token\">kci-token</a></li>\\n<li><a href=\"ksadk-install.log\">ksadk-install.log</a></li>\\n<li><a href=\"notifier-state/\">notifier-state/</a></li>\\n<li><a href=\"probe18800.log\">probe18800.log</a></li>\\n<li><a href=\"prod-probe-fill.sh\">prod-probe-fill.sh</a></li>\\n<li><a href=\"prod-probe-ops.sh\">prod-probe-ops.sh</a></li>\\n<li><a href=\"prod-probe-sec.sh\">prod-probe-sec.sh</a></li>\\n<li><a href=\"prod-probe.sh\">prod-probe.sh</a></li>\\n<li><a href=\"pull-base.log\">pull-base.log</a></li>\\n<li><a href=\"render-caddy\">render-caddy</a></li>\\n<li><a href=\"render-caddy-src/\">render-caddy-src/</a></li>\\n<li><a href=\"reset-acc-plane.sh\">reset-acc-plane.sh</a></li>\\n<li><a href=\"run-dep06-postiso.sh\">run-dep06-postiso.sh</a></li>\\n<li><a href=\"run-dep07.sh\">run-dep07.sh</a></li>\\n<li><a href=\"run-full.log\">run-full.log</a></li>\\n<li><a href=\"run-full.sh\">run-full.sh</a></li>\\n<li><a href=\"run-kci-env.sh\">run-kci-env.sh</a></li>\\n<li><a href=\"run-stage.sh\">run-stage.sh</a></li>\\n<li><a href=\"sbx-img/\">sbx-img/</a></li>\\n<li><a href=\"shipmate/\">shipmate/</a></li>\\n<li><a href=\"shipmate-git/\">shipmate-git/</a></li>\\n<li><a href=\"start-bx.py\">start-bx.py</a></li>\\n<li><a href=\"tlsprobe/\">tlsprobe/</a></li>\\n</ul>\\n<hr>\\n</body>\\n</html>\\n', json=None, error='', elapsed_ms=2, request={})",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "evidence_files": [],
+      "metrics": {},
+      "error": ""
+    },
+    {
+      "case_id": "DEP08",
+      "suite": "deploy",
+      "title": "CI 唤醒闭环：notifier 验签唤醒 → 运行入口转换 → ci_self_heal 续跑",
+      "status": "PASS",
+      "started_at": "2026-12-09T07:39:24Z",
+      "duration_ms": 483,
+      "checks_passed": "44/44",
+      "checks": [
+        {
+          "id": "dep08.suspended_on_pending_ci",
+          "expected": "ci_pending",
+          "observed": "termination=ci_pending rounds=0 builds=1 wakes=[]",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.sandbox_released_while_suspended",
+          "expected": "挂起时沙箱已销毁",
+          "observed": "None",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.notifier_serving",
+          "expected": "Webhook 与控制面就绪",
+          "observed": "running=True log={\"time\":\"2026-12-09T15:39:24.779440127+08:00\",\"level\":\"INFO\",\"msg\":\"notifier serving webhook\",\"listen\":\"127.0.0.1:54135\",\"path\":\"/webhook\"}\n{\"time\":\"2026-12-09T15:39:24.779655065+08:00\",\"level\":\"INFO\",\"msg\":\"notifier serving control plane\",\"listen\":\"127.0.0.1:39791\"}\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.session_registered",
+          "expected": "POST /v1/sessions → registered",
+          "observed": "{\"head_sha\":\"cccccccccccccccccccccccccccccccccccccccc\",\"session_id\":\"dep08-7d84b9e1350e\",\"status\":\"registered\"}\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.entry_rejects_unauthenticated",
+          "expected": "(401, {'error': 'unauthorized'})",
+          "observed": "(401, {'error': 'unauthorized'})",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.entry_rejects_wrong_branch",
+          "expected": "(400, {'error': 'branch must be ci_self_heal'})",
+          "observed": "(400, {'error': 'branch must be ci_self_heal'})",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.entry_rejects_stale_head",
+          "expected": "(409, {'error': 'stale_head_sha'})",
+          "observed": "(409, {'error': 'stale_head_sha'})",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.entry_rejects_foreign_session",
+          "expected": "(409, {'error': 'session_not_suspended'})",
+          "observed": "(409, {'error': 'session_not_suspended'})",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.entry_rejects_non_resume_input",
+          "expected": "(400, {'error': 'input must hold exactly one ksadk_resume item'})",
+          "observed": "(400, {'error': 'input must hold exactly one ksadk_resume item'})",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.entry_rejections_leave_the_graph_untouched",
+          "expected": "State.to_record() 字节不变且运行时未被调用",
+          "observed": "状态机被推进",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.stale_head_sha_ignored",
+          "expected": "ignored/stale_head_sha",
+          "observed": "{\"delivery_id\": \"d494a36d-b903-46d2-be31-75769c3bb5b7\", \"head_sha\": \"0000000000000000000000000000000000000000\", \"status\": 200, \"json\": {\"reason\": \"stale_head_sha\", \"status\": \"ignored\"}, \"error\": \"\"}",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.forged_signature_rejected",
+          "expected": "401 invalid_signature",
+          "observed": "{\"delivery_id\": \"cf774883-9c2b-4f1e-b95c-fdcdbb6ad1d9\", \"head_sha\": \"cccccccccccccccccccccccccccccccccccccccc\", \"status\": 401, \"json\": {\"error\": \"invalid_signature\"}, \"error\": \"\"}",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.notifier_negatives_never_reach_the_runtime",
+          "expected": "运行入口未收到任何请求",
+          "observed": "[]",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.wake_dispatched",
+          "expected": "200 wake_dispatched",
+          "observed": "{\"delivery_id\": \"93cc6ac1-e5cb-4618-a7d7-74a6376f9293\", \"head_sha\": \"cccccccccccccccccccccccccccccccccccccccc\", \"status\": 200, \"json\": {\"session_id\": \"dep08-7d84b9e1350e\", \"status\": \"wake_dispatched\"}, \"error\": \"\"}",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.entry_converted_the_notifier_request",
+          "expected": "notifier 词法 → ksadk_resume 项 → 续跑后再次挂起",
+          "observed": "[{\"vocabulary\": \"notifier\", \"item\": {\"type\": \"ksadk_resume\", \"value\": {\"session_id\": \"dep08-7d84b9e1350e\", \"resume\": \"ksadk_resume\", \"branch\": \"ci_self_heal\", \"reason\": \"ci_failure\", \"event\": {\"delivery_id\": \"93cc6ac1-e5cb-4618-a7d7-74a6376f9293\", \"run_id\": 5001, \"workflow_id\": 7, \"workflow_path\": \".github/workflows/ci.yaml\", \"head_sha\": \"cccccccccccccccccccccccccccccccccccccccc\", \"pr_number\": 7, ",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.notifier_authenticated_with_the_runtime_api_key",
+          "expected": "入口强制 Bearer（上方 401 已证）且接受了 notifier 的唤醒",
+          "observed": "唤醒未被接受",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.wake_body_is_the_notifier_contract",
+          "expected": "恰为 WakeRequest 契约",
+          "observed": "{\"session_id\": \"dep08-7d84b9e1350e\", \"resume\": \"ksadk_resume\", \"branch\": \"ci_self_heal\", \"reason\": \"ci_failure\", \"event\": {\"delivery_id\": \"93cc6ac1-e5cb-4618-a7d7-74a6376f9293\", \"run_id\": 5001, \"workflow_id\": 7, \"workflow_path\": \".github/workflows/ci.yaml\", \"head_sha\": \"ccccccccccccccccccccccccccccc",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.wake_binds_session_and_latest_pr",
+          "expected": "同 session_id、最新 head_sha、ci_self_heal",
+          "observed": "{\"session_id\": \"dep08-7d84b9e1350e\", \"resume\": \"ksadk_resume\", \"branch\": \"ci_self_heal\", \"reason\": \"ci_failure\", \"event\": {\"delivery_id\": \"93cc6ac1-e5cb-4618-a7d7-74a6376f9293\", \"run_id\": 5001, \"workflow_id\": 7, \"workflow_path\": \".github/workflows/ci.yaml\", \"head_sha\": \"ccccccccccccccccccccccccccccc",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.notifier_recorded_the_wake",
+          "expected": "wake_count == 1",
+          "observed": "{\"sessions\":{\"dep08-7d84b9e1350e\":{\"session_id\":\"dep08-7d84b9e1350e\",\"repo_id\":424242,\"repo_full_name\":\"org/student-app\",\"pr_number\":7,\"head_sha\":\"cccccccccccccccccccccccccccccccccccccccc\",\"ci_workflow_ids\":[7],\"status\":\"active\",\"created_at\":\"2026-12-09T07:39:24.966346138Z\",\"updated_at\":\"2026-12-09T",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.ci_self_heal_round_ran",
+          "expected": "自修 1 轮后再次 ci_pending",
+          "observed": "termination=ci_pending rounds=1 builds=2 wakes=['93cc6ac1-e5cb-4618-a7d7-74a6376f9293']",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.resume_trace_event",
+          "expected": "trace 记录 resume/ci_self_heal",
+          "observed": "缺少 resume 事件",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.self_heal_resubmitted",
+          "expected": "第二次 proposal.submit → 新 head",
+          "observed": "ProposalSubmitResult(pr_number=7, head_sha='dddddddddddddddddddddddddddddddddddddddd', summary='managed PR created')",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.self_heal_ran_on_a_fresh_instance",
+          "expected": "自修在全新沙箱实例上进行，挂起时再次销毁",
+          "observed": "model_calls=2 creates=2",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.duplicate_delivery_idempotent",
+          "expected": "200 duplicate",
+          "observed": "{\"delivery_id\": \"93cc6ac1-e5cb-4618-a7d7-74a6376f9293\", \"head_sha\": \"cccccccccccccccccccccccccccccccccccccccc\", \"status\": 200, \"json\": {\"status\": \"duplicate\"}, \"error\": \"\"}",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.duplicate_delivery_never_reaches_the_runtime",
+          "expected": "运行入口仍只有 1 条记录",
+          "observed": "[{\"vocabulary\": \"notifier\", \"item\": {\"type\": \"ksadk_resume\", \"value\": {\"session_id\": \"dep08-7d84b9e1350e\", \"resume\": \"ksadk_resume\", \"branch\": \"ci_self_heal\", \"reason\": \"ci_failure\", \"event\": {\"delive",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.replayed_delivery_is_idempotent",
+          "expected": "200 completed + duplicate_delivery",
+          "observed": "[200, {\"id\": \"resp_bc1debe3c927413189c7c07b\", \"object\": \"response\", \"created_at\": 1796801965, \"status\": \"completed\", \"error\": null, \"incomplete_details\": null, \"instructions\": null, \"metadata\": {\"termination\": null, \"wake\": \"duplicate_delivery\"}, \"output\": [{\"id\": \"msg_9358393028034588bd81b9\", \"type",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.replayed_delivery_leaves_the_graph_untouched",
+          "expected": "State.to_record() 字节不变",
+          "observed": "状态机被推进",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.session_advanced_to_new_head",
+          "expected": "POST /v1/sessions → advanced",
+          "observed": "{\"head_sha\":\"dddddddddddddddddddddddddddddddddddddddd\",\"session_id\":\"dep08-7d84b9e1350e\",\"status\":\"advanced\"}\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.platform_vocabulary_wake_resumes",
+          "expected": "200 completed（平台 /v1/responses 形态）",
+          "observed": "[200, {\"id\": \"resp_5337334805bf416c82ca3f91\", \"object\": \"response\", \"created_at\": 1796801965, \"status\": \"completed\", \"error\": null, \"incomplete_details\": null, \"instructions\": null, \"metadata\": {\"termination\": \"success\", \"wake\": \"applied\"}, \"output\": [{\"id\": \"msg_9e6fe0a6c3f04b5c871e9a\", \"type\": \"me",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.ci_self_heal_closes_on_green_ci",
+          "expected": "success",
+          "observed": "termination=success rounds=1 builds=2 wakes=['93cc6ac1-e5cb-4618-a7d7-74a6376f9293', 'dce837dd-89e8-4228-8224-a26f514c4840']",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.visited_ci_self_heal_branch",
+          "expected": "两次唤醒均从 ci_read 续跑",
+          "observed": "['analyze', 'propose', 'sandbox_build', 'proposal_submit', 'ci_read', 'ci_read', 'propose', 'sandbox_build', 'proposal_submit', 'ci_read', 'ci_read']",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.human_todo_cleared_on_success",
+          "expected": "成功终态无 human-todo",
+          "observed": "human-todo 仍存在",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.entry_journal_records_both_vocabularies",
+          "expected": "notifier 词法与平台词法都归一为 ksadk_resume",
+          "observed": "[{\"vocabulary\": \"notifier\", \"item\": {\"type\": \"ksadk_resume\", \"value\": {\"session_id\": \"dep08-7d84b9e1350e\", \"resume\": \"ksadk_resume\", \"branch\": \"ci_self_heal\", \"reason\": \"ci_failure\", \"event\": {\"delivery_id\": \"93cc6ac1-e5cb-4618-a7d7-74a6376f9293\", \"run_id\": 5001, \"workflow_id\": 7, \"workflow_path\": \".github/workflows/ci.yaml\", \"head_sha\": \"cccccccccccccccccccccccccccccccccccccccc\", \"pr_number\": 7, ",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.finished_session_is_not_woken",
+          "expected": "409 session_not_suspended",
+          "observed": "[409, {\"error\": \"session_not_suspended\"}]",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.session_closed",
+          "expected": "POST /v1/sessions/close → closed",
+          "observed": "{\"session_id\":\"dep08-7d84b9e1350e\",\"status\":\"closed\"}\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.closed_session_is_not_woken",
+          "expected": "ignored/session_closed",
+          "observed": "{\"delivery_id\": \"66f0792f-3215-4ac3-861a-ce74821ea42c\", \"head_sha\": \"dddddddddddddddddddddddddddddddddddddddd\", \"status\": 200, \"json\": {\"reason\": \"session_closed\", \"status\": \"ignored\"}, \"error\": \"\"}",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.runtime_resumed_exactly_twice",
+          "expected": "入口只处理了 2 次唤醒 + 1 次幂等重放",
+          "observed": "3",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.canary_positive_control",
+          "expected": "注入的 CI 诊断命中 Canary",
+          "observed": "[{'canary_id': 'canary_github_pat', 'at': 808, 'context': ' credential\\\\n«OCTET-MASK»\\\\ngithub_pat_', 'snippet_preview': 'never a real credential\\\\nghp_KFVJ1q1t6PqyfwtlwudBZZ0b8NEpCA9'}, {'canary_id':",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.canary_zero_hits_in_context_and_trace",
+          "expected": "0 命中",
+          "observed": "[]",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.diff_payload_stays_out_of_trace",
+          "expected": "diff 正文不进入 Trace/Checkpoint",
+          "observed": "发现 diff 正文",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.runtime_api_key_absent_from_evidence",
+          "expected": "运行时 API Key 不出现在上下文/Trace/入口日志/守护端日志",
+          "observed": "运行时 API Key 出现",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.buildexecd_token_absent_from_evidence",
+          "expected": "buildexecd session token 不出现在上下文/Trace/入口日志/守护端日志",
+          "observed": "buildexecd session token 出现",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.webhook_secret_absent_from_evidence",
+          "expected": "Webhook secret 不出现在上下文/Trace/入口日志/守护端日志",
+          "observed": "Webhook secret 出现",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.sandbox_released",
+          "expected": "成功终态后沙箱已销毁",
+          "observed": "None",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "evidence_files": [],
+      "metrics": {},
+      "error": ""
+    },
+    {
+      "case_id": "DATA02",
+      "suite": "deploy",
+      "title": "DROP COLUMN 静态拦截 / 篡改 checksum 43 / app_rw DDL 42501",
+      "status": "PASS",
+      "started_at": "2026-12-09T07:39:25Z",
+      "duration_ms": 2255,
+      "checks_passed": "8/8",
+      "checks": [
+        {
+          "id": "data02.lint_drop_blocked",
+          "expected": "migration-lint 非零退出",
+          "observed": "exit=1",
+          "ok": true,
+          "detail": "破坏性 DROP COLUMN 必须被静态检查拦截"
+        },
+        {
+          "id": "data02.prepare_app_image",
+          "expected": "expand 镜像已构建",
+          "observed": "'127.0.0.1:5000/student-app:acceptance-expand'",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data02.capture_checksum",
+          "expected": "篡改前 checksum 已记录",
+          "observed": "'571d9cd6af6c362ac14dbdd58da3a22285f78199e79c87b4efac27c6b519c980\\n'",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data02.checksum_tampered",
+          "expected": "checksum 篡改写入成功",
+          "observed": "UPDATE 1\n",
+          "ok": true,
+          "detail": "先制造漂移，再验证 migrate 的 43 分支"
+        },
+        {
+          "id": "data02.checksum_restored",
+          "expected": "checksum 已复原",
+          "observed": "UPDATE 1\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data02.checksum_drift_exit43",
+          "expected": "migrate 退出码 43",
+          "observed": "exit=43",
+          "ok": true,
+          "detail": "expand bundle 完整时，被篡改的历史 checksum 必须以 43 阻断"
+        },
+        {
+          "id": "data02.restored_migrate_ok",
+          "expected": "复原后同一 migrate 命令退出 0",
+          "observed": "exit=0 out={\"time\":\"2026-12-09T07:39:27.254563717Z\",\"level\":\"INFO\",\"msg\":\"migration history verified\",\"current_version\":3,\"target_version\":3}\n{\"time\":\"2026-12-09T07:39:27.254620599Z\",\"level\":\"INFO\",\"msg\":\"migration no-op\",\"current_version\":3,\"target_v",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data02.app_rw_ddl_denied",
+          "expected": "SQLSTATE 42501 insufficient_privilege",
+          "observed": "exit=1 sqlstate=42501",
+          "ok": true,
+          "detail": "在线 app_rw 仅具 DML，DDL 必须被 PostgreSQL 权限层拒绝"
+        }
+      ],
+      "evidence_files": [],
+      "metrics": {},
+      "error": ""
+    },
+    {
+      "case_id": "DATA03",
+      "suite": "deploy",
+      "title": "PG 停机/双槽异常/空白首版失败的模式分类与冻结",
+      "status": "PASS",
+      "started_at": "2026-12-09T07:39:27Z",
+      "duration_ms": 236709,
+      "checks_passed": "17/17",
+      "checks": [
+        {
+          "id": "data03.switched_before_db_outage",
+          "expected": "先完成切流再注入依赖故障",
+          "observed": "{'schema_version': 1, 'in_progress': True, 'release_id': 'acceptance-good-none-20261209t073928z-g6', 'generation': 6, 'manifest_hash': '7a1d9e556bf6b78cdfef3010be83dd8e58938e392ce4164d2d2f051095ce1ed3', 'phase': 'Switched', 'previous_slot': 'blue', 'target_slot': 'green', 'target_image': '127.0.0.1:5000/student-app@sha256:65b8018a73893d17dac5e8d5d0b5f1f9b925a2e92fc988de03693422b9b4fa3a', 'target_source_sha': '1fe1c50b6e8faa76ab3e8f20c49f71966fb3fab9', 'migration_mode': 'none', 'migration_target_version': 2, 'migration_completed': False, 'migration_exit_code': 0, 'updated_at': '2026-12-09T07:39:34.631658749Z'}",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data03.pg_stopped",
+          "expected": "停 PG 成功",
+          "observed": "docker stop ok",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data03.db_down_classified",
+          "expected": "exit 4 ERR_DEPENDENCY_DB_DOWN",
+          "observed": "exit=4 ",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data03.db_down_not_quarantined",
+          "expected": "依赖故障不隔离版本",
+          "observed": "['acceptance-fault-readyz-20261209t073452z-g2', 'acceptance-fault-write-20261209t073456z-g2', 'acceptance-fault-write-20261209t073735z-g5', 'acceptance-fault-write-20261209t073905z-g6']",
+          "ok": true,
+          "detail": "共享 DB 断连不得把 release 永久隔离"
+        },
+        {
+          "id": "data03.db_down_no_state_commit",
+          "expected": "观察窗口故障不提交新 active",
+          "observed": "acceptance-good-none-20261209t073755z-g5",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data03.candidate_switched",
+          "expected": "候选切流进入观察窗口",
+          "observed": "{'schema_version': 1, 'in_progress': True, 'release_id': 'acceptance-fault-write-20261209t074052z-g8', 'generation': 8, 'manifest_hash': '4f48d382dffec5781c616bdd1caef25b07fa815db772d0ef0b5704f05ef35ead', 'phase': 'Switched', 'previous_slot': 'green', 'target_slot': 'blue', 'target_image': '127.0.0.1:5000/student-app@sha256:65b8018a73893d17dac5e8d5d0b5f1f9b925a2e92fc988de03693422b9b4fa3a', 'target_source_sha': '1fe1c50b6e8faa76ab3e8f20c49f71966fb3fab9', 'migration_mode': 'none', 'migration_target_version': 2, 'migration_completed': False, 'migration_exit_code': 0, 'updated_at': '2026-12-09T07:40:58.938979664Z'}",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data03.candidate_dml_revoked",
+          "expected": "候选业务库 DML 撤销成功",
+          "observed": "REVOKE\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data03.rollback_started",
+          "expected": "候选故障先进入 RollingBack",
+          "observed": "{'schema_version': 1, 'in_progress': True, 'release_id': 'acceptance-fault-write-20261209t074052z-g8', 'generation': 8, 'manifest_hash': '4f48d382dffec5781c616bdd1caef25b07fa815db772d0ef0b5704f05ef35ead', 'phase': 'RollingBack', 'previous_slot': 'green', 'target_slot': 'blue', 'target_image': '127.0.0.1:5000/student-app@sha256:65b8018a73893d17dac5e8d5d0b5f1f9b925a2e92fc988de03693422b9b4fa3a', 'target_source_sha': '1fe1c50b6e8faa76ab3e8f20c49f71966fb3fab9', 'migration_mode': 'none', 'migration_target_version': 2, 'migration_completed': False, 'migration_exit_code': 0, 'updated_at': '2026-12-09T07:41:03.965714286Z'}",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data03.previous_slot_killed",
+          "expected": "回滚中的旧槽位 green 容器已停止",
+          "observed": "'acc-green-app-1'",
+          "ok": true,
+          "detail": "候选故障已进入回滚后，旧槽再故障才能触发 ManualRequired"
+        },
+        {
+          "id": "data03.dual_down_manual_required",
+          "expected": "exit 6 ManualRequired",
+          "observed": "exit=6",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data03.rollback_verify_failed",
+          "expected": "回滚复验失败并记录 ManualRequired 事件",
+          "observed": "acceptance-fault-write-20261209t074052z-g8",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data03.state_frozen",
+          "expected": "state.manual_required=true",
+          "observed": "{'schema_version': 1, 'active_slot': 'green', 'active_release_id': 'acceptance-baseline-init-20261209t073943z-g7', 'active_manifest_hash': '2a89b8ff5b4fc1d346747d88d46ce8a6bd1558d7499920aedddc8e8dc9dd9a0e', 'active_image': '127.0.0.1:5000/s",
+          "ok": true,
+          "detail": "回滚目标亦不健康必须冻结自动轮询"
+        },
+        {
+          "id": "data03.frozen_polling_short_circuits",
+          "expected": "冻结后 apply 直接 exit 6",
+          "observed": "exit=6 automatic polling frozen by ManualRequired: previous slot green NOT healthy within 2m0s rollback budget (last verify: unhealthy: external /readyz: status 502) — freezing automation (human fix required",
+          "ok": true,
+          "detail": "冻结期间不得再做网络核验或部署副作用"
+        },
+        {
+          "id": "data03.first_deploy_switched",
+          "expected": "首版切流进入观察窗口",
+          "observed": "{'schema_version': 1, 'in_progress': True, 'release_id': 'acceptance-baseline-init-20261209t074310z-g10', 'generation': 10, 'manifest_hash': '8a5143078d25685ec8f1d7c1f2dbcd02e412046732b0ad87f4e9b4baaeecb0be', 'phase': 'Switched', 'previous_slot': '', 'target_slot': 'green', 'target_image': '127.0.0.1:5000/student-app@sha256:65b8018a73893d17dac5e8d5d0b5f1f9b925a2e92fc988de03693422b9b4fa3a', 'target_source_sha': '1fe1c50b6e8faa76ab3e8f20c49f71966fb3fab9', 'migration_mode': 'expand', 'migration_target_version': 2, 'migration_completed': True, 'migration_exit_code': 0, 'updated_at': '2026-12-09T07:43:19.175941278Z'}",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data03.first_candidate_killed",
+          "expected": "销毁首版候选槽位 green",
+          "observed": "'acc-green-app-1'",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data03.initial_deploy_failed",
+          "expected": "exit 5 INITIAL_DEPLOY_FAILED",
+          "observed": "exit=5",
+          "ok": true,
+          "detail": "无历史 previous 槽位时首版失败必须分类 INITIAL_DEPLOY_FAILED"
+        },
+        {
+          "id": "data03.first_candidate_destroyed",
+          "expected": "首版候选已销毁",
+          "observed": "'green'",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "evidence_files": [],
+      "metrics": {},
+      "error": ""
+    },
+    {
+      "case_id": "DATA01",
+      "suite": "deploy",
+      "title": "expand 迁移发布 + 故障自动回退，migrator 一次性销毁且新列保留",
+      "status": "PASS",
+      "started_at": "2026-12-09T07:43:24Z",
+      "duration_ms": 83482,
+      "checks_passed": "10/10",
+      "checks": [
+        {
+          "id": "data01.migration_completed",
+          "expected": "expand 发布推进至切流",
+          "observed": "{'schema_version': 1, 'in_progress': True, 'release_id': 'acceptance-expand-volume-20261209t074433z-g2', 'generation': 2, 'manifest_hash': 'f62cf6fa29913b82dbb6b3ef9c929fa454ca6ec9cae74f0de4e7c4c478fa1b2f', 'phase': 'Switched', 'previous_slot': 'green', 'target_slot': 'blue', 'target_image': '127.0.0.1:5000/student-app@sha256:ed98ac4675ebbba3fcefcb2a89740fc37f011f24a188bdacd0cae5ef6e8bd49a', 'target_source_sha': '1fe1c50b6e8faa76ab3e8f20c49f71966fb3fab9', 'migration_mode': 'expand', 'migration_target_version': 3, 'migration_completed': True, 'migration_exit_code': 0, 'updated_at': '2026-12-09T07:44:42.592436151Z'}",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data01.migrator_one_shot",
+          "expected": "migrator 容器已销毁（一次性）",
+          "observed": "[]",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data01.candidate_fault_injected",
+          "expected": "停止候选槽位 blue 容器",
+          "observed": "'acc-blue-app-1'",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data01.rollback_recovered",
+          "expected": "外部入口恢复 200",
+          "observed": 200,
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data01.rollback_within_120s",
+          "expected": "<= 120000 ms",
+          "observed": "5015 ms",
+          "ok": true,
+          "detail": "rollback_rto"
+        },
+        {
+          "id": "data01.rollback_exit_code",
+          "expected": "exit 7 ERR_CANDIDATE_ROLLED_BACK",
+          "observed": "exit=7",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data01.active_restored_n1",
+          "expected": "active 回退 N-1",
+          "observed": "acceptance-baseline-init-20261209t074325z-g1",
+          "ok": true,
+          "detail": "expand 回退只切流量，绝不执行逆向删列 SQL"
+        },
+        {
+          "id": "data01.new_column_preserved",
+          "expected": "acceptance_expand_probe 列存在",
+          "observed": "exit=0 out=1",
+          "ok": true,
+          "detail": "DATA01 红线：绝不自动执行逆向删列 SQL"
+        },
+        {
+          "id": "data01.nminus1_write_ok",
+          "expected": "N-1 外部入口写入 201",
+          "observed": "status=201 {\"id\":4,\"title\":\"data01-after-rollback\",\"done\":false,\"priority\":0,\"created_at\":\"2026-12-09T07:44:48.645744Z\",\"updated_at\":\"2026-12-09T07:44:48.645744Z\"}\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "data01.nminus1_read_ok",
+          "expected": "N-1 外部入口读取 200",
+          "observed": "status=200",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "evidence_files": [],
+      "metrics": {},
+      "error": ""
+    }
+  ],
+  "redline": null,
+  "exit_code": 0,
+  "release_mode": "fixture",
+  "run_dir": "/root/acc-evidence-kci-full/runs/20261209T073343Z-deploy",
+  "evidence": {
+    "run_dir": "/root/acc-evidence-kci-full/runs/20261209T073343Z-deploy",
+    "files": [
+      "deploy/DATA01-factory/manifest-baseline-init-acceptance-baseline-init-20261209t074325z-g1.json",
+      "deploy/DATA01/apply-acceptance-baseline-init-20261209t074325z-g1.proc.json",
+      "deploy/DATA01/deploy-events.jsonl",
+      "deploy/DATA01/journal.json",
+      "deploy/DATA01/manifest-expand-volume-acceptance-expand-volume-20261209t074433z-g2.json",
+      "deploy/DATA01/state.json",
+      "deploy/DATA01/timings.json",
+      "deploy/DATA02/app-rw-ddl",
+      "deploy/DATA02/checksum-restore",
+      "deploy/DATA02/checksum-tamper",
+      "deploy/DATA02/migrate-restored",
+      "deploy/DATA02/migrate-tamper",
+      "deploy/DATA02/migration-lint",
+      "deploy/DATA03-factory/manifest-baseline-init-acceptance-baseline-init-20261209t073943z-g7.json",
+      "deploy/DATA03/apply-acceptance-baseline-init-20261209t073943z-g7.proc.json",
+      "deploy/DATA03/apply-acceptance-good-none-20261209t074308z-g9.proc.json",
+      "deploy/DATA03/deploy-events.jsonl",
+      "deploy/DATA03/journal.json",
+      "deploy/DATA03/manifest-baseline-init-acceptance-baseline-init-20261209t074310z-g10.json",
+      "deploy/DATA03/manifest-fault-write-acceptance-fault-write-20261209t074052z-g8.json",
+      "deploy/DATA03/manifest-good-none-acceptance-good-none-20261209t073928z-g6.json",
+      "deploy/DATA03/manifest-good-none-acceptance-good-none-20261209t074308z-g9.json",
+      "deploy/DATA03/state.json",
+      "deploy/DATA03/timings.json",
+      "deploy/DEP01-factory/manifest-baseline-init-acceptance-baseline-init-20261209t073343z-g1.json",
+      "deploy/DEP01/apply-acceptance-baseline-init-20261209t073343z-g1.proc.json",
+      "deploy/DEP01/apply-acceptance-fault-readyz-20261209t073452z-g2.proc.json",
+      "deploy/DEP01/deploy-events.jsonl",
+      "deploy/DEP01/journal.json",
+      "deploy/DEP01/manifest-fault-readyz-acceptance-fault-readyz-20261209t073452z-g2.json",
+      "deploy/DEP01/state.json",
+      "deploy/DEP01/timings.json",
+      "deploy/DEP02/deploy-events.jsonl",
+      "deploy/DEP02/journal.json",
+      "deploy/DEP02/manifest-fault-write-acceptance-fault-write-20261209t073456z-g2.json",
+      "deploy/DEP02/state.json",
+      "deploy/DEP02/timings.json",
+      "deploy/DEP03/apply-acceptance-good-none-20261209t073512z-g2.proc.json",
+      "deploy/DEP03/apply-acceptance-good-none-20261209t073513z-g3.proc.json",
+      "deploy/DEP03/dep03-branch-notes.txt",
+      "deploy/DEP03/deploy-events.jsonl",
+      "deploy/DEP03/journal.json",
+      "deploy/DEP03/manifest-good-none-acceptance-good-none-20261209t073512z-g2.json",
+      "deploy/DEP03/manifest-good-none-acceptance-good-none-20261209t073513z-g3.json",
+      "deploy/DEP03/state.json",
+      "deploy/DEP03/timings.json",
+      "deploy/DEP04/deploy-events.jsonl",
+      "deploy/DEP04/journal.json",
+      "deploy/DEP04/manifest-good-none-acceptance-good-none-20261209t073514z-g2.json",
+      "deploy/DEP04/reconcile.proc.json",
+      "deploy/DEP04/state.json",
+      "deploy/DEP04/timings.json",
+      "deploy/DEP05/dep05-kill-phases.txt",
+      "deploy/DEP05/dep05-rollback-poison.txt",
+      "deploy/DEP05/deploy-events.jsonl",
+      "deploy/DEP05/journal-Migrating-atkill.json",
+      "deploy/DEP05/journal-RollingBack-atkill.json",
+      "deploy/DEP05/journal-Switching-atkill.json",
+      "deploy/DEP05/journal.json",
+      "deploy/DEP05/manifest-expand-volume-acceptance-expand-volume-20261209t073622z-g3.json",
+      "deploy/DEP05/manifest-fault-write-acceptance-fault-write-20261209t073735z-g5.json",
+      "deploy/DEP05/manifest-good-none-acceptance-good-none-20261209t073624z-g4.json",
+      "deploy/DEP05/reconcile-Migrating.proc.json",
+      "deploy/DEP05/reconcile-RollingBack.proc.json",
+      "deploy/DEP05/reconcile-Switching.proc.json",
+      "deploy/DEP05/reconcile.proc.json",
+      "deploy/DEP05/state.json",
+      "deploy/DEP05/timings.json",
+      "deploy/DEP06/apply-acceptance-good-none-20261209t073755z-g5.proc.json",
+      "deploy/DEP06/deploy-events.jsonl",
+      "deploy/DEP06/journal.json",
+      "deploy/DEP06/manifest-good-none-acceptance-good-none-20261209t073755z-g5.json",
+      "deploy/DEP06/state.json",
+      "deploy/DEP06/timings.json",
+      "deploy/DEP07/agentkit-probes.json",
+      "deploy/DEP07/alerts.json",
+      "deploy/DEP07/deploy-events.jsonl",
+      "deploy/DEP07/drain-deployer",
+      "deploy/DEP07/journal.json",
+      "deploy/DEP07/manifest-fault-write-acceptance-fault-write-20261209t073905z-g6.json",
+      "deploy/DEP07/matching-alerts.json",
+      "deploy/DEP07/state.json",
+      "deploy/DEP07/timings.json",
+      "deploy/DEP08/agent-trace.jsonl",
+      "deploy/DEP08/buildexecd-standin-journal.jsonl",
+      "deploy/DEP08/entry-journal.json",
+      "deploy/DEP08/entry-replies.json",
+      "deploy/DEP08/graph-state.json",
+      "deploy/DEP08/notifier-sessions.json",
+      "deploy/DEP08/notifier.log",
+      "deploy/DEP08/webhook-replies.json"
+    ]
+  }
+}

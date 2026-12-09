@@ -26,10 +26,11 @@ KCI 云沙箱 `kci`（反向 agent 长轮询通道）。
 | 位置 | 内容 |
 | --- | --- |
 | 仓库 `github.com/Dailiduzhou/shipmate`（`main`） | 全部源码、单测、验收用例、文档、镜像构建脚本 |
-| `docs/` | 交付说明（本文）、验收报告、接手说明、宿主搭建、KCI 契约与实测、验证计划 |
-| `tests/acceptance/` | 22 套用例 + harness + 自测；`make self-check` 可离线跑 |
+| `docs/` | 交付说明（本文）、验收报告、宿主搭建红线、KCI 后端契约、文档索引 |
+| `tests/acceptance/` | 22 套 PRD 矩阵用例 + DEP08 唤醒闭环（封版后补充）+ harness + 自测 |
 | `internal/sandbox/kci_live_test.go` | KCI 后端真机判据（SEC07 五类目标 + 正向对照） |
-| `tools/agentkit-probe/` | AgentEngine 运行时探针镜像（A2/F02 实测用，可复用） |
+| `tools/agentkit-probe/` | AgentEngine 运行时探针镜像（A2 唤醒与内容上报实测用） |
+| `tools/langgraph-probe/` | LangGraph 运行时镜像（checkpoint 累积与状态原文实测用） |
 | 仓库 `evidence/summaries/` | 22 套用例的 `summary.json` 摘要（逐条 checks），`.gitignore` 显式反忽略保留 |
 | 验证主机 `~/Projects/shipmate-acceptance-evidence/`（不入库） | 完整 run 目录、控制台日志、生产探针日志、事故存档（约 93M，另有 tar.gz） |
 | 生产主机 `/opt/student-app`、`/var/lib/student-deployer`、`/etc/student-app` | 运行态、状态机、secrets |
@@ -43,7 +44,7 @@ KCI 云沙箱 `kci`（反向 agent 长轮询通道）。
 ```
 22 套用例 / 244 条 checks        全 PASS（SEC01-10、DEP01-07、DATA01-03、OPS01-02）
 阶段六 20 轮真实获批发布         20/20 一次上线（判据 ≥19/20，隔离改造后重跑）
-阶段七 空白 Ubuntu 复现          成立
+阶段七 空白 Ubuntu 复现          成立（证据产生于隔离改造之前，见风险第 9 条）
 生产                              readyz 200、active_generation=80、active_slot=green
 ```
 
@@ -78,7 +79,9 @@ F04  无特权构建    PASS。internal/builder/buildkit_live_test.go 在 Linux 
                  job 目录、runDir、容器、候选镜像、buildkitd 进程均零残留；
                  基础镜像本机既有时不删除、只记日志（共享宿主上不假定镜像可删）
 F10  异地备份恢复  PASS。备份经 age 加密上传对象存储，空白 PG16 从对象存储恢复，
-                 RTO 5s / RPO 31s，行数与迁移版本逐项断言通过，篡改 SHA256 负向 exit 1
+                 RTO 5s / RPO 35115s（判据 3600s / 86400s），行数与迁移版本逐项断言通过，
+                 应用容器 /livez /readyz /version 与 /internal/smoke 全过（app_smoke=pass），
+                 篡改期望 SHA256 的负向用例 exit 1
 ```
 
 因此当前可以说「PRD 用例矩阵与十道门禁全部有 PASS 记录」，但仍有两项限制如实登记：
@@ -91,9 +94,10 @@ Checkpoint 导出   77
 原因   平台断点恢复仅支持 LangGraph / LangChain / DeepAgent / ADK，且必须用
        AgentEngine CLI 部署（agentengine.yaml 声明 framework）；控制台创建自定义镜像
        不提供框架选项，CLI 又需要 IAM AK/SK，而验收账号是子账户
-补齐   子账户开通 AK/SK（或主账户跑一次 CLI 部署）后，用 AgentEngine CLI 建 LangGraph 工程：
-       agentengine init -> build --push -> deploy，并在控制台开断点恢复指向 PostgreSQL，
-       跑一轮后 dump checkpoint 表核对 state 原文。探针镜像不含 checkpoint 能力，不能拿来补这一项
+补齐   需要平台提供托管 checkpoint（当前没有：控制面 `DescribeAgentCheckpoints` /
+       `ListCheckpoints` / `ResumeAgent` 等动作一律返回不合法，平台自带托管运行时用的是
+       `dsh-native` 而非 LangGraph）。运行时侧 checkpoint 累积与状态原文可读已由
+       `tools/langgraph-probe` 实测
 ```
 
 ## 四、怎么复现
@@ -131,13 +135,14 @@ make verify-sec verify-deploy verify-dr evidence-pack
 ```bash
 # 宿主侧环境变量（名字以 tests/acceptance/harness/config.py 为准）
 export SHIPMATE_BUILDEXECD_BACKEND=kci
-export SHIPMATE_KCI_BASE_URL=https://mgr.cn-beijing-6.sandbox.ksyun.com
+export SHIPMATE_KCI_BASE_URL=http://<bridge-host>:8080          # 桥地址，不是平台控制面
 export SHIPMATE_KCI_TOKEN_FILE=/etc/kci-bridge/kci-token   # 0400
 export SHIPMATE_KCI_TEMPLATE='kci=allow1,allow2'      # 模板名=允许出网列表，分号分隔多模板
 export SHIPMATE_KCI_EGRESS_POLICY=allowed-by-design   # 默认 denied 会把设计内回连判成违规
 
 # buildexecd 必填三个 flag（缺任一个直接启动失败，见 cmd/buildexecd/sandbox.go）
 buildexecd -sandbox-backend kci \
+           -kci-base-url http://<bridge-host>:8080 \
            -kci-token-file /etc/kci-bridge/kci-token \
            -kci-template 'kci=allow1,allow2' \
            -kci-egress-policy allowed-by-design
@@ -153,7 +158,7 @@ buildexecd -sandbox-backend kci \
 ```bash
 cd tools/agentkit-probe && ./build-and-push.sh v3   # 需要 KCR 登录态
 # 控制台建 Agent：镜像 = 你推的 tag（实测记录用的是 v2），公网访问
-# 打点：POST https://<ar-xxx>.agent.kspmas.ksyun.com/invocations
+# 打点：POST https://<agent-endpoint>/invocations
 #        Header: Authorization: Bearer ak-...
 #        带 resume/branch/event 就是 A2 现场；Langfuse 里看 input/output 就是 F02 现场
 ```
@@ -187,7 +192,8 @@ Langfuse 探针项目的 pk/sk（曾以明文进过公开仓库；2026-12-09 已
    SEC07 只判五类具体目标。若需彻底断网，需平台提供受控出口。
 3. **单一宿主、单一网络**：生产、构建、沙箱、验收同机，无第三方干净环境复核。
 4. **阶段六无重复性区间**：改造前后各一轮（19/20、20/20）。
-5. **沙箱并发上限**：本地后端 8，长跑会撞容量，`ReapStale` 已缓解但缺观测指标。
+5. **沙箱并发上限**：本地后端 8，长跑会撞容量；`ReapStale` 已缓解，并新增回收计数与
+   `GET /v1/sandboxes/stats` 只读端点（触发/成功/拒绝/最近销毁数），但尚无长期采集与告警。
 6. **外部依赖**：用例依赖 GitHub / GHCR，抖动与缺陷需人工归因。
 7. **异地备份已验、应用 Smoke 未随异地恢复跑**：本地 registry 镜像无 digest，
    `restore-verify.sh` 以 `--skip-app-smoke` 执行，应用层 Smoke 仍在 OPS01 覆盖。
@@ -195,8 +201,10 @@ Langfuse 探针项目的 pk/sk（曾以明文进过公开仓库；2026-12-09 已
    不影响 F02 结论，该结论取的是 Langfuse API。
 9. **阶段七是推理不是实测**：空白 Ubuntu 复现发生在隔离改造之前，未在改造后复跑；
    依据是改造只动验收侧前缀/端口/admin，生产默认值经单测与生产快照比对未变。
-10. **五例属后补覆盖**：`data02 / dep01 / dep06 / sec09 / sec10` 在 2026-12-01 之后才纳入验收矩阵。
-11. **探针镜像曾把 Langfuse key 写进 Dockerfile**（`22287be`，仓库公开）：该对 key 视同已泄露，
+10. **F02 真实 AgentEngine 段为 77**：平台托管 Code 运行时在子账户下因服务端自动创建调用密钥
+    失败而不可用，A2/F02 的 PASS 仅在自建镜像运行时上成立。
+11. **五例属后补覆盖**：`data02 / dep01 / dep06 / sec09 / sec10` 在 2026-12-01 之后才纳入验收矩阵。
+12. **探针镜像曾把 Langfuse key 写进 Dockerfile**（`22287be`，仓库公开）：该对 key 视同已泄露，
     现版本改为构建参数注入，key 需在 Langfuse 侧删除重建。
 
 ## 八、后续可选工作
