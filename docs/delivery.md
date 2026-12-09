@@ -1,9 +1,9 @@
 # 交付说明
 
 本文件是交付时的总入口：交付了什么、验收结论怎么读、怎么从零复现、还剩哪些风险。
-细节分别见 [`acceptance-report.md`](acceptance-report.md)（验收结论与证据边界）、
-[`handoff.md`](handoff.md)（接手与运维）、[`host-provisioning.md`](host-provisioning.md)（宿主红线）、
-[`kci-backend-results.md`](kci-backend-results.md)（KCI 后端实测）。
+细节见 [`acceptance-report.md`](acceptance-report.md)（验收结论与证据边界）、
+[`kci-runtime-contract.md`](kci-runtime-contract.md)（KCI 后端契约）、
+[`host-provisioning.md`](host-provisioning.md)（宿主红线）。
 
 ## 一、交付范围
 
@@ -68,8 +68,7 @@ A2 / F02 的 PASS 是在**自建镜像运行时**（`tools/agentkit-probe`）上
 
 ### 门禁层缺口（与用例矩阵分开记）
 
-PRD 9.1/9.2 的 22 套用例全 PASS，但十道硬门禁里还有两处没做完，逐条见
-[`verification-plan.md`](verification-plan.md) §十一：
+PRD 9.1/9.2 的 22 套用例全 PASS，但十道硬门禁里还有两处没做完，逐条如下：
 
 ```
 F04  无特权构建    buildkitd 在 rootlesskit --net=none 下缺缓存预置，真实构建链未跑通
@@ -140,12 +139,10 @@ buildexecd -sandbox-backend kci \
            -kci-egress-policy allowed-by-design
 ```
 
-`allowed-by-design` 必须显式给，默认 `denied` 会把设计内回连误判成违规。桥的部署与变量见
-[`handoff.md`](handoff.md) 第四节、[`kci-runtime-contract.md`](kci-runtime-contract.md)。
+`allowed-by-design` 必须显式给，默认 `denied` 会把设计内回连误判成违规。桥的部署与变量见 [`kci-runtime-contract.md`](kci-runtime-contract.md)。
 
-复跑前必读 [`kci-backend-results.md`](kci-backend-results.md) 的「重跑前提」四条：宿主 fixture 必须落在
-stage 目录内、重建验收库走 `Stage._ensure_database`、`PATH` 要有 go、宿主内存 1975 MB 别并行清容器。
-不按这四条走，整套会变成 77 或 ERROR。
+复跑前注意四条环境前提（宿主 fixture 必须落在 stage 目录内、重建验收库走 `Stage._ensure_database`、
+运行时 `PATH` 要有 Go、注意宿主内存余量），否则整套会变成 77 或 ERROR。
 
 ### AgentEngine 运行时探针（A2/F02）
 

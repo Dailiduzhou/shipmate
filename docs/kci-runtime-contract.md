@@ -166,9 +166,8 @@ PRD FR-04 明确「反向 agent 回连部署显式使用 `allowed-by-design`，�
 ### deploy 套件在 KCI 后端的验证状态
 
 2026-12-09 已全量跑通：DEP01-08 + DATA01-03 共 11 套 / 134 条 checks，首轮
-`20261209T073343Z-deploy`、回归 `20261209T111735Z-deploy` 均全 PASS，见
-[`docs/kci-backend-results.md`](kci-backend-results.md)。
+`20261209T073343Z-deploy`、回归 `20261209T111735Z-deploy` 均全 PASS，具体 run 记录由交付方保存。
 
 早前「fixture 对 deployer 请求的 repository id 返回 404、整套变 77」的原因是宿主策略与 stage fixture
 不一致，已修在 harness（`tests/acceptance/harness/hostpolicy.py` 起服务前比对 repo id，不一致直接 77 并点名
-`SHIPMATE_HOST_POLICY`）。复跑前仍需留意的四件事见 `kci-backend-results.md` 的「重跑前提」。
+`SHIPMATE_HOST_POLICY`）。复跑前的环境前提见 `docs/delivery.md` 第四节。

@@ -59,7 +59,6 @@ flowchart LR
 | [**docs/README.md**](./docs/README.md) | 文档索引：按「第一次进来读什么」排序 |
 | [**docs/delivery.md**](./docs/delivery.md) | 交付说明：交付物、验收结论、复现路径、残留风险 |
 | [**docs/acceptance-report.md**](./docs/acceptance-report.md) | 验收报告：22 套用例、阶段六七、KCI 后端补验、证据边界 |
-| [**docs/handoff.md**](./docs/handoff.md) | 接手说明：环境拓扑、怎么跑验收、已知的坑、待办 |
 
 ### 2. 各模块目录与专属规范
 

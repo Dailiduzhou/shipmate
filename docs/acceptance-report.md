@@ -27,7 +27,7 @@ Agent-in-the-Loop 容器化持续交付系统在单台 Linux 云主机上完成�
 | 沙箱 | 独立系统账号 + namespaces + 白名单 egress 代理 |
 
 生产与验收的每一项运行时资源（compose 工程名前缀、槽位端口、数据库、DB 网络、Caddy admin 端口）
-都有独立默认值，见 [`docs/handoff.md`](handoff.md) 第二节。
+都有独立默认值，接手文档中列明（详细记录由交付方单独保存，不随仓库公开）。
 
 ## 三、用例结果
 
@@ -90,7 +90,6 @@ Agent-in-the-Loop 容器化持续交付系统在单台 Linux 云主机上完成�
 | --- | --- |
 | `evidence/summaries/` | 22 套用例的 `summary.json` 摘要（逐条 checks） |
 | 验证主机 `Projects/shipmate-acceptance-evidence/`（不入库） | 完整 run 目录、控制台日志、生产探针日志、事故现场存档（约 93M，另有同名 tar.gz 便于传输） |
-| `docs/handoff.md` | 接手说明：环境拓扑、验收怎么跑、已知的坑、待办 |
 | `docs/host-provisioning.md` | 宿主搭建与运维红线 |
 
 完整 run 目录不入库（`.gitignore` 已排除 `evidence/`），需要时向验证方索取。
@@ -180,14 +179,14 @@ KCI 反向 agent 必须主动出网回连桥，本地后端 SEC07 的「默认�
 
 | 项 | 结果 | 证据 |
 | --- | --- | --- |
-| DEP01-08 + DATA01-03（11 套 / 134 checks） | 全 PASS，零失败 | run `20261209T073343Z-deploy`（首轮全量）、`20261209T111735Z-deploy`（回归复跑），见 [`docs/kci-backend-results.md`](kci-backend-results.md) |
+| DEP01-08 + DATA01-03（11 套 / 134 checks） | 全 PASS，零失败 | run `20261209T073343Z-deploy`（首轮全量）、`20261209T111735Z-deploy`（回归复跑），见交付方保存的 KCI 后端实测记录 |
 | DEP07 通道断连告警 | PASS 14/14，回退 8.6s，独立通道送达含回退标识与 runbook | run `20261209T031852Z-deploy` |
 | SEC07（PRD 五类目标） | PASS，五类目标全拒 + 正向对照通，真机 71s | `internal/sandbox/kci_live_test.go` |
 | F03 审计 | 自有链式审计（42 条，含 seq/prev_hash）+ 平台 Trace 双证 | `buildexecd -audit` |
 | A2 唤醒 | PASS，平台网关原样透传 `resume/branch/reason/event` | 自建镜像运行时实测 |
 | F02 上下文 | PASS，平台 Langfuse 完整保存 `input`/`output` 原文 | Langfuse trace `probe.turn` |
 | session 并发 | 40 并发全 200；同 session 10 并发 1s 无阻塞 | 实测，未测到上限 |
-| Checkpoint 导出 | 77，平台断点恢复仅支持 CLI 部署的 LangGraph 系框架，验收账号为子账户无 AK/SK | 见 `kci-backend-results.md` 未验证项 |
+| Checkpoint 导出 | 77，平台断点恢复仅支持 CLI 部署的 LangGraph 系框架，验收账号为子账户无 AK/SK | 见交付方保存的未验证项清单 |
 
 差异说明：本地后端的「沙箱出网全拒」判据在反向后端不成立（沙箱必须回连桥），
 按 PRD FR-04 的 `allowed-by-design` 豁免口径改为判五类具体目标；该残留风险不掩盖。
