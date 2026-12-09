@@ -68,19 +68,21 @@ A2 / F02 的 PASS 是在**自建镜像运行时**（`tools/agentkit-probe`）上
 
 ### 门禁层缺口（与用例矩阵分开记）
 
-PRD 9.1/9.2 的 22 套用例全 PASS；F04 已于 2026-12-09 补齐 Linux 真机验收，结果如下：
+PRD 9.1/9.2 的 22 套用例全 PASS；十道硬门禁中 F04 与 F10 已于 2026-12-09 补齐：
 
 ```
-F04  无特权构建    PASS（happy path 54.30s、总计 113.65s）
-                 digest=sha256:2b3def4783cf990e4979ce3682dd04b39ef9f326af33657119648da46ab0bfdb
-                 OCI 预置 + rootlesskit --net=none + candidate.tar + Docker load + 契约黑盒
-                 build/contract 两类失败分类正确；容器、镜像、runDir、buildkitd 均零残留
+F04  无特权构建    PASS。internal/builder/buildkit_live_test.go 在 Linux 宿主真跑：
+                 OCI 层预置 -> rootlesskit --net=none 启动 buildkitd -> 构建候选归档 ->
+                 docker load -> 契约黑盒（migrate/hardening/livez/readyz/version/smoke/SIGTERM）
+                 两次独立运行 110.57s / 113.74s；build 失败与 contract 失败两类分类正确；
+                 job 目录、runDir、容器、候选镜像、buildkitd 进程均零残留；
+                 基础镜像本机既有时不删除、只记日志（共享宿主上不假定镜像可删）
+F10  异地备份恢复  PASS。备份经 age 加密上传对象存储，空白 PG16 从对象存储恢复，
+                 RTO 5s / RPO 31s，行数与迁移版本逐项断言通过，篡改 SHA256 负向 exit 1
 ```
 
-F10 已于 2026-12-09 补齐异地段：备份经 age 加密后上传 KS3，空白 PG16 从对象存储恢复，
-`RTO 5s` / `RPO 31s`，行数与迁移版本逐项断言通过，篡改 SHA256 的负向用例 exit 1。
-
-所以对外可以说「PRD 用例矩阵全 PASS」，不能说「十道门禁全部通过」。
+因此当前可以说「PRD 用例矩阵与十道门禁全部有 PASS 记录」，但仍有两项限制如实登记：
+F02 的真实 AgentEngine 段（托管 Code 运行时在子账户下不可用，见下）与平台托管 checkpoint 存储。
 
 ### 唯一未验证项
 
