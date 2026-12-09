@@ -31,8 +31,8 @@ KCI 云沙箱 `kci`（反向 agent 长轮询通道）。
 | `internal/sandbox/kci_live_test.go` | KCI 后端真机判据（SEC07 五类目标 + 正向对照） |
 | `tools/agentkit-probe/` | AgentEngine 运行时探针镜像（A2 唤醒与内容上报实测用） |
 | `tools/langgraph-probe/` | LangGraph 运行时镜像（checkpoint 累积与状态原文实测用） |
-| 仓库 `evidence/summaries/` | 22 套用例的 `summary.json` 摘要（逐条 checks），`.gitignore` 显式反忽略保留 |
-| 验证主机 `~/Projects/shipmate-acceptance-evidence/`（不入库） | 完整 run 目录、控制台日志、生产探针日志、事故存档（约 93M，另有 tar.gz） |
+| 仓库 `evidence/summaries/` | 22 套用例摘要 + DEP08（44 checks）+ F10 异地恢复计时（含应用 Smoke），`.gitignore` 反忽略保留 |
+| 交付证据包（不入库，单独传输） | 完整 run 目录、控制台日志、生产探针日志、事故存档、内部材料（约 39M tar.gz，附 SHA256） |
 | 生产主机 `/opt/student-app`、`/var/lib/student-deployer`、`/etc/student-app` | 运行态、状态机、secrets |
 
 `evidence/` 整体被 `.gitignore` 排除，只有 `evidence/summaries/**` 反忽略入库，仓库里不留其它运行产物。
