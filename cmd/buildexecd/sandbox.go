@@ -268,6 +268,7 @@ type sandboxPlane struct {
 	limits sandbox.ArchiveLimits
 	ledger *audit.Ledger
 	tokens map[string]string
+	reap   *reapStats
 
 	mu        sync.Mutex
 	owner     map[string]string           // sandbox_id → session_id
@@ -284,7 +285,7 @@ func newSandboxPlane(cfg sandboxConfig, store *sandbox.SnapshotStore,
 		return nil, err
 	}
 	p := &sandboxPlane{
-		cfg: cfg, ledger: ledger, tokens: tokens,
+		cfg: cfg, ledger: ledger, tokens: tokens, reap: &reapStats{},
 		owner: map[string]string{}, instances: map[string]sandbox.Instance{},
 	}
 	switch cfg.Backend {
@@ -409,6 +410,16 @@ func (p *sandboxPlane) routes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /v1/sandboxes/{id}/file", p.handleWriteFile)
 	mux.HandleFunc("POST /v1/sandboxes/{id}/snapshot", p.handleSnapshot)
 	mux.HandleFunc("DELETE /v1/sandboxes/{id}", p.handleDestroy)
+	mux.HandleFunc("GET /v1/sandboxes/stats", p.handleReapStats)
+}
+
+// handleReapStats 暴露回收计数，供验收与排障读取（只读、需 bearer token）。
+func (p *sandboxPlane) handleReapStats(w http.ResponseWriter, r *http.Request) {
+	if _, ok, code := p.session(r); !ok {
+		writeJSON(w, code, map[string]string{"code": "ERR_UNAUTHORIZED"})
+		return
+	}
+	writeJSON(w, http.StatusOK, p.reap.snapshot())
 }
 
 // session 从受信 token 解析会话；缺失/未知一律拒绝。
@@ -511,9 +522,12 @@ func (p *sandboxPlane) handleCreate(w http.ResponseWriter, r *http.Request) {
 	if errors.Is(err, sandbox.ErrQueueFull) && p.stale != nil {
 		// 容量满：先回收超阈值空闲实例（正常退出/异常退出/用例中断遗留），
 		// 再重试一次；后端无 StaleReaper 时不重试，直接落 503 ERR_SANDBOX_CAPACITY。
-		rep, _ := p.stale.ReapStale(time.Now(), 10*time.Minute)
+		const reapThreshold = 10 * time.Minute
+		rep, _ := p.stale.ReapStale(time.Now(), reapThreshold)
 		p.forget(rep.DestroyedInstanceIDs)
 		inst, err = p.prov.Create(r.Context(), spec)
+		// 记录回收是否真的解了压：回收后仍满才算容量拒绝。
+		p.reap.recordCapacityRetry(rep, reapThreshold.Seconds(), errors.Is(err, sandbox.ErrQueueFull))
 	}
 	if err != nil {
 		p.reject(w, sessionID, actionSandboxCreate, err)
