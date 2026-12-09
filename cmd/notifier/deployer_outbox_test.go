@@ -176,33 +176,37 @@ func TestDeployerOutboxResyncMalformedReportsAlignedOffset(t *testing.T) {
 
 func TestDeployerOutboxEOFResyncRetriesAfterAppend(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "alerts.jsonl")
-	first := deployerOutboxTestLine("prod-17-1", "2026-11-26T12:00:00Z")
 	second := deployerOutboxTestLine("prod-18-1", "2026-11-26T12:01:00Z")
+	third := deployerOutboxTestLine("prod-19-1", "2026-11-26T12:02:00Z")
 	cut := len(second) / 2
-	if err := os.WriteFile(path, []byte(first+second[:cut]), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(second[:cut]), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	staleOffset := int64(len(first) / 2)
+	staleOffset := int64(cut / 2)
 	writeDeployerCursor(t, path, staleOffset)
 	count, err := drainDeployerOutbox(context.Background(), path, func(context.Context, *Alert) (string, error) {
 		t.Fatal("incomplete tail must not dispatch")
 		return "", nil
 	})
-	if err != nil || count != 0 {
-		t.Fatalf("drain count=%d err=%v; expected wait for tail completion", count, err)
+	if count != 0 || err == nil {
+		t.Fatalf("drain count=%d err=%v; expected midline EOF failure", count, err)
+	}
+	if !strings.Contains(err.Error(), strconv.FormatInt(staleOffset, 10)) || !strings.Contains(err.Error(), path) ||
+		!strings.Contains(err.Error(), "游标位于行中间且其后无行边界") {
+		t.Fatalf("error missing offset/path/midline detail: %v", err)
 	}
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.WriteString(second[cut:]); err != nil {
+	if _, err := f.WriteString(second[cut:] + third); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
 	count, err = drainDeployerOutbox(context.Background(), path, func(_ context.Context, a *Alert) (string, error) {
-		if a.ReleaseID != "prod-18-1" {
+		if a.ReleaseID != "prod-19-1" {
 			t.Fatalf("consumed wrong record after append: %+v", a)
 		}
 		return "sent", nil
@@ -232,36 +236,6 @@ func TestDeployerOutboxAlignedCursorDoesNotWarn(t *testing.T) {
 	}
 	if logs.Len() != 0 {
 		t.Fatalf("aligned cursor produced resync warning: %s", logs.String())
-	}
-}
-
-func TestDeployerOutboxPersistentMidlineFailsAfterThreeRounds(t *testing.T) {
-	outboxResyncState.Lock()
-	outboxResyncState.path = ""
-	outboxResyncState.offset = 0
-	outboxResyncState.rounds = 0
-	outboxResyncState.Unlock()
-	path := filepath.Join(t.TempDir(), "alerts.jsonl")
-	second := deployerOutboxTestLine("prod-18-1", "2026-11-26T12:01:00Z")
-	if err := os.WriteFile(path, []byte(second[:len(second)/2]), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	staleOffset := int64(len(second) / 4)
-	writeDeployerCursor(t, path, staleOffset)
-	for round := 1; round <= 3; round++ {
-		count, err := drainDeployerOutbox(context.Background(), path, func(context.Context, *Alert) (string, error) {
-			t.Fatal("persistent midline must not dispatch")
-			return "", nil
-		})
-		if count != 0 {
-			t.Fatalf("round %d count=%d", round, count)
-		}
-		if round < 3 && err != nil {
-			t.Fatalf("round %d returned early error: %v", round, err)
-		}
-		if round == 3 && (err == nil || !strings.Contains(err.Error(), strconv.FormatInt(staleOffset, 10))) {
-			t.Fatalf("round 3 should fail with original offset %d: %v", staleOffset, err)
-		}
 	}
 }
 
