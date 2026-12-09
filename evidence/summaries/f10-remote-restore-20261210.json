@@ -1,20 +1,34 @@
 {
-  "restore_id": "student-dr-20261209T232233Z",
-  "restore_started_at_epoch": 1796858553,
+ "note": "F10 异地备份恢复：正反两向实测。positive 来自 restore-verify.sh --output；negative 用例只输出到日志，未生成 JSON（脚本在 SHA256 校验失败处退出）。",
+ "positive": {
+  "restore_id": "student-dr-20261209T235608Z",
   "database": "student_app",
-  "backup_path": "/tmp/student-dr.6aIdqn/downloaded.dump.age",
   "backup_sha256": "f64e4b9a45c37dc133b1a8e6f2e8db8b3805fc143396bf05cb34fbba29a2eb84",
   "backup_size_bytes": 6043,
-  "schema_migrations_max_version": 2,
-  "table_rows": {"schema_migrations":2,"smoke_probes":0,"tasks":58},
-  "app_smoke": "pass",
-  "t_decrypt_seconds": 0,
-  "t_restore_seconds": 1,
-  "t_smoke_seconds": 0,
   "rto_seconds": 5,
-  "rto_budget_seconds": 3600,
-  "rpo_seconds": 35115,
+  "rpo_seconds": 37130,
   "rpo_budget_seconds": 86400,
+  "rto_budget_seconds": 3600,
+  "schema_migrations_max_version": 2,
+  "table_rows": {
+   "schema_migrations": 2,
+   "smoke_probes": 0,
+   "tasks": 58
+  },
+  "app_smoke": "pass",
   "pass": true,
   "fail_reason": ""
+ },
+ "positive_app_image": "127.0.0.1:5000/student-app@sha256:65b8018a73893d17dac5e8d5d0b5f1f9b925a2e92fc988de03693422b9b4fa3a",
+ "positive_app_config": "prod-cfg-v2.yaml（db.host 由脚本改指向一次性恢复实例）",
+ "backup_taken_at": "2026-12-09T13:37:23Z（RPO 基准时刻，由 BACKUP_TAKEN_AT 显式传入）",
+ "object_store": "<object-store>:<bucket>/backups/student-app-20261209T133723Z.dump.age（rclone 拉取）",
+ "postgres_image": "postgres:16（restore-verify.sh 默认 STUDENT_PG_IMAGE，一次性容器、tmpfs 数据、独立网络、无端口发布）",
+ "negative": {
+  "case": "故意给错期望 SHA256",
+  "tampered_expectation": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+  "actual_plain_sha256": "f64e4b9a45c37dc133b1a8e6f2e8db8b3805fc143396bf05cb34fbba29a2eb84",
+  "exit_code": 1,
+  "tail": "[FAIL] SHA256 不匹配：期望 deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef，实际 f64e4b9a45c37dc133b1a8e6f2e8db8b3805fc143396bf05cb34fbba29a2eb84"
+ }
 }

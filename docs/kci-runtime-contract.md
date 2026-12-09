@@ -177,10 +177,10 @@ PRD FR-04 明确「反向 agent 回连部署显式使用 `allowed-by-design`，�
 平台托管运行时有两种落地方式：Code（CLI 上传代码包）与 Container（自有镜像）。实测结论：
 
 ```
-Code 模式       可用，但 CreateAgentProduct 的 Advanced.ProjectId 必须传「整数」项目 ID。
-               传字符串（CLI 从 agentengine.yaml 读到的 project_id 是字符串）或省略时，
-               服务端自动创建调用密钥那一步拿到空项目，随后按名回查不到该密钥，
-               实例状态转 FAILED，报错文案却写「CreateApikey succeeded」，极具误导性。
+Code 模式       可用，但 CreateAgentProduct 的 Advanced.ProjectId 需传「整数」项目 ID。
+               实测：传字符串或省略时实例转 FAILED 且报「自动创建调用密钥回查不到」；
+               改传整数后一次部署成功。失败链路的具体机制（服务端在哪一步丢了项目上下文）
+               是推断，仓库内只记录可观测现象与两次失败/一次成功的对比。
 Container 模式  可用。ContainerConfig 必须显式给 ImageType=Personal、
                Visibility、RequireCredential，缺省会被当成公共镜像拉取而 ImagePullBackOff。
 ```
@@ -234,3 +234,17 @@ KSADK session backend local is not cross-pod recoverable; use postgres for K8s m
 必须由运行方显式配 PostgreSQL。创建接口上没有可用的 checkpoint/会话后端字段（传入自定义字段
 不回显、也无法从日志确认生效），因此**平台托管 checkpoint 仍然不成立**，这一条与前面的控制面
 动作探测结论一致。
+
+### 能力探测（可复跑）
+
+`tools/agentengine-probe/probe.sh` 用同一把 AK/SK 逐个调用控制面动作，输出落
+`evidence/summaries/agentengine-capability-probe-20261210.json`。当前结果：
+
+```
+DescribeAgentCheckpoints / ListCheckpoints / DescribeCheckpoints / ResumeAgent /
+GetAgentCheckpoint / GetAgentObservability / DescribeAgentMetrics /
+ListObservabilityProjects / GetAgentTrace / ListAgentTraces    -> 10/10 返回「action 或版本不合法」
+```
+
+据此只能表述为「在本账号与当前 API 版本下未观察到托管 checkpoint 与观测查询能力」，
+不能断言平台在任何形态下都没有该能力。

@@ -75,16 +75,24 @@ PRD 9.1/9.2 的 22 套用例全 PASS；十道硬门禁中 F04 与 F10 已于 202
 F04  无特权构建    PASS。internal/builder/buildkit_live_test.go 在 Linux 宿主真跑：
                  OCI 层预置 -> rootlesskit --net=none 启动 buildkitd -> 构建候选归档 ->
                  docker load -> 契约黑盒（migrate/hardening/livez/readyz/version/smoke/SIGTERM）
-                 两次独立运行 110.57s / 113.74s；build 失败与 contract 失败两类分类正确；
+                 两次独立运行 110.57s / 113.74s（run 记录见 `evidence/summaries/f04-buildkit-live-run-record.txt`）；
+                 build 失败与 contract 失败两类分类正确；
                  job 目录、runDir、容器、候选镜像、buildkitd 进程均零残留；
                  基础镜像本机既有时不删除、只记日志（共享宿主上不假定镜像可删）
 F10  异地备份恢复  PASS。备份经 age 加密上传对象存储，空白 PG16 从对象存储恢复，
-                 RTO 5s / RPO 35115s（判据 3600s / 86400s），行数与迁移版本逐项断言通过，
-                 应用容器 /livez /readyz /version 与 /internal/smoke 全过（app_smoke=pass），
-                 篡改期望 SHA256 的负向用例 exit 1
+                 RTO 5s / RPO 37130s（判据 3600s / 86400s；RPO 基准时刻由 BACKUP_TAKEN_AT 显式传入），
+                 行数与迁移版本逐项断言通过，应用容器 /livez /readyz /version 与
+                 /internal/smoke 全过（app_smoke=pass，t_smoke=1s），
+                 篡改期望 SHA256 的负向用例 exit 1 并打印期望/实际两个值；
+                 正反两向的镜像引用、备份时刻、对象存储路径与 PG 版本都记在
+                 `evidence/summaries/f10-remote-restore-20261210.json`
 ```
 
-因此当前口径是：**PRD 用例矩阵全 PASS；十道门禁九项 PASS，F02 真实 AgentEngine 段为 77**。
+因此当前口径是：**PRD 用例矩阵全 PASS；十道门禁九项 PASS，F02 真实 AgentEngine 段仍记 77**。
+F02 的判据是「模型上下文原文可被平台侧读取」，而平台观测项目的内容只能从控制台读取
+（控制面无观测查询动作、Langfuse 项目级密钥不能跨项目使用），因此判据核心缺证据。
+已分别验证的子项：Code 运行时可用、同 session 记忆成立、网关不拒绝 resume 类字段、
+自建镜像运行时上平台 Langfuse 能保存 input/output 原文。
 另有平台托管 checkpoint 存储不存在这一限制：F02 见下方「唯一未验证项」与残留风险第 10 条，
 checkpoint 见残留风险第 1 条。
 
@@ -95,10 +103,12 @@ Checkpoint 导出   77
 原因   平台断点恢复仅支持 LangGraph / LangChain / DeepAgent / ADK，且必须用
        AgentEngine CLI 部署（agentengine.yaml 声明 framework）；控制台创建自定义镜像
        不提供框架选项，CLI 又需要 IAM AK/SK，而验收账号是子账户
-补齐   需要平台提供托管 checkpoint（当前没有：控制面 `DescribeAgentCheckpoints` /
-       `ListCheckpoints` / `ResumeAgent` 等动作一律返回不合法，平台自带托管运行时用的是
-       `dsh-native` 而非 LangGraph）。运行时侧 checkpoint 累积与状态原文可读已由
-       `tools/langgraph-probe` 实测
+补齐   需要平台提供托管 checkpoint。**在本账号与当前 API 版本下未观察到**相关能力：
+       控制面 `DescribeAgentCheckpoints` / `ListCheckpoints` / `ResumeAgent` 等动作一律返回
+       「action 或版本不合法」，运行日志显示会话状态落在容器本地（SQLite）；平台自带托管运行时
+       用的是 `dsh-native` 而非 LangGraph。这不等于平台绝对没有该能力（也可能是权限或版本差异），
+       探测脚本与输出见 `tools/agentengine-probe/`。运行时侧 checkpoint 累积与状态原文可读
+       已由 `tools/langgraph-probe` 实测
 ```
 
 ## 四、怎么复现
@@ -227,11 +237,13 @@ Langfuse 探针项目的 pk/sk（曾以明文进过公开仓库；2026-12-09 已
    不影响 F02 结论，该结论取的是 Langfuse API。
 9. **阶段七是推理不是实测**：空白 Ubuntu 复现发生在隔离改造之前，未在改造后复跑；
    依据是改造只动验收侧前缀/端口/admin，生产默认值经单测与生产快照比对未变。
-10. **F02 真实 AgentEngine 段为 77**：平台托管 Code 运行时在子账户下因服务端自动创建调用密钥
-    失败而不可用，A2/F02 的 PASS 仅在自建镜像运行时上成立。
-11. **DEP08 两份证据都已入库**：KCI 全量 run 里的 44 条，以及 2026-12-10 补跑的本地后端
-    `dep08-local-20261209T235048Z-deploy`（44/44，`release_mode=fixture`）。DEP08 走的是替身
-    运行入口与 harness 脚本化替身，不覆盖真实模型传输与 GitHub 侧 Broker。
+10. **F02 真实 AgentEngine 段为 77**：Code 运行时本身已能部署并跑通（根因是创建接口的
+    `Advanced.ProjectId` 必须整数），但 F02 判据要求的「平台侧可读模型上下文原文」仍取不到——
+    平台没有观测查询接口，Langfuse 项目级密钥只在控制台可见。可读内容能力已在自建镜像运行时上验证。
+11. **DEP08 是「唤醒闭环契约」在双后端层面的验证**：KCI 全量 run 里的 44 条，以及 2026-12-10
+    补跑的本地后端 `dep08-local-20261209T235048Z-deploy`（44/44，`release_mode=fixture`）。
+    两次都跑在 harness 的替身运行入口与脚本化替身上，**不覆盖**真实模型传输与 GitHub 侧 Broker；
+    两份 44 条是同一用例的两种后端形态，不能相加成 88 条覆盖。
 12. **F01 / F05 只剩结论文字**：真实 GitHub 审批与 GHCR 发布两次运行的归档都在验证机临时目录，
     已随环境清理丢失；仓库内连 run 号都没有，只有结论，无法逐条复查。
 13. **F08 的外部端口扫描没有归档产物**：自举与端口扫描在隔离改造前执行，扫描输出未随证据包保存，

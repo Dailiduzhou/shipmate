@@ -1,0 +1,17 @@
+{
+ "region": "cn-beijing-6",
+ "base_url": "https://aicp.api.ksyun.com",
+ "agent_id": "<agent-id>",
+ "actions": {
+  "DescribeAgentCheckpoints": "(Code: 400): The action DescribeAgentCheckpoints or version 2024-06-12 is not valid for this web service",
+  "ListCheckpoints": "(Code: 400): The action ListCheckpoints or version 2024-06-12 is not valid for this web service",
+  "DescribeCheckpoints": "(Code: 400): The action DescribeCheckpoints or version 2024-06-12 is not valid for this web service",
+  "ResumeAgent": "(Code: 400): The action ResumeAgent or version 2024-06-12 is not valid for this web service",
+  "GetAgentCheckpoint": "(Code: 400): The action GetAgentCheckpoint or version 2024-06-12 is not valid for this web service",
+  "GetAgentObservability": "(Code: 400): The action GetAgentObservability or version 2024-06-12 is not valid for this web service",
+  "DescribeAgentMetrics": "(Code: 400): The action DescribeAgentMetrics or version 2024-06-12 is not valid for this web service",
+  "ListObservabilityProjects": "(Code: 400): The action ListObservabilityProjects or version 2024-06-12 is not valid for this web service",
+  "GetAgentTrace": "(Code: 400): The action GetAgentTrace or version 2024-06-12 is not valid for this web service",
+  "ListAgentTraces": "(Code: 400): The action ListAgentTraces or version 2024-06-12 is not valid for this web service"
+ }
+}
