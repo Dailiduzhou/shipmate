@@ -156,3 +156,17 @@ type BuildExecutor interface {
 ## 六、模块必测验收项
 
 - **门禁与安全用例**：`F03`、`F04`、`SEC05`（未授权外联阻断）、`SEC06`（镜像层 Canary 零命中）、`SEC07`（`shell`/依赖脚本/`Dockerfile RUN`/Skill 四处探测宿主文件、Docker Socket、`169.254.169.254`、私网与 DNS 重绑定 100% 拒绝，附白名单正向可达对照）、`SEC08`（跨会话快照与 symlink/设备归档剔除）。
+
+## 沙箱容量回收观测（2026-12-10）
+
+`GET /v1/sandboxes/stats`（需 bearer token）返回容量压力下的回收计数：
+
+```
+triggered              进入容量重试分支的次数
+succeeded              回收后重试创建成功的次数
+rejected               回收后仍然满、最终以 ERR_SANDBOX_CAPACITY 拒绝的次数
+last_reap_idle_seconds 最近一次成功回收的空闲阈值（秒），0 表示没有回收任何实例
+last_destroyed         最近一次回收销毁的实例数
+```
+
+计数只表达容量语义：回收后重试因鉴权、网络等其他错误失败时，既不进 `succeeded` 也不进 `rejected`。

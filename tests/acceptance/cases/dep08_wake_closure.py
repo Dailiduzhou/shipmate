@@ -8,7 +8,11 @@
 真实驱动的部分：notifier 二进制及其控制面；agent 运行入口、运行时与 shell / trace / model
 绑定（经真实进程的 buildexecd 替身、临时 sessions 文件）。模型传输、构建执行器与 GitHub 侧
 Broker 是 harness 的脚本化替身（离线无 LLM / GitHub），不属于本用例的判定对象。
+
 """
+# 注意：本用例大量使用 res.require(name, condition, expected, failure_note)，
+# 第 4 个参数是「条件不成立时的说明文案」，落到 summary.json 的 observed 字段里。
+# 判定以 ok 为准；读者不要把 observed 里的否定语句当成失败记录。
 
 from __future__ import annotations
 

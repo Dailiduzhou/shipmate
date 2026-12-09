@@ -84,8 +84,8 @@ F10  异地备份恢复  PASS。备份经 age 加密上传对象存储，空白 
                  篡改期望 SHA256 的负向用例 exit 1
 ```
 
-因此当前可以说「PRD 用例矩阵与十道门禁全部有 PASS 记录」，但仍有两项限制如实登记：
-F02 的真实 AgentEngine 段（托管 Code 运行时在子账户下不可用，见下）与平台托管 checkpoint 存储。
+因此当前口径是：**PRD 用例矩阵全 PASS；十道门禁九项 PASS，F02 真实 AgentEngine 段为 77**。
+另有平台托管 checkpoint 存储不存在这一限制，两者都见下方「唯一未验证项」与残留风险第 10 条。
 
 ### 唯一未验证项
 
@@ -153,6 +153,22 @@ buildexecd -sandbox-backend kci \
 复跑前注意四条环境前提（宿主 fixture 必须落在 stage 目录内、重建验收库走 `Stage._ensure_database`、
 运行时 `PATH` 要有 Go、注意宿主内存余量），否则整套会变成 77 或 ERROR。
 
+### F04 真机构建链（env-gated）
+
+```bash
+# 需要 Linux 宿主 + rootlesskit/buildkitd/buildctl/docker；用专用非 root 账号运行
+# （root 没有 subuid 映射，rootlesskit 会直接失败）
+export SHIPMATE_BUILDKIT_LIVE=1
+export SHIPMATE_BUILDKIT_LIVE_ROOT=/var/tmp/f04-work        # 工作目录（首次会拉基础镜像）
+export SHIPMATE_BUILDKIT_LIVE_SOURCE=/path/to/student-app   # 需含 vendor 与 .dockerignore
+export SHIPMATE_BUILDKIT_LIVE_PG_REF=<registry>/postgres:16@sha256:...   # 必须钉 digest
+export SHIPMATE_BUILDKIT_LIVE_GOLANG_REF=1.27.4-alpine       # 可选，默认即此值
+go test -count=1 -timeout 30m -run TestBuildkitLiveF04 -v ./internal/builder/
+```
+
+不设这些变量时该测试跳过并打印缺什么，不会在无宿主环境里假绿。同一 `ROOT` 不能并发跑两次
+（两次运行会互相清理 buildkit 状态目录）。
+
 ### AgentEngine 运行时探针（A2/F02）
 
 ```bash
@@ -195,16 +211,23 @@ Langfuse 探针项目的 pk/sk（曾以明文进过公开仓库；2026-12-09 已
 5. **沙箱并发上限**：本地后端 8，长跑会撞容量；`ReapStale` 已缓解，并新增回收计数与
    `GET /v1/sandboxes/stats` 只读端点（触发/成功/拒绝/最近销毁数），但尚无长期采集与告警。
 6. **外部依赖**：用例依赖 GitHub / GHCR，抖动与缺陷需人工归因。
-7. **异地备份已验、应用 Smoke 未随异地恢复跑**：本地 registry 镜像无 digest，
-   `restore-verify.sh` 以 `--skip-app-smoke` 执行，应用层 Smoke 仍在 OPS01 覆盖。
+7. **异地备份的首次运行跳过了应用 Smoke**：首轮以 `--skip-app-smoke` 执行（本地 registry 镜像当时无
+   digest）；后续用钉 digest 的镜像重跑，应用容器 `livez`/`readyz`/`version`/`internal/smoke`
+   全过（`evidence/summaries/f10-remote-restore-20261210.json` 的 `app_smoke=pass`）。
 8. **平台观测面板**：「Trace 分析」页签数据源未接通（Langfuse 有数据），已报工单；
    不影响 F02 结论，该结论取的是 Langfuse API。
 9. **阶段七是推理不是实测**：空白 Ubuntu 复现发生在隔离改造之前，未在改造后复跑；
    依据是改造只动验收侧前缀/端口/admin，生产默认值经单测与生产快照比对未变。
 10. **F02 真实 AgentEngine 段为 77**：平台托管 Code 运行时在子账户下因服务端自动创建调用密钥
     失败而不可用，A2/F02 的 PASS 仅在自建镜像运行时上成立。
-11. **五例属后补覆盖**：`data02 / dep01 / dep06 / sec09 / sec10` 在 2026-12-01 之后才纳入验收矩阵。
-12. **探针镜像曾把 Langfuse key 写进 Dockerfile**（`22287be`，仓库公开）：该对 key 视同已泄露，
+11. **DEP08 只有 KCI 后端那一份证据**：本地后端那次 run 的目录在验证机临时目录，已随环境清理丢失，
+    仓库内只有 KCI 全量 run 里的 44 条 checks；本地后端要复跑需按 `tests/acceptance` 的 DEP08 前置准备。
+12. **F01 / F05 只剩 run 记录没有产物**：真实 GitHub 审批与 GHCR 发布两次运行的归档路径在验证机临时
+    目录，已随环境清理丢失，仓库内只有 run 号与结论，无法逐条复查。
+13. **F08 的外部端口扫描没有归档产物**：自举与端口扫描在隔离改造前执行，扫描输出未随证据包保存，
+    当前只有结论文字；要复查需在空白实例重跑一次自举并做外部扫描。
+14. **五例属后补覆盖**：`data02 / dep01 / dep06 / sec09 / sec10` 在 2026-12-01 之后才纳入验收矩阵。
+15. **探针镜像曾把 Langfuse key 写进 Dockerfile**（`22287be`，仓库公开）：该对 key 视同已泄露，
     现版本改为构建参数注入，key 需在 Langfuse 侧删除重建。
 
 ## 八、后续可选工作
