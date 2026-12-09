@@ -129,13 +129,13 @@ make verify-sec verify-deploy verify-dr evidence-pack
 # 宿主侧环境变量（名字以 tests/acceptance/harness/config.py 为准）
 export SHIPMATE_BUILDEXECD_BACKEND=kci
 export SHIPMATE_KCI_BASE_URL=https://mgr.cn-beijing-6.sandbox.ksyun.com
-export SHIPMATE_KCI_TOKEN_FILE=/root/kci-token        # 0400
+export SHIPMATE_KCI_TOKEN_FILE=/etc/kci-bridge/kci-token   # 0400
 export SHIPMATE_KCI_TEMPLATE='kci=allow1,allow2'      # 模板名=允许出网列表，分号分隔多模板
 export SHIPMATE_KCI_EGRESS_POLICY=allowed-by-design   # 默认 denied 会把设计内回连判成违规
 
 # buildexecd 必填三个 flag（缺任一个直接启动失败，见 cmd/buildexecd/sandbox.go）
 buildexecd -sandbox-backend kci \
-           -kci-token-file /root/kci-token \
+           -kci-token-file /etc/kci-bridge/kci-token \
            -kci-template 'kci=allow1,allow2' \
            -kci-egress-policy allowed-by-design
 ```

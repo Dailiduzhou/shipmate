@@ -13,3 +13,9 @@
 | [`kci-agentengine-verification.md`](kci-agentengine-verification.md) | AgentEngine（托管运行时）逐项核对：端点、会话、审计、观测 |
 | [`verification-plan.md`](verification-plan.md) | 验证计划与判据来源，对应 PRD 条目 |
 | [`archive/`](archive/) | 历史接手说明，仅作溯源 |
+
+## 写作红线
+
+本仓库公开，文档里不写：内网/公网地址与端口、账号与子账号标识、实例与仓库 ID、宿主绝对路径、
+凭据与口令（含示例）、他人可见的项目/组织名。需要举址一律用 `<bridge-host>`、`<account-id>`
+这类占位符，复现脚本从环境变量取值。
