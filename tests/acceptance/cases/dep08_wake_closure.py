@@ -10,7 +10,7 @@
 Broker 是 harness 的脚本化替身（离线无 LLM / GitHub），不属于本用例的判定对象。
 
 """
-# 注意：res.require(name, condition, expected, observed) 的第 4 个参数就是 observed。
+# 注意：res.require(check_id, ok, expected, observed, detail="") 的第 4 个位置参数就是 observed。
 # 本用例有部分调用把「条件不成立时的说明文案」塞进了 observed 槽位，也有调用记录真实测量值，
 # 因此 summary.json 里的 observed 可能是否定语句。判定以 ok 字段为准。
 

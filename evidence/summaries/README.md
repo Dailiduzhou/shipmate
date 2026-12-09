@@ -15,11 +15,13 @@
 | 数据 | data01–data03 |
 | 运维 | ops01–ops02 |
 
-所有 run 目录名中的时间戳均为 UTC，且均产生于 2026-12-02（验收环境隔离改造之后）。
+除下段列出的 `dep08-*` / `f10-remote-restore-*` 外，其余 run 目录名中的时间戳为 UTC，
+且产生于 2026-12-02（验收环境隔离改造之后）。
 
 ## 字段语义（重要）
 
-`res.require(name, condition, expected, observed)` 的第 4 个参数就是 `observed`，成功与失败都会记录。
+`res.require(check_id, ok, expected, observed, detail="")` 的第 4 个位置参数就是 `observed`。
+失败时会立刻抛 `CaseFailure` 中止用例，所以每条 check 的判定看 `ok`。
 `DEP08` 唤醒闭环有部分调用把**条件不成立时的说明文案**塞进了 `observed` 槽位，因此该用例的
 `observed` 里会出现「状态机被推进」「运行时 API Key 出现」这类否定语句，同时另一些调用记录的是真实
 测量值（如 `termination=ci_pending rounds=0 builds=1`）。判定一律以 `ok` 为准，不要按字面理解。

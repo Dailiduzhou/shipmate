@@ -90,7 +90,7 @@ Agent-in-the-Loop 容器化持续交付系统在单台 Linux 云主机上完成�
 
 | 位置 | 内容 |
 | --- | --- |
-| `evidence/summaries/` | 22 套用例的 `summary.json` 摘要（逐条 checks） |
+| `evidence/summaries/` | 22 套用例摘要（逐条 checks），另含 DEP08（44 checks）与 F10 异地恢复计时 |
 | 验证主机 `Projects/shipmate-acceptance-evidence/`（不入库） | 完整 run 目录、控制台日志、生产探针日志、事故现场存档（约 93M，另有同名 tar.gz 便于传输） |
 | `docs/host-provisioning.md` | 宿主搭建与运维红线 |
 

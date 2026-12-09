@@ -13,7 +13,7 @@ import (
 //   Triggered        进入容量重试分支的次数（含回收后仍满的轮次）
 //   Succeeded        回收后重试创建成功的次数
 //   Rejected         回收后仍满、最终以 ERR_SANDBOX_CAPACITY 拒绝的次数
-//   LastReapIdleSecs 最近一次成功回收中，被回收实例的最小空闲秒数（0 表示没有回收任何实例）
+//   LastReapIdleSecs 最近一次发生回收时的空闲阈值（秒，0 表示没有回收任何实例）
 //   LastDestroyed    最近一次回收销毁的实例数
 type reapStats struct {
 	mu                sync.Mutex
