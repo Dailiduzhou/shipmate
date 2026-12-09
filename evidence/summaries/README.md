@@ -28,4 +28,5 @@
 
 目录内另有 2026-12-09 的 `dep08-*`（KCI 后端全量 run 中的唤醒闭环 44 条，命名沿用 UTC 时间戳）
 与 `f10-remote-restore-*`（异地备份恢复计时与 app_smoke 结果，文件名用本地日期，
-JSON 内的 `restore_id` 才是 UTC）。
+JSON 内的 `restore_id` 才是 UTC）。其中 `dep08-local-*` 是本地后端补跑，`dep08-20261209T073343Z-*`
+取自 KCI 全量 run。

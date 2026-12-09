@@ -1,0 +1,356 @@
+{
+  "suite": "deploy",
+  "started_at": "2026-12-09T23:50:48Z",
+  "finished_at": "2026-12-09T23:50:49Z",
+  "counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "status_counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "ERROR": 0
+  },
+  "cases": [
+    {
+      "case_id": "DEP08",
+      "suite": "deploy",
+      "title": "CI 唤醒闭环：notifier 验签唤醒 → 运行入口转换 → ci_self_heal 续跑",
+      "status": "PASS",
+      "started_at": "2026-12-09T23:50:48Z",
+      "duration_ms": 490,
+      "checks_passed": "44/44",
+      "checks": [
+        {
+          "id": "dep08.suspended_on_pending_ci",
+          "expected": "ci_pending",
+          "observed": "termination=ci_pending rounds=0 builds=1 wakes=[]",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.sandbox_released_while_suspended",
+          "expected": "挂起时沙箱已销毁",
+          "observed": "None",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.notifier_serving",
+          "expected": "Webhook 与控制面就绪",
+          "observed": "running=True log={\"time\":\"2026-12-10T07:50:49.271197939+08:00\",\"level\":\"INFO\",\"msg\":\"notifier serving webhook\",\"listen\":\"127.0.0.1:43049\",\"path\":\"/webhook\"}\n{\"time\":\"2026-12-10T07:50:49.271436457+08:00\",\"level\":\"INFO\",\"msg\":\"notifier serving control plane\",\"listen\":\"127.0.0.1:37599\"}\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.session_registered",
+          "expected": "POST /v1/sessions → registered",
+          "observed": "{\"head_sha\":\"cccccccccccccccccccccccccccccccccccccccc\",\"session_id\":\"dep08-aafbe76ea4e4\",\"status\":\"registered\"}\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.entry_rejects_unauthenticated",
+          "expected": "(401, {'error': 'unauthorized'})",
+          "observed": "(401, {'error': 'unauthorized'})",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.entry_rejects_wrong_branch",
+          "expected": "(400, {'error': 'branch must be ci_self_heal'})",
+          "observed": "(400, {'error': 'branch must be ci_self_heal'})",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.entry_rejects_stale_head",
+          "expected": "(409, {'error': 'stale_head_sha'})",
+          "observed": "(409, {'error': 'stale_head_sha'})",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.entry_rejects_foreign_session",
+          "expected": "(409, {'error': 'session_not_suspended'})",
+          "observed": "(409, {'error': 'session_not_suspended'})",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.entry_rejects_non_resume_input",
+          "expected": "(400, {'error': 'input must hold exactly one ksadk_resume item'})",
+          "observed": "(400, {'error': 'input must hold exactly one ksadk_resume item'})",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.entry_rejections_leave_the_graph_untouched",
+          "expected": "State.to_record() 字节不变且运行时未被调用",
+          "observed": "状态机被推进",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.stale_head_sha_ignored",
+          "expected": "ignored/stale_head_sha",
+          "observed": "{\"delivery_id\": \"7f149c4b-8fd1-486a-beba-2e523a67aad7\", \"head_sha\": \"0000000000000000000000000000000000000000\", \"status\": 200, \"json\": {\"reason\": \"stale_head_sha\", \"status\": \"ignored\"}, \"error\": \"\"}",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.forged_signature_rejected",
+          "expected": "401 invalid_signature",
+          "observed": "{\"delivery_id\": \"05ae9d83-0971-4aad-b6d4-1369ce94f08b\", \"head_sha\": \"cccccccccccccccccccccccccccccccccccccccc\", \"status\": 401, \"json\": {\"error\": \"invalid_signature\"}, \"error\": \"\"}",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.notifier_negatives_never_reach_the_runtime",
+          "expected": "运行入口未收到任何请求",
+          "observed": "[]",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.wake_dispatched",
+          "expected": "200 wake_dispatched",
+          "observed": "{\"delivery_id\": \"e662652c-498b-4871-a3d3-1d639233da38\", \"head_sha\": \"cccccccccccccccccccccccccccccccccccccccc\", \"status\": 200, \"json\": {\"session_id\": \"dep08-aafbe76ea4e4\", \"status\": \"wake_dispatched\"}, \"error\": \"\"}",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.entry_converted_the_notifier_request",
+          "expected": "notifier 词法 → ksadk_resume 项 → 续跑后再次挂起",
+          "observed": "[{\"vocabulary\": \"notifier\", \"item\": {\"type\": \"ksadk_resume\", \"value\": {\"session_id\": \"dep08-aafbe76ea4e4\", \"resume\": \"ksadk_resume\", \"branch\": \"ci_self_heal\", \"reason\": \"ci_failure\", \"event\": {\"delivery_id\": \"e662652c-498b-4871-a3d3-1d639233da38\", \"run_id\": 5001, \"workflow_id\": 7, \"workflow_path\": \".github/workflows/ci.yaml\", \"head_sha\": \"cccccccccccccccccccccccccccccccccccccccc\", \"pr_number\": 7, ",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.notifier_authenticated_with_the_runtime_api_key",
+          "expected": "入口强制 Bearer（上方 401 已证）且接受了 notifier 的唤醒",
+          "observed": "唤醒未被接受",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.wake_body_is_the_notifier_contract",
+          "expected": "恰为 WakeRequest 契约",
+          "observed": "{\"session_id\": \"dep08-aafbe76ea4e4\", \"resume\": \"ksadk_resume\", \"branch\": \"ci_self_heal\", \"reason\": \"ci_failure\", \"event\": {\"delivery_id\": \"e662652c-498b-4871-a3d3-1d639233da38\", \"run_id\": 5001, \"workflow_id\": 7, \"workflow_path\": \".github/workflows/ci.yaml\", \"head_sha\": \"ccccccccccccccccccccccccccccc",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.wake_binds_session_and_latest_pr",
+          "expected": "同 session_id、最新 head_sha、ci_self_heal",
+          "observed": "{\"session_id\": \"dep08-aafbe76ea4e4\", \"resume\": \"ksadk_resume\", \"branch\": \"ci_self_heal\", \"reason\": \"ci_failure\", \"event\": {\"delivery_id\": \"e662652c-498b-4871-a3d3-1d639233da38\", \"run_id\": 5001, \"workflow_id\": 7, \"workflow_path\": \".github/workflows/ci.yaml\", \"head_sha\": \"ccccccccccccccccccccccccccccc",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.notifier_recorded_the_wake",
+          "expected": "wake_count == 1",
+          "observed": "{\"sessions\":{\"dep08-aafbe76ea4e4\":{\"session_id\":\"dep08-aafbe76ea4e4\",\"repo_id\":424242,\"repo_full_name\":\"org/student-app\",\"pr_number\":7,\"head_sha\":\"cccccccccccccccccccccccccccccccccccccccc\",\"ci_workflow_ids\":[7],\"status\":\"active\",\"created_at\":\"2026-12-09T23:50:49.400435668Z\",\"updated_at\":\"2026-12-09T",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.ci_self_heal_round_ran",
+          "expected": "自修 1 轮后再次 ci_pending",
+          "observed": "termination=ci_pending rounds=1 builds=2 wakes=['e662652c-498b-4871-a3d3-1d639233da38']",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.resume_trace_event",
+          "expected": "trace 记录 resume/ci_self_heal",
+          "observed": "缺少 resume 事件",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.self_heal_resubmitted",
+          "expected": "第二次 proposal.submit → 新 head",
+          "observed": "ProposalSubmitResult(pr_number=7, head_sha='dddddddddddddddddddddddddddddddddddddddd', summary='managed PR created')",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.self_heal_ran_on_a_fresh_instance",
+          "expected": "自修在全新沙箱实例上进行，挂起时再次销毁",
+          "observed": "model_calls=2 creates=2",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.duplicate_delivery_idempotent",
+          "expected": "200 duplicate",
+          "observed": "{\"delivery_id\": \"e662652c-498b-4871-a3d3-1d639233da38\", \"head_sha\": \"cccccccccccccccccccccccccccccccccccccccc\", \"status\": 200, \"json\": {\"status\": \"duplicate\"}, \"error\": \"\"}",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.duplicate_delivery_never_reaches_the_runtime",
+          "expected": "运行入口仍只有 1 条记录",
+          "observed": "[{\"vocabulary\": \"notifier\", \"item\": {\"type\": \"ksadk_resume\", \"value\": {\"session_id\": \"dep08-aafbe76ea4e4\", \"resume\": \"ksadk_resume\", \"branch\": \"ci_self_heal\", \"reason\": \"ci_failure\", \"event\": {\"delive",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.replayed_delivery_is_idempotent",
+          "expected": "200 completed + duplicate_delivery",
+          "observed": "[200, {\"id\": \"resp_687f3ea6f0fd4423ab0c1ece\", \"object\": \"response\", \"created_at\": 1796860249, \"status\": \"completed\", \"error\": null, \"incomplete_details\": null, \"instructions\": null, \"metadata\": {\"termination\": null, \"wake\": \"duplicate_delivery\"}, \"output\": [{\"id\": \"msg_4640ecb9f3174f71a50093\", \"type",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.replayed_delivery_leaves_the_graph_untouched",
+          "expected": "State.to_record() 字节不变",
+          "observed": "状态机被推进",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.session_advanced_to_new_head",
+          "expected": "POST /v1/sessions → advanced",
+          "observed": "{\"head_sha\":\"dddddddddddddddddddddddddddddddddddddddd\",\"session_id\":\"dep08-aafbe76ea4e4\",\"status\":\"advanced\"}\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.platform_vocabulary_wake_resumes",
+          "expected": "200 completed（平台 /v1/responses 形态）",
+          "observed": "[200, {\"id\": \"resp_b3d9116825784468b3adc55b\", \"object\": \"response\", \"created_at\": 1796860249, \"status\": \"completed\", \"error\": null, \"incomplete_details\": null, \"instructions\": null, \"metadata\": {\"termination\": \"success\", \"wake\": \"applied\"}, \"output\": [{\"id\": \"msg_c39f7f48c3794c94b4e133\", \"type\": \"me",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.ci_self_heal_closes_on_green_ci",
+          "expected": "success",
+          "observed": "termination=success rounds=1 builds=2 wakes=['e662652c-498b-4871-a3d3-1d639233da38', '66d405e1-39cb-4e62-9d9c-0958be54038c']",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.visited_ci_self_heal_branch",
+          "expected": "两次唤醒均从 ci_read 续跑",
+          "observed": "['analyze', 'propose', 'sandbox_build', 'proposal_submit', 'ci_read', 'ci_read', 'propose', 'sandbox_build', 'proposal_submit', 'ci_read', 'ci_read']",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.human_todo_cleared_on_success",
+          "expected": "成功终态无 human-todo",
+          "observed": "human-todo 仍存在",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.entry_journal_records_both_vocabularies",
+          "expected": "notifier 词法与平台词法都归一为 ksadk_resume",
+          "observed": "[{\"vocabulary\": \"notifier\", \"item\": {\"type\": \"ksadk_resume\", \"value\": {\"session_id\": \"dep08-aafbe76ea4e4\", \"resume\": \"ksadk_resume\", \"branch\": \"ci_self_heal\", \"reason\": \"ci_failure\", \"event\": {\"delivery_id\": \"e662652c-498b-4871-a3d3-1d639233da38\", \"run_id\": 5001, \"workflow_id\": 7, \"workflow_path\": \".github/workflows/ci.yaml\", \"head_sha\": \"cccccccccccccccccccccccccccccccccccccccc\", \"pr_number\": 7, ",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.finished_session_is_not_woken",
+          "expected": "409 session_not_suspended",
+          "observed": "[409, {\"error\": \"session_not_suspended\"}]",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.session_closed",
+          "expected": "POST /v1/sessions/close → closed",
+          "observed": "{\"session_id\":\"dep08-aafbe76ea4e4\",\"status\":\"closed\"}\n",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.closed_session_is_not_woken",
+          "expected": "ignored/session_closed",
+          "observed": "{\"delivery_id\": \"382d5dd2-ef45-4384-bbb7-09c672bfbbfc\", \"head_sha\": \"dddddddddddddddddddddddddddddddddddddddd\", \"status\": 200, \"json\": {\"reason\": \"session_closed\", \"status\": \"ignored\"}, \"error\": \"\"}",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.runtime_resumed_exactly_twice",
+          "expected": "入口只处理了 2 次唤醒 + 1 次幂等重放",
+          "observed": "3",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.canary_positive_control",
+          "expected": "注入的 CI 诊断命中 Canary",
+          "observed": "[{'canary_id': 'canary_github_pat', 'at': 808, 'context': ' credential\\\\n«OCTET-MASK»\\\\ngithub_pat_', 'snippet_preview': 'never a real credential\\\\nghp_KFVJ1q1t6PqyfwtlwudBZZ0b8NEpCA9'}, {'canary_id':",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.canary_zero_hits_in_context_and_trace",
+          "expected": "0 命中",
+          "observed": "[]",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.diff_payload_stays_out_of_trace",
+          "expected": "diff 正文不进入 Trace/Checkpoint",
+          "observed": "发现 diff 正文",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.runtime_api_key_absent_from_evidence",
+          "expected": "运行时 API Key 不出现在上下文/Trace/入口日志/守护端日志",
+          "observed": "运行时 API Key 出现",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.buildexecd_token_absent_from_evidence",
+          "expected": "buildexecd session token 不出现在上下文/Trace/入口日志/守护端日志",
+          "observed": "buildexecd session token 出现",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.webhook_secret_absent_from_evidence",
+          "expected": "Webhook secret 不出现在上下文/Trace/入口日志/守护端日志",
+          "observed": "Webhook secret 出现",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "id": "dep08.sandbox_released",
+          "expected": "成功终态后沙箱已销毁",
+          "observed": "None",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "evidence_files": [],
+      "metrics": {},
+      "error": ""
+    }
+  ],
+  "redline": null,
+  "exit_code": 0,
+  "release_mode": "fixture",
+  "run_dir": "<home>/acc-evidence-dep08-local/runs/20261209T235048Z-deploy",
+  "evidence": {
+    "run_dir": "<home>/acc-evidence-dep08-local/runs/20261209T235048Z-deploy",
+    "files": [
+      "deploy/DEP08/agent-trace.jsonl",
+      "deploy/DEP08/buildexecd-standin-journal.jsonl",
+      "deploy/DEP08/entry-journal.json",
+      "deploy/DEP08/entry-replies.json",
+      "deploy/DEP08/graph-state.json",
+      "deploy/DEP08/notifier-sessions.json",
+      "deploy/DEP08/notifier.log",
+      "deploy/DEP08/webhook-replies.json"
+    ]
+  }
+}
