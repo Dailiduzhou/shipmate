@@ -171,3 +171,29 @@ PRD FR-04 明确「反向 agent 回连部署显式使用 `allowed-by-design`，�
 早前「fixture 对 deployer 请求的 repository id 返回 404、整套变 77」的原因是宿主策略与 stage fixture
 不一致，已修在 harness（`tests/acceptance/harness/hostpolicy.py` 起服务前比对 repo id，不一致直接 77 并点名
 `SHIPMATE_HOST_POLICY`）。复跑前的环境前提见 `docs/delivery.md` 第四节。
+
+## AgentEngine 运行时：Container 部署与 checkpoint 实测（2026-12-09）
+
+平台托管运行时有两种落地方式：Code（CLI 上传代码包）与 Container（自有镜像）。实测结论：
+
+```
+Code 模式       子账户下不可用：建单成功后服务端自动创建调用密钥失败，
+               实例状态转 FAILED（错误信息声称创建成功但按名回查不到）。
+               与本地凭据无关：同一凭证可直接调用平台密钥接口并列既有密钥。
+Container 模式  可用。ContainerConfig 必须显式给 ImageType=Personal、
+               Visibility、RequireCredential，缺省会被当成公共镜像拉取而 ImagePullBackOff。
+```
+
+Container 运行时上的 LangGraph checkpoint 行为（镜像 `tools/langgraph-probe`）：
+
+```
+同一 session 连续调用   图状态按 thread_id 累积，checkpoint_id 逐轮递增（实测三轮）
+checkpoint 存储         平台不注入任何 checkpoint DSN，运行时落到容器内 SQLite；
+                       把外部 PostgreSQL 作为 checkpoint 存储时，平台运行时无法回连
+                       （需按平台出口放行，属网络前提，不是能力缺失）
+state 可读性            checkpoint 里保存业务状态原文，按 thread 可完整导出
+```
+
+因此：**「平台托管 checkpoint 存储」未验证**（平台未向容器注入存储配置），
+「运行时侧 checkpoint 累积与状态原文可读」已验证。验收文档中 Checkpoint 导出仍记 77，
+原因更新为「平台不提供托管 checkpoint 存储，外部库需按平台出口放行」。
