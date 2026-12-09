@@ -159,7 +159,7 @@ cd tools/agentkit-probe && ./build-and-push.sh v3   # 需要 KCR 登录态
 
 ```
 KCI API Key、BRIDGE_TOKEN、AGENT_TOKEN、KCR 口令、验收 PG 口令、AgentEngine API Key、
-Langfuse 探针项目的 pk/sk（曾以明文进过公开仓库，必须重建）
+Langfuse 探针项目的 pk/sk（曾以明文进过公开仓库；2026-12-09 已重建，旧 key 实测返回 401）
 ```
 
 轮换后按顺序验证：`bash scripts/preflight.sh` -> `make self-check` -> 单套无害用例（DEP06 或 SEC07）。
