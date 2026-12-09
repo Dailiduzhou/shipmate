@@ -215,6 +215,15 @@ state 可读性            checkpoint 里保存业务状态原文，按 thread �
 运行日志    ksadk web 启动，框架 LangGraph，模型网关走平台内网地址
 ```
 
+A2 相关：向该运行的 `/v1/responses` 附上 `resume` / `branch` / `event` 字段，平台返回 200 而不是
+`400 UNSUPPORTED_FIELD`（托管 Harness 上曾出现后者），说明网关层不拒绝这类字段；实际是否被运行时
+消费取决于运行入口实现，`ksadk web` 的 OpenAI 兼容入口只认标准字段。
+
+可观测：`GetAgent` 返回 `ObservabilityUrl`，形如
+`.../project/<instance-id 去掉连字符>/traces`，即每个 Agent 一个独立观测项目；但控制面没有任何
+观测查询动作（`GetAgentObservability` / `DescribeAgentMetrics` / `ListObservabilityProjects` 等
+一律返回不合法），项目级密钥只在控制台可见，因此**从 API 侧无法核对内容是否落库**。
+
 同一日志里有一行关键提示：
 
 ```
