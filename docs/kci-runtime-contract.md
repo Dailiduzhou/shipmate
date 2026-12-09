@@ -177,9 +177,10 @@ PRD FR-04 明确「反向 agent 回连部署显式使用 `allowed-by-design`，�
 平台托管运行时有两种落地方式：Code（CLI 上传代码包）与 Container（自有镜像）。实测结论：
 
 ```
-Code 模式       子账户下不可用：建单成功后服务端自动创建调用密钥失败，
-               实例状态转 FAILED（错误信息声称创建成功但按名回查不到）。
-               与本地凭据无关：同一凭证可直接调用平台密钥接口并列既有密钥。
+Code 模式       可用，但 CreateAgentProduct 的 Advanced.ProjectId 必须传「整数」项目 ID。
+               传字符串（CLI 从 agentengine.yaml 读到的 project_id 是字符串）或省略时，
+               服务端自动创建调用密钥那一步拿到空项目，随后按名回查不到该密钥，
+               实例状态转 FAILED，报错文案却写「CreateApikey succeeded」，极具误导性。
 Container 模式  可用。ContainerConfig 必须显式给 ImageType=Personal、
                Visibility、RequireCredential，缺省会被当成公共镜像拉取而 ImagePullBackOff。
 ```
@@ -201,3 +202,26 @@ state 可读性            checkpoint 里保存业务状态原文，按 thread �
 因此：**「平台托管 checkpoint 存储」不存在**（既未向容器注入存储配置，也无查询/恢复接口），
 「运行时侧 checkpoint 累积与状态原文可读」已验证。验收文档中 Checkpoint 导出仍记 77，
 原因更新为「平台不提供托管 checkpoint 存储，外部库需按平台出口放行」。
+
+### Code 模式实测（2026-12-10）
+
+用整数 `ProjectId` 直接调 `CreateAgentProduct`（`DeploymentType=Code`，`Framework=langgraph`，
+代码包为 `agentengine build` 产物），实例一次起来：
+
+```
+状态        RUNNING，副本 1/1
+入口        POST /v1/responses -> 200，output 为正常 assistant 消息
+会话记忆    同一 session 两轮：第一轮「记住 7391」，第二轮回答 7391
+运行日志    ksadk web 启动，框架 LangGraph，模型网关走平台内网地址
+```
+
+同一日志里有一行关键提示：
+
+```
+KSADK session backend local is not cross-pod recoverable; use postgres for K8s multi-replica deployments.
+```
+
+说明 Code 模式默认把会话状态放在容器本地（SQLite），单副本可用、跨副本不可恢复；要跨副本恢复
+必须由运行方显式配 PostgreSQL。创建接口上没有可用的 checkpoint/会话后端字段（传入自定义字段
+不回显、也无法从日志确认生效），因此**平台托管 checkpoint 仍然不成立**，这一条与前面的控制面
+动作探测结论一致。
