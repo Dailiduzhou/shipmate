@@ -60,6 +60,25 @@ class PolicyFixtureIdsTest(unittest.TestCase):
             cfg = _cfg(Path(d), "12345678", "424242", "7", None)
             hostpolicy.assert_policy_matches(cfg)  # 交给 deployer 自己 fail-closed
 
+    def test_non_object_json_stays_silent(self):
+        """合法 JSON 但不是对象（null/数组/字符串）交给 deployer 严格解码，不在这里抛。"""
+        from harness import hostpolicy
+
+        for body in ("null", "[]", '"x"'):
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as d:
+                cfg = _cfg(Path(d), "12345678", "424242", "7", None)
+                cfg.deployer.policy_file.write_text(body, encoding="utf-8")
+                hostpolicy.assert_policy_matches(cfg)  # 不抛即通过
+
+    def test_broken_json_stays_silent(self):
+        """坏 JSON 同样静默，避免把环境问题伪装成 harness 异常。"""
+        from harness import hostpolicy
+
+        with tempfile.TemporaryDirectory() as d:
+            cfg = _cfg(Path(d), "12345678", "424242", "7", None)
+            cfg.deployer.policy_file.write_text("{bad json", encoding="utf-8")
+            hostpolicy.assert_policy_matches(cfg)
+
     def test_real_ids_agree_with_real_policy(self):
         """生产 id（1475104513/1475104729/433465012）配上对应策略时也应通过。"""
         from harness import hostpolicy
