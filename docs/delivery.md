@@ -68,11 +68,13 @@ A2 / F02 的 PASS 是在**自建镜像运行时**（`tools/agentkit-probe`）上
 
 ### 门禁层缺口（与用例矩阵分开记）
 
-PRD 9.1/9.2 的 22 套用例全 PASS，但十道硬门禁里还有两处没做完，逐条如下：
+PRD 9.1/9.2 的 22 套用例全 PASS；F04 已于 2026-12-09 补齐 Linux 真机验收，结果如下：
 
 ```
-F04  无特权构建    buildkitd 在 rootlesskit --net=none 下缺缓存预置，真实构建链未跑通
-                 （代理、预下载、OCI 布局等组件级已 PASS）
+F04  无特权构建    PASS（happy path 54.30s、总计 113.65s）
+                 digest=sha256:2b3def4783cf990e4979ce3682dd04b39ef9f326af33657119648da46ab0bfdb
+                 OCI 预置 + rootlesskit --net=none + candidate.tar + Docker load + 契约黑盒
+                 build/contract 两类失败分类正确；容器、镜像、runDir、buildkitd 均零残留
 ```
 
 F10 已于 2026-12-09 补齐异地段：备份经 age 加密后上传 KS3，空白 PG16 从对象存储恢复，
