@@ -194,6 +194,10 @@ checkpoint 存储         平台不注入任何 checkpoint DSN，运行时落到
 state 可读性            checkpoint 里保存业务状态原文，按 thread 可完整导出
 ```
 
-因此：**「平台托管 checkpoint 存储」未验证**（平台未向容器注入存储配置），
+平台控制面也没有 checkpoint 相关动作：`DescribeAgentCheckpoints` / `ListCheckpoints` /
+`ResumeAgent` 等一律返回「action 或版本不合法」，说明托管 checkpoint 没有对外接口；
+平台自带的托管运行时（`ManagedRuntime`）用的是 `dsh-native` 框架，不是 LangGraph。
+
+因此：**「平台托管 checkpoint 存储」不存在**（既未向容器注入存储配置，也无查询/恢复接口），
 「运行时侧 checkpoint 累积与状态原文可读」已验证。验收文档中 Checkpoint 导出仍记 77，
 原因更新为「平台不提供托管 checkpoint 存储，外部库需按平台出口放行」。
