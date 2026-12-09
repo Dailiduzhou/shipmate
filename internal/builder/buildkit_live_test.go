@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -81,9 +82,12 @@ func TestBuildkitLiveF04(t *testing.T) {
 	}
 	proxy := newLiveRegistryProxy(t, env.root)
 	golang := resolveLiveOCIImage(ctx, t, proxy, "golang", env.golangRef)
-	pullLiveDockerImage(ctx, t, env.pgRef)
+	preexisting := liveDockerImageExists(t, env.pgRef)
+	if !preexisting {
+		pullLiveDockerImage(ctx, t, env.pgRef)
+	}
 	t.Cleanup(func() {
-		_ = exec.Command("docker", "image", "rm", env.pgRef).Run()
+		releaseLiveDockerImage(t, env.pgRef, preexisting)
 	})
 
 	ex := newLiveExecutor(t, env.root, observe, proxy, []OCIImageSpec{golang}, livePreset(env.pgRef))
@@ -143,8 +147,7 @@ func TestBuildkitLiveF04(t *testing.T) {
 	t.Logf("negative contract classification=%s message=%s", contractState.ErrCode, contractResult.Message)
 	assertLiveJobCleanup(t, contractExecutor, string(contractID), "shipmate-live/"+contractSnapshot[:12]+":"+string(contractID))
 
-	removeLiveDockerImage(t, env.pgRef)
-	assertLiveDockerImageGone(t, env.pgRef)
+	releaseLiveDockerImage(t, env.pgRef, preexisting)
 	record := fmt.Sprintf("total_duration=%s\nhappy_job=%s\nbuild_failure_job=%s\ncontract_failure_job=%s\n%s\n",
 		time.Since(started), id, badID, contractID, digest)
 	if err := os.WriteFile(filepath.Join(observe, "run-record.txt"), []byte(record), 0o600); err != nil {
@@ -212,6 +215,7 @@ func (t *liveRegistryCacheTransport) RoundTrip(req *http.Request) (*http.Respons
 
 func resolveLiveOCIImage(ctx context.Context, t *testing.T, proxy *EgressProxy, repository, reference string) OCIImageSpec {
 	t.Helper()
+	imageRef := repository + ":" + reference
 	registry := os.Getenv("SHIPMATE_BUILDKIT_LIVE_REGISTRY")
 	if registry == "" {
 		registry = "https://docker.m.daocloud.io"
@@ -220,7 +224,11 @@ func resolveLiveOCIImage(ctx context.Context, t *testing.T, proxy *EgressProxy, 
 	manifestURL := base + "/manifests/" + reference
 	body, err := fetchLiveRegistryBytes(ctx, proxy, manifestURL)
 	if err != nil {
-		t.Fatalf("resolve OCI index: %v", err)
+		digest := reference
+		if !strings.HasPrefix(digest, "sha256:") {
+			digest = "unresolved"
+		}
+		failLiveOCIPredownload(t, err, imageRef, digest)
 	}
 	var index struct {
 		MediaType string `json:"mediaType"`
@@ -242,7 +250,7 @@ func resolveLiveOCIImage(ctx context.Context, t *testing.T, proxy *EgressProxy, 
 				manifestURL = base + "/manifests/" + reference
 				body, err = fetchLiveRegistryBytes(ctx, proxy, manifestURL)
 				if err != nil {
-					t.Fatalf("resolve platform OCI manifest: %v", err)
+					failLiveOCIPredownload(t, err, imageRef, reference)
 				}
 				break
 			}
@@ -279,6 +287,18 @@ func resolveLiveOCIImage(ctx context.Context, t *testing.T, proxy *EgressProxy, 
 		spec.Layers = append(spec.Layers, PreloadArtifact{
 			URL: base + "/blobs/" + layer.Digest, SHA256: strings.TrimPrefix(layer.Digest, "sha256:"),
 		})
+	}
+	// 先在测试 setup 阶段完成层下载，Registry 故障不会进入构建作业的错误分类。
+	for _, artifact := range append([]PreloadArtifact{spec.Config}, spec.Layers...) {
+		body, err := fetchLiveRegistryBytes(ctx, proxy, artifact.URL)
+		if err != nil {
+			failLiveOCIPredownload(t, err, imageRef, "sha256:"+artifact.SHA256)
+		}
+		actual := fmt.Sprintf("%x", sha256.Sum256(body))
+		if actual != artifact.SHA256 {
+			t.Fatalf("基础镜像预下载摘要不匹配: image=%s digest=sha256:%s actual=sha256:%s", imageRef, artifact.SHA256, actual)
+		}
+		t.Logf("OCI predownload image=%s digest=sha256:%s bytes=%d", imageRef, artifact.SHA256, len(body))
 	}
 	t.Logf("OCI platform manifest=%s config=%s layers=%d", spec.Manifest.SHA256, spec.Config.SHA256, len(spec.Layers))
 	proxy.client.Transport = &liveManifestTransport{
@@ -321,9 +341,33 @@ func fetchLiveRegistryBytes(ctx context.Context, proxy *EgressProxy, rawURL stri
 		}
 	}
 	if capture.status != http.StatusOK {
-		return nil, fmt.Errorf("registry returned HTTP %d for %s", capture.status, rawURL)
+		return nil, &liveRegistryHTTPError{status: capture.status, rawURL: rawURL}
 	}
 	return capture.body.Bytes(), nil
+}
+
+type liveRegistryHTTPError struct {
+	status int
+	rawURL string
+}
+
+func (e *liveRegistryHTTPError) Error() string {
+	return fmt.Sprintf("registry returned HTTP %d for %s", e.status, e.rawURL)
+}
+
+func failLiveOCIPredownload(t *testing.T, err error, imageRef, digest string) {
+	t.Helper()
+	status := 0
+	var httpErr *liveRegistryHTTPError
+	if errors.As(err, &httpErr) {
+		status = httpErr.status
+	} else if index := strings.LastIndex(err.Error(), "HTTP "); index >= 0 {
+		_, _ = fmt.Sscanf(err.Error()[index+5:], "%d", &status)
+	}
+	if status >= 500 {
+		t.Fatalf("基础镜像预下载失败（HTTP %d），属网络/镜像源问题，非构建逻辑失败: image=%s digest=%s error=%v", status, imageRef, digest, err)
+	}
+	t.Fatalf("基础镜像预下载失败: image=%s digest=%s error=%v", imageRef, digest, err)
 }
 
 func livePreset(pgRef string) map[string]Preset {
@@ -617,21 +661,63 @@ func pullLiveDockerImage(ctx context.Context, t *testing.T, reference string) {
 	}
 }
 
-func removeLiveDockerImage(t *testing.T, reference string) {
+func liveDockerImageExists(t *testing.T, reference string) bool {
 	t.Helper()
-	if output, err := exec.Command("docker", "image", "rm", reference).CombinedOutput(); err != nil {
-		t.Fatalf("remove postgres image: %v: %s", err, output)
-	}
+	return exec.Command("docker", "image", "inspect", reference).Run() == nil
 }
 
-func assertLiveDockerImageGone(t *testing.T, reference string) {
+func releaseLiveDockerImage(t *testing.T, reference string, preexisting bool) {
 	t.Helper()
-	if output, err := exec.Command("docker", "image", "inspect", reference).CombinedOutput(); err == nil {
-		t.Fatalf("residual postgres image %s: %s", reference, output)
-	} else if !strings.Contains(strings.ToLower(string(output)), "no such image") {
-		t.Fatalf("inspect postgres image failed unexpectedly: %s %v", output, err)
-	} else {
+	if preexisting {
+		t.Logf("cleanup postgres_image=kept ref=%s reason=preexisting message=镜像为本机既有，跳过删除与消失断言", reference)
+		return
+	}
+	if out, err := exec.Command("docker", "image", "rm", reference).CombinedOutput(); err != nil {
+		if strings.Contains(strings.ToLower(string(out)), "no such image") {
+			t.Logf("cleanup postgres_image=absent ref=%s", reference)
+			return
+		}
+		if strings.Contains(string(out), "is being used by") {
+			containers, psErr := exec.Command("docker", "ps", "-a", "--filter", "ancestor="+reference, "--format", `{{.ID}}|{{.Label "shipmate.build"}}|{{.Names}}`).CombinedOutput()
+			if psErr != nil {
+				t.Errorf("inspect containers using postgres image %s: %v: %s", reference, psErr, containers)
+				return
+			}
+			var owned, unrelated []string
+			for _, line := range strings.Split(strings.TrimSpace(string(containers)), "\n") {
+				if line == "" {
+					continue
+				}
+				fields := strings.SplitN(line, "|", 3)
+				if len(fields) != 3 {
+					t.Errorf("parse containers using postgres image %s: %q", reference, line)
+					return
+				}
+				if fields[1] != "" && fields[1] != "<no value>" {
+					owned = append(owned, line)
+				} else {
+					unrelated = append(unrelated, line)
+				}
+			}
+			if len(owned) > 0 {
+				t.Errorf("residual test containers using postgres image %s: %s", reference, strings.Join(owned, "; "))
+				return
+			}
+			if len(unrelated) == 0 {
+				t.Errorf("remove postgres image %s failed without an occupying container: %v: %s", reference, err, out)
+				return
+			}
+			t.Logf("cleanup postgres_image=kept ref=%s reason=in-use-by-other-container containers=%s", reference, strings.Join(unrelated, "; "))
+			return
+		}
+		t.Fatalf("remove postgres image: %v: %s", err, out)
+	}
+	if out, err := exec.Command("docker", "image", "inspect", reference).CombinedOutput(); err == nil {
+		t.Errorf("residual postgres image %s", reference)
+	} else if strings.Contains(strings.ToLower(string(out)), "no such image") {
 		t.Logf("cleanup postgres_image=absent ref=%s", reference)
+	} else {
+		t.Errorf("inspect postgres image after removal %s: %v: %s", reference, err, out)
 	}
 }
 
