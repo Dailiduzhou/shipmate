@@ -275,3 +275,85 @@ func TestSwitchRejectsCaddyfileWithoutAdmin(t *testing.T) {
 		t.Fatalf("reload must not be called without admin line, got %d", runner.reloadCalls)
 	}
 }
+
+// 模板里写死的 admin 行与 profile 不一致时，必须在临时文件阶段拒绝：
+// 不动现行配置、不留残件、错误信息同时点名期望值与实际值。
+func TestSwitchRejectsMismatchedAdminBeforeActivation(t *testing.T) {
+	runner := &fakeRunner{}
+	dir := t.TempDir()
+	// 模板把 admin 写死成 2019，profile 声明 2099：渲染结果与 profile 自相矛盾。
+	tpl := filepath.Join(dir, "templates", "Caddyfile.tmpl")
+	writeFile(t, `{
+	admin localhost:2019
+	tls {{.TLSMode}}
+}
+
+{{.TLSMode}} {
+	@internal path /internal /internal/*
+	respond @internal 403
+	reverse_proxy 127.0.0.1:{{.ActivePort}}
+}
+`, tpl)
+	caddyfile := filepath.Join(dir, "etc", "caddy", "Caddyfile")
+	m := NewManager(tpl, caddyfile, caddyfile+".prev", caddyfile+".next", runner,
+		Profile{TLSMode: "http", CORSMode: "open", AdminAddr: "localhost:2099"})
+	ctx := context.Background()
+	writeFile(t, "{\n\tadmin localhost:2099\n}\n", caddyfile)
+	live, err := os.ReadFile(caddyfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = m.Switch(ctx, 18081)
+	if err == nil {
+		t.Fatal("admin mismatch must abort the switch")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "localhost:2099") || !strings.Contains(msg, "localhost:2019") {
+		t.Fatalf("error must name both expected and actual admin, got %q", msg)
+	}
+	after, err := os.ReadFile(caddyfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(live) {
+		t.Fatal("rejected switch must not touch the live Caddyfile")
+	}
+	if _, err := os.Stat(m.CaddyfileNext); !os.IsNotExist(err) {
+		t.Fatal("rejected candidate must be removed at the staging step")
+	}
+	if runner.reloadCalls != 0 {
+		t.Fatalf("reload must not run for a rejected candidate, calls=%d", runner.reloadCalls)
+	}
+}
+
+// admin 行缺失同样要在临时文件阶段被拒（不是等到 reload 才炸）。
+func TestSwitchRejectsMissingAdminBeforeActivation(t *testing.T) {
+	runner := &fakeRunner{}
+	dir := t.TempDir()
+	tpl := filepath.Join(dir, "templates", "Caddyfile.tmpl")
+	writeFile(t, `{
+	tls {{.TLSMode}}
+}
+
+{{.TLSMode}} {
+	@internal path /internal /internal/*
+	respond @internal 403
+	reverse_proxy 127.0.0.1:{{.ActivePort}}
+}
+`, tpl)
+	caddyfile := filepath.Join(dir, "etc", "caddy", "Caddyfile")
+	m := NewManager(tpl, caddyfile, caddyfile+".prev", caddyfile+".next", runner,
+		Profile{TLSMode: "http", CORSMode: "open", AdminAddr: "localhost:2019"})
+
+	err := m.Switch(context.Background(), 18080)
+	if err == nil {
+		t.Fatal("missing admin line must abort the switch")
+	}
+	if !strings.Contains(err.Error(), "exactly one admin line") {
+		t.Fatalf("error must explain the admin-line contract, got %q", err.Error())
+	}
+	if _, statErr := os.Stat(caddyfile); !os.IsNotExist(statErr) {
+		t.Fatal("no live Caddyfile may be created when the candidate is rejected")
+	}
+}
