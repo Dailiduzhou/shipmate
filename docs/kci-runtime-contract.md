@@ -229,7 +229,7 @@ A2 相关：向该运行的 `/v1/responses` 附上 `resume` / `branch` / `event`
 可观测：`GetAgent` 返回 `ObservabilityUrl`，形如
 `.../project/<instance-id 去掉连字符>/traces`，即每个 Agent 一个独立观测项目；但控制面没有任何
 观测查询动作（`GetAgentObservability` / `DescribeAgentMetrics` / `ListObservabilityProjects` 等
-一律返回不合法），项目级密钥只在控制台可见，因此**从 API 侧无法核对内容是否落库**。
+一律返回不合法），项目级密钥只在控制台可见，因此**观测项目（Langfuse）里的内容仍无法从 API 侧核对**；会话消息原文另经平台会话接口验证。
 
 同一日志里有一行关键提示：
 

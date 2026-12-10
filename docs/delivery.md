@@ -58,7 +58,8 @@ F03 审计                         自有链式审计（42 条含 seq/prev_hash�
                                  （F03 门禁判据按 implementation.md 是沙箱 Canary/私网不可达，
                                   证据见 SEC07 行；审计链是「拒绝≠不存在」的补强）
 A2 唤醒                          平台网关原样透传 resume/branch/reason/event（自建镜像运行时节）
-F02 上下文                       平台 Langfuse 完整保存 input/output 原文（自建镜像运行时节）
+F02 上下文                       平台 Langfuse 保存 input/output 原文（自建镜像运行时节）；
+                                 平台会话接口 ListSessionMessages 可读回会话消息原文
 session 并发                     40 并发全 200；同 session 10 并发 1s
 ```
 
@@ -248,7 +249,7 @@ Langfuse 探针项目的 pk/sk（曾以明文进过公开仓库；2026-12-09 已
    全过（`evidence/summaries/f10-remote-restore-20261210.json` 的 `app_smoke=pass`，
    镜像引用记在该文件的 `positive_app_image` 字段）。
 8. **平台观测面板**：「Trace 分析」页签数据源未接通（Langfuse 有数据），已报工单；
-   不影响 F02 结论，该结论取的是 Langfuse API。
+   不影响 F02 结论，该结论取的是平台会话接口（Langfuse 是自建运行时侧的佐证）。
 9. **阶段七是推理不是实测**：空白 Ubuntu 复现发生在隔离改造之前，未在改造后复跑；
    依据是改造只动验收侧前缀/端口/admin，生产默认值经单测与生产快照比对未变。
 10. **F02 真实段已 PASS，但 Langfuse 面板内容仍不可读**：平台会话接口

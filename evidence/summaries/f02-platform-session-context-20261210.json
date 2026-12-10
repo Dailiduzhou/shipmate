@@ -48,7 +48,7 @@
     "text": "请记住校验码 F02-CTX-7391，只回复 ACK"
    },
    "seq": 1,
-   "invocation": "<invocation-id>"
+   "invocation": "<invocation-id-1>"
   },
   {
    "role": "assistant",
@@ -56,7 +56,7 @@
     "text": "ACK"
    },
    "seq": 10,
-   "invocation": "<invocation-id>"
+   "invocation": "<invocation-id-1>"
   },
   {
    "role": "user",
@@ -64,7 +64,7 @@
     "text": "我刚才给你的校验码是什么？"
    },
    "seq": 18,
-   "invocation": "<invocation-id>"
+   "invocation": "<invocation-id-2>"
   },
   {
    "role": "assistant",
@@ -72,10 +72,12 @@
     "text": "F02-CTX-7391"
    },
    "seq": 28,
-   "invocation": "<invocation-id>"
+   "invocation": "<invocation-id-2>"
   }
  ],
  "latest_seq": 28,
  "note": "F02 真实段证据：通过平台会话 API 建会话、跑两轮对话，随后用 ListSessionMessages 读回用户输入与助手输出原文，证明平台侧确实保存并可读取模型上下文。",
- "agent_id": "<agent-id>"
+ "agent_id": "<agent-id>",
+ "captured_at": "2026-12-10T00:36:36Z",
+ "capture_method": "平台会话接口：CreateSession -> RunAgent(第1轮) -> RunAgent(第2轮) -> ListSessionMessages / GetSession，响应原样保存后脱敏 ID"
 }
