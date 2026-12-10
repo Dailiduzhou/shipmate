@@ -1,7 +1,7 @@
 {
  "region": "cn-beijing-6",
  "base_url": "https://aicp.api.ksyun.com",
- "agent_id": "<agent-id>",
+ "agent_id": "ar-20261210074119-f8670548",
  "actions": {
   "DescribeAgentCheckpoints": "(Code: 400): The action DescribeAgentCheckpoints or version 2024-06-12 is not valid for this web service",
   "ListCheckpoints": "(Code: 400): The action ListCheckpoints or version 2024-06-12 is not valid for this web service",
@@ -12,6 +12,10 @@
   "DescribeAgentMetrics": "(Code: 400): The action DescribeAgentMetrics or version 2024-06-12 is not valid for this web service",
   "ListObservabilityProjects": "(Code: 400): The action ListObservabilityProjects or version 2024-06-12 is not valid for this web service",
   "GetAgentTrace": "(Code: 400): The action GetAgentTrace or version 2024-06-12 is not valid for this web service",
-  "ListAgentTraces": "(Code: 400): The action ListAgentTraces or version 2024-06-12 is not valid for this web service"
+  "ListAgentTraces": "(Code: 400): The action ListAgentTraces or version 2024-06-12 is not valid for this web service",
+  "ListSessionCheckpoints": "accepted",
+  "ResumeRun": "(Code: 422): 请求参数校验失败：SessionId 为必填项。",
+  "ListSessionMessages": "(Code: 422): 请求参数校验失败：SessionId 为必填项。",
+  "GetSession": "accepted"
  }
 }
