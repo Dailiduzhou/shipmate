@@ -1,0 +1,16 @@
+{
+  "captured_at": "2026-12-10T00:57:47Z",
+  "case_id": "SEC07",
+  "name": "job-status-a4dcbc.wire.json",
+  "peer": "<home>/acc-kci-repo/tests/acceptance/.stage/buildexecd/buildexecd.sock",
+  "request_or_event": {
+    "method": "GET",
+    "path": "/v1/builds/85e27f11c3c0d58165233eb2b364339de85dad28602949bf6021f39c37096622",
+    "body": null
+  },
+  "response": 200,
+  "meta": {
+    "response": "{\"job\":{\"id\":\"85e27f11c3c0d58165233eb2b364339de85dad28602949bf6021f39c37096622\",\"session_id\":\"acceptance\",\"snapshot_id\":\"9880f8292907f270743b943257cb26910c47b339bad0b6157aeea60c6d0b60fc\",\"preset\":\"student-app\",\"status\":\"running\",\"stage\":\"build\",\"exit_code\":0,\"started_at\":\"2026-12-10T08:57:47.212146301+08:00\",\"finished_at\":\"0001-01-01T00:00:00Z\",\"err_code\":\"\",\"message\":\"\"}}\n",
+    "transport_error": ""
+  }
+}

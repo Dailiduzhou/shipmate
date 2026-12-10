@@ -1,0 +1,21 @@
+{
+  "captured_at": "2026-12-10T00:57:45Z",
+  "case_id": "SEC07",
+  "name": "exec-357ff4.wire.json",
+  "peer": "<home>/acc-kci-repo/tests/acceptance/.stage/buildexecd/buildexecd.sock",
+  "request_or_event": {
+    "method": "POST",
+    "path": "/v1/sandboxes/sbx-4a6aa2c0c203b47983cf77607b05c3b2/exec",
+    "body": {
+      "cmd": [
+        "cat",
+        "/etc/student-app/secrets"
+      ]
+    }
+  },
+  "response": 200,
+  "meta": {
+    "response": "{\"exit_code\":1,\"signal\":\"\",\"stdout\":\"\",\"stderr\":\"cat: /etc/student-app/secrets: No such file or directory\\n\",\"truncated\":false,\"timed_out\":false,\"canceled\":false,\"duration_ms\":31,\"max_rss_kib\":10668,\"violations\":null}\n",
+    "transport_error": ""
+  }
+}

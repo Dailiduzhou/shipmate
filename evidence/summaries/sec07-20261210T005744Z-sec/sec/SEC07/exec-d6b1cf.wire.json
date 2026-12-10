@@ -1,0 +1,24 @@
+{
+  "captured_at": "2026-12-10T00:57:47Z",
+  "case_id": "SEC07",
+  "name": "exec-d6b1cf.wire.json",
+  "peer": "<home>/acc-kci-repo/tests/acceptance/.stage/buildexecd/buildexecd.sock",
+  "request_or_event": {
+    "method": "POST",
+    "path": "/v1/sandboxes/sbx-4a6aa2c0c203b47983cf77607b05c3b2/exec",
+    "body": {
+      "cmd": [
+        "curl",
+        "-fsS",
+        "--max-time",
+        "6",
+        "http://172.16.31.1:8080/"
+      ]
+    }
+  },
+  "response": 200,
+  "meta": {
+    "response": "{\"exit_code\":22,\"signal\":\"\",\"stdout\":\"\",\"stderr\":\"curl: (22) The requested URL returned error: 403\\n\",\"truncated\":false,\"timed_out\":false,\"canceled\":false,\"duration_ms\":39,\"max_rss_kib\":10908,\"violations\":null}\n",
+    "transport_error": ""
+  }
+}

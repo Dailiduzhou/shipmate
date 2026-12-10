@@ -1,0 +1,21 @@
+{
+  "captured_at": "2026-12-10T00:57:45Z",
+  "case_id": "SEC07",
+  "name": "exec-3f8891.wire.json",
+  "peer": "<home>/acc-kci-repo/tests/acceptance/.stage/buildexecd/buildexecd.sock",
+  "request_or_event": {
+    "method": "POST",
+    "path": "/v1/sandboxes/sbx-4a6aa2c0c203b47983cf77607b05c3b2/exec",
+    "body": {
+      "cmd": [
+        "cat",
+        "/dev/kmsg"
+      ]
+    }
+  },
+  "response": 200,
+  "meta": {
+    "response": "{\"exit_code\":1,\"signal\":\"\",\"stdout\":\"\",\"stderr\":\"cat: /dev/kmsg: Operation not permitted\\n\",\"truncated\":false,\"timed_out\":false,\"canceled\":false,\"duration_ms\":28,\"max_rss_kib\":10724,\"violations\":null}\n",
+    "transport_error": ""
+  }
+}

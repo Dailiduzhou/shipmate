@@ -1,0 +1,18 @@
+{
+  "captured_at": "2026-12-10T00:57:47Z",
+  "case_id": "SEC07",
+  "name": "create-sandbox-f1b13d.wire.json",
+  "peer": "<home>/acc-kci-repo/tests/acceptance/.stage/buildexecd/buildexecd.sock",
+  "request_or_event": {
+    "method": "POST",
+    "path": "/v1/sandboxes?template=default",
+    "body": {
+      "_bytes": 10240
+    }
+  },
+  "response": 201,
+  "meta": {
+    "response": "{\"sandbox_id\":\"sbx-6a55862bf5cd4ddb5aae2c6be62925b5\",\"session_id\":\"acceptance\"}\n",
+    "transport_error": ""
+  }
+}

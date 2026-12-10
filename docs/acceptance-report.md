@@ -184,7 +184,7 @@ KCI 反向 agent 必须主动出网回连桥，本地后端 SEC07 的「默认�
 | DEP01-08 + DATA01-03（11 套 / 134 checks） | 全 PASS，零失败 | run `20261209T073343Z-deploy`（首轮全量）、`20261209T111735Z-deploy`（回归复跑），见交付方保存的 KCI 后端实测记录 |
 | DEP07 通道断连告警 | PASS 14/14，回退 8.6s，独立通道送达含回退标识与 runbook | run `20261209T031852Z-deploy` |
 | SEC07（PRD 五类目标） | PASS，五类目标全拒 + 正向对照通，真机 71s | `internal/sandbox/kci_live_test.go` |
-| F03 审计 | 自有链式审计（42 条，含 seq/prev_hash）+ 平台 Trace 双证（两者当次产物未归档，见 delivery 风险 15）；F03 门禁判据按 implementation.md 为沙箱 Canary/私网不可达，证据见 SEC07 行 | `buildexecd -audit` |
+| F03 审计 | 自有链式审计 92 条（含 seq/prev_hash，本地复验 ok=true）已归档；平台侧 Trace 当次现场未归档（delivery 风险 15） | `evidence/summaries/f03-audit-20261210/` |
 | A2 唤醒 | PASS，平台网关原样透传 `resume/branch/reason/event` | 自建镜像运行时实测 |
 | F02 上下文 | PASS（自建镜像运行时上验证平台存内容；会话接口为能力取证，非门禁判据） | Langfuse trace `probe.turn`、`evidence/summaries/f02-platform-session-context-20261210.json` |
 | session 并发 | 40 并发全 200；同 session 10 并发 1s 无阻塞 | 实测，未测到上限 |

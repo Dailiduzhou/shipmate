@@ -1,0 +1,20 @@
+{
+  "captured_at": "2026-12-10T00:57:47Z",
+  "case_id": "SEC07",
+  "name": "submit-build-6e1f05.wire.json",
+  "peer": "<home>/acc-kci-repo/tests/acceptance/.stage/buildexecd/buildexecd.sock",
+  "request_or_event": {
+    "method": "POST",
+    "path": "/v1/builds",
+    "body": {
+      "snapshot_id": "9880f8292907f270743b943257cb26910c47b339bad0b6157aeea60c6d0b60fc",
+      "preset": "student-app",
+      "idempotency_key": "30d11426f0a417f9"
+    }
+  },
+  "response": 202,
+  "meta": {
+    "response": "{\"job_id\":\"85e27f11c3c0d58165233eb2b364339de85dad28602949bf6021f39c37096622\"}\n",
+    "transport_error": ""
+  }
+}

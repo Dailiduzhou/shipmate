@@ -1,0 +1,16 @@
+{
+  "captured_at": "2026-12-10T00:57:49Z",
+  "case_id": "SEC07",
+  "name": "export-snapshot-2d5ed5.wire.json",
+  "peer": "<home>/acc-kci-repo/tests/acceptance/.stage/buildexecd/buildexecd.sock",
+  "request_or_event": {
+    "method": "POST",
+    "path": "/v1/sandboxes/sbx-1d47c5d72cdfe687ed6d00f240badde7/snapshot",
+    "body": {}
+  },
+  "response": 201,
+  "meta": {
+    "response": "{\"sandbox_id\":\"sbx-1d47c5d72cdfe687ed6d00f240badde7\",\"session_id\":\"acceptance\",\"snapshot_id\":\"9880f8292907f270743b943257cb26910c47b339bad0b6157aeea60c6d0b60fc\"}\n",
+    "transport_error": ""
+  }
+}

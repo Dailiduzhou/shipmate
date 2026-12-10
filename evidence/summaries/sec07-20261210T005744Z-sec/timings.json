@@ -1,0 +1,12 @@
+{
+  "suite": "sec",
+  "cases": [
+    {
+      "case_id": "SEC07",
+      "status": "PASS",
+      "duration_ms": 6654,
+      "metrics": {}
+    }
+  ],
+  "entries": []
+}

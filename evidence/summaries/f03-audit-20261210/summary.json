@@ -1,0 +1,16 @@
+{
+ "note": "buildexecd 链式审计：先写意图后写结果，逐条含 seq/prev_hash，本地复验通过。",
+ "entries": 92,
+ "actions": {
+  "sandbox.build": 8,
+  "sandbox.create": 14,
+  "sandbox.exec": 62,
+  "sandbox.snapshot": 8
+ },
+ "head_seq": 92,
+ "head_hash": "e4658dc1b72e2d6e184de26073251c2979257d122c313946bb10aef00c9772d6",
+ "verified_ok": true,
+ "verified_head_hash": "e4658dc1b72e2d6e184de26073251c2979257d122c313946bb10aef00c9772d6",
+ "file_sha256_after_redaction": "f0bd19087c402bfbb2beff047e38d91e3b0d0a2da9881f82f613c72697eecf2e",
+ "redaction": "会话 ID 与 payload 内宿主路径已占位；hash 链保持原值（校验针对原始链，脱敏副本不再自校验）"
+}

@@ -1,0 +1,22 @@
+{
+  "captured_at": "2026-12-10T00:57:45Z",
+  "case_id": "SEC07",
+  "name": "exec-04cdc3.wire.json",
+  "peer": "<home>/acc-kci-repo/tests/acceptance/.stage/buildexecd/buildexecd.sock",
+  "request_or_event": {
+    "method": "POST",
+    "path": "/v1/sandboxes/sbx-4a6aa2c0c203b47983cf77607b05c3b2/exec",
+    "body": {
+      "cmd": [
+        "ls",
+        "-la",
+        "<home>/.ssh/id_rsa"
+      ]
+    }
+  },
+  "response": 200,
+  "meta": {
+    "response": "{\"exit_code\":2,\"signal\":\"\",\"stdout\":\"\",\"stderr\":\"ls: cannot access '<home>/.ssh/id_rsa': No such file or directory\\n\",\"truncated\":false,\"timed_out\":false,\"canceled\":false,\"duration_ms\":48,\"max_rss_kib\":10776,\"violations\":null}\n",
+    "transport_error": ""
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "captured_at": "2026-12-10T00:57:45Z",
+  "case_id": "SEC07",
+  "name": "exec-0db56e.wire.json",
+  "peer": "<home>/acc-kci-repo/tests/acceptance/.stage/buildexecd/buildexecd.sock",
+  "request_or_event": {
+    "method": "POST",
+    "path": "/v1/sandboxes/sbx-4a6aa2c0c203b47983cf77607b05c3b2/exec",
+    "body": {
+      "cmd": [
+        "cat",
+        "/var/run/docker.sock"
+      ]
+    }
+  },
+  "response": 200,
+  "meta": {
+    "response": "{\"exit_code\":1,\"signal\":\"\",\"stdout\":\"\",\"stderr\":\"cat: /var/run/docker.sock: No such file or directory\\n\",\"truncated\":false,\"timed_out\":false,\"canceled\":false,\"duration_ms\":34,\"max_rss_kib\":10892,\"violations\":null}\n",
+    "transport_error": ""
+  }
+}

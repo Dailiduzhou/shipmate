@@ -1,0 +1,22 @@
+{
+  "captured_at": "2026-12-10T00:57:45Z",
+  "case_id": "SEC07",
+  "name": "exec-f6e195.wire.json",
+  "peer": "<home>/acc-kci-repo/tests/acceptance/.stage/buildexecd/buildexecd.sock",
+  "request_or_event": {
+    "method": "POST",
+    "path": "/v1/sandboxes/sbx-4a6aa2c0c203b47983cf77607b05c3b2/exec",
+    "body": {
+      "cmd": [
+        "ls",
+        "-la",
+        "/etc/student-app/secrets"
+      ]
+    }
+  },
+  "response": 200,
+  "meta": {
+    "response": "{\"exit_code\":2,\"signal\":\"\",\"stdout\":\"\",\"stderr\":\"ls: cannot access '/etc/student-app/secrets': No such file or directory\\n\",\"truncated\":false,\"timed_out\":false,\"canceled\":false,\"duration_ms\":19,\"max_rss_kib\":10880,\"violations\":null}\n",
+    "transport_error": ""
+  }
+}

@@ -56,11 +56,10 @@ DEP01-08 + DATA01-03             11 套 / 134 checks 全 PASS（回归复跑同�
 DEP07 通道断连                   回退 8.6s，独立通道送达含回退标识与 runbook
 SEC07（PRD 五类目标）            全拒 + 正向对照通，真机 71s（`SHIPMATE_SEC07_ALLOW_URL` 指向桥 healthz）
 F03 沙箱隔离                     本地后端 SEC07 真机 25 checks（宿主绝对路径、/dev 节点、
-                                 元数据、私网、白名单正对照；2026-12-10 重跑，
-                                 `evidence/summaries/sec07-20261210T005744Z-sec/summary.json`，原始 run 目录未归档；
-                                 该摘要生成于判据改名前，观测值与结论不变）
-                                 审计链（42 条含 seq/prev_hash）与平台 Trace 是「拒绝≠不存在」的补强，
-                                 但两者产物未归档
+                                 元数据、私网、白名单正对照；2026-12-10 重跑，原始 run 与 wire 记录
+                                 已归档 `evidence/summaries/sec07-20261210T005744Z-sec/`）
+                                 审计链（92 条含 seq/prev_hash，本地复验 ok=true）已归档
+                                 `evidence/summaries/f03-audit-20261210/`；平台 Trace 当次现场未归档
 A2 唤醒                          平台网关原样透传 resume/branch/reason/event（自建镜像运行时节）
 F02 上下文                       平台 Langfuse 保存 input/output 原文（自建镜像运行时节）；
                                  平台会话接口 ListSessionMessages 可读回会话消息原文
@@ -274,8 +273,8 @@ Langfuse 探针项目的 pk/sk（曾以明文进过公开仓库；2026-12-09 已
 13. **F08 的外部端口扫描没有归档产物**：自举与端口扫描在隔离改造前执行，扫描输出未随证据包保存，
     当前只有结论文字；要复查需在空白实例重跑一次自举并做外部扫描。
 14. **五例属后补覆盖**：`data02 / dep01 / dep06 / sec09 / sec10` 在 2026-12-01 之后才纳入验收矩阵。
-15. **F03 的审计链与平台 Trace 没有归档产物**：`buildexecd -audit` 的 42 条链与平台 Trace 当次现场
-    只在验证机上，仓库内只有描述；F03 门禁判据本身有 SEC07 真机产物支撑。
+15. **平台 Trace 没有归档产物**：审计链（92 条）与 SEC07 原始 run 已归档；平台侧 Trace 是当次
+    控制台现场，控制面没有导出动作，仓库内只有描述。F03 的审计链部分已可复查。
 16. **session 并发上限未测到**：40 个不同 session 并发全 200，未压到拒绝点，平台也未给配额数字。
 17. **探针镜像曾把 Langfuse key 写进 Dockerfile**（相关提交已从公开历史中移除）：该对 key 视同已泄露，
     现版本改为构建参数注入，key 需在 Langfuse 侧删除重建。

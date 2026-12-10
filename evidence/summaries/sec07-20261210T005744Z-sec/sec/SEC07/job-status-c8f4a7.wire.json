@@ -1,0 +1,16 @@
+{
+  "captured_at": "2026-12-10T00:57:49Z",
+  "case_id": "SEC07",
+  "name": "job-status-c8f4a7.wire.json",
+  "peer": "<home>/acc-kci-repo/tests/acceptance/.stage/buildexecd/buildexecd.sock",
+  "request_or_event": {
+    "method": "GET",
+    "path": "/v1/builds/85e27f11c3c0d58165233eb2b364339de85dad28602949bf6021f39c37096622",
+    "body": null
+  },
+  "response": 200,
+  "meta": {
+    "response": "{\"job\":{\"id\":\"85e27f11c3c0d58165233eb2b364339de85dad28602949bf6021f39c37096622\",\"session_id\":\"acceptance\",\"snapshot_id\":\"9880f8292907f270743b943257cb26910c47b339bad0b6157aeea60c6d0b60fc\",\"preset\":\"student-app\",\"status\":\"failed\",\"stage\":\"build\",\"exit_code\":0,\"started_at\":\"2026-12-10T08:57:47.212146301+08:00\",\"finished_at\":\"2026-12-10T08:57:47.212146301+08:00\",\"err_code\":\"ERR_BUILD_FAILED\",\"message\":\"builder: buildkitd exited unexpectedly: exit 1\"},\"result\":{\"job_id\":\"85e27f11c3c0d58165233eb2b364339de85dad28602949bf6021f39c37096622\",\"status\":\"failed\",\"checks\":null,\"log_tail\":\"dGltZT0iMjAyNi0xMi0xMFQwODo1Nzo0NyswODowMCIgbGV2ZWw9d2FybmluZyBtc2c9Iltyb290bGVzc2tpdDpwYXJlbnRdIFJ1bm5pbmcgUm9vdGxlc3NLaXQgYXMgdGhlIHJvb3QgdXNlciBpcyB1bnN1cHBvcnRlZC4iCltyb290bGVzc2tpdDpwYXJlbnRdIGVycm9yOiBmYWlsZWQgdG8gc2V0dXAgVUlEL0dJRCBtYXA6IGZhaWxlZCB0byBjb21wdXRlIHVpZC9naWQgbWFwOiBubyBzdWJ1aWQgcmFuZ2VzIGZvdW5kIGZvciB1c2VyIDAgKCJyb290IikK\",\"snapshot_id\":\"9880f8292907f270743b943257cb26910c47b339bad0b6157aeea60c6d0b60fc\",\"preset\":\"student-app\",\"exit_code\":0,\"err_code\":\"ERR_BUILD_FAILED\",\"message\":\"builder: buildkitd exited unexpectedly: exit 1\"}}\n",
+    "transport_error": ""
+  }
+}
