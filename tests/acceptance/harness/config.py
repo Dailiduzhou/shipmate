@@ -155,7 +155,7 @@ class DeployerConfig:
     caddy_bin: str = "caddy"
     entry_url: str = ""                   # real external entry (Caddy), e.g. http://127.0.0.1
     admin_addr: str = "localhost:2099"    # 验收独立 Caddy admin（生产默认 2019 不受影响）
-    listen_addr: str = ":19080"           # 验收独立 Caddy 站点监听（生产默认 :80 不受影响）
+    listen_addr: str = "127.0.0.1:19080"   # 验收独立 Caddy 站点监听：仅回环，避免全地址暴露（生产 :80 不受影响）
     slot_blue: str = "127.0.0.1:28080"
     slot_green: str = "127.0.0.1:28081"
     manifest_flag: str = "--manifest"
@@ -304,7 +304,7 @@ class Config:
             caddy_bin=_env("SHIPMATE_CADDY_BIN", "caddy"),
             entry_url=_env("SHIPMATE_EXTERNAL_ENTRY", "http://127.0.0.1:19080").rstrip("/"),
             admin_addr=_env("SHIPMATE_CADDY_ADMIN_ADDR", "localhost:2099"),
-            listen_addr=_env("SHIPMATE_CADDY_LISTEN_ADDR", ":19080"),
+            listen_addr=_env("SHIPMATE_CADDY_LISTEN_ADDR", "127.0.0.1:19080"),
             manifest_flag=_env("SHIPMATE_DEPLOYER_MANIFEST_FLAG", "--manifest"),
             status_json_flag=_env("SHIPMATE_DEPLOYER_STATUS_FLAG", "--json"),
             events_file=Path(_env("SHIPMATE_DEPLOY_EVENTS_FILE", state_dir / "deploy-events.jsonl")),
