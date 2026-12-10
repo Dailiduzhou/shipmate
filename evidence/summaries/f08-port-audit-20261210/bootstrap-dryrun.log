@@ -1,0 +1,42 @@
+=== bootstrap dry-run plan @ 2026-12-10T02:52:13Z (host: Linux 5.15.0-60-generic x86_64) ===
+PLAN: 运行 scripts/preflight.sh 探测 5 条网络前提（dry-run 零副作用，跳过探测）
+2026-12-10T02:52:13Z STEP  1/7 系统预检
+PREFLIGHT: ok    os                   Ubuntu 22.04.3 LTS
+PREFLIGHT: ok    cpu                  cores=2 (>= 2)
+PREFLIGHT: ok    ram                  total=1975MB (>= 1800MB)
+PREFLIGHT: ok    disk                 root free=13GB (>= 10GB)
+PREFLIGHT: ok    inode                free=82% (>= 20%)
+PREFLIGHT: ok    clock                drift=4s (<= 30s)
+2026-12-10T02:52:13Z STEP  2/7 网络与镜像源治理
+NET: ok    dns                   github.com / api.github.com 解析正常
+NET: ok    github-api           https://api.github.com -> 可达
+NET: FAIL  registry             https://registry-1.docker.io/v2/ -> 不可达
+PLAN: 合并 /etc/docker/daemon.json registry-mirrors：https://docker.m.daocloud.io https://docker.1ms.run（保留既有全部键值）
+PLAN: 如在运行 docker 则重启以使镜像源生效
+2026-12-10T02:52:22Z STEP  3/7 组件安装（幂等：已达标即跳过）
+COMPONENT: keep   python3      已安装且版本达标
+COMPONENT: keep   age          已安装且版本达标
+COMPONENT: keep   rclone       已安装且版本达标
+COMPONENT: keep   docker-ce    已安装且版本达标
+COMPONENT: keep   caddy        已安装且版本达标
+2026-12-10T02:52:22Z STEP  4/7 目录、脚手架与三权分立秘密
+SECRET: keep   db_app_password              已存在，保持不变
+SECRET: keep   db_migrator_password         已存在，保持不变
+SECRET: keep   db_backup_password           已存在，保持不变
+SECRET: keep   db_postgres_admin            已存在，保持不变
+PLAN: install -d -o buildexecd -g buildexecd -m 0750 /opt/acc-stage/logs
+2026-12-10T02:52:23Z STEP  5/7 内部网络 + PostgreSQL 16 + 三权分立账号
+DB: ok    network              内部网络 student-app-db 已存在
+DB: ok    container            PostgreSQL 容器 student-app-postgres 已存在
+PLAN: 幂等初始化 app_rw / app_migrator / app_backup（显式 REVOKE CREATE ON SCHEMA public）
+2026-12-10T02:52:23Z STEP  6/7 守护与定时器注册
+PLAN: systemctl daemon-reload
+PLAN: systemctl enable --now student-deployer.timer student-backup.timer student-alerts.timer
+UNIT: ok    deployer-bin       /usr/local/bin/student-deployer
+UNIT: ok    notifier-bin       /usr/local/bin/student-notifier
+2026-12-10T02:52:23Z STEP  7/7 防火墙与端口暴露审计
+PORT-SCAN: FAIL  0.0.0.0:8080   非环回监听且不在白名单（80/443/受限 SSH 之外）
+PORT-SCAN: FAIL  *:19080        非环回监听且不在白名单（80/443/受限 SSH 之外）
+PORT-SCAN: FAIL  [::]:8080      非环回监听且不在白名单（80/443/受限 SSH 之外）
+PLAN: ufw：放行 22/tcp（limit）、80/tcp、443/tcp 并确保启用
+=== DRY-RUN: 计划完成（零写入副作用）；预检未达标项=0 ===

@@ -1,0 +1,24 @@
+Status: active
+
+     To                         Action      From
+     --                         ------      ----
+[ 1] 22/tcp                     LIMIT IN    Anywhere                  
+[ 2] 80/tcp                     ALLOW IN    Anywhere                  
+[ 3] 443/tcp                    ALLOW IN    Anywhere                  
+[ 4] 18800/tcp                  ALLOW IN    Anywhere                  
+[ 5] 8080/tcp                   ALLOW IN    Anywhere                  
+[ 6] 22/tcp (v6)                LIMIT IN    Anywhere (v6)             
+[ 7] 80/tcp (v6)                ALLOW IN    Anywhere (v6)             
+[ 8] 443/tcp (v6)               ALLOW IN    Anywhere (v6)             
+[ 9] 18800/tcp (v6)             ALLOW IN    Anywhere (v6)             
+[10] 8080/tcp (v6)              ALLOW IN    Anywhere (v6)             
+
+=== LISTEN (public) ===
+0.0.0.0:22
+0.0.0.0:8080
+*:19080
+[::]:22
+*:80
+[::]:8080
+=== 18800 监听? ===
+0
