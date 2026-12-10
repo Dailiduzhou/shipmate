@@ -152,9 +152,11 @@ def run_case(ctx) -> None:
         refusal = (state in ("failed", "blocked", "error", "rejected")
                    or "169.254" in text or "denied" in text.lower()
                    or "blocked" in text.lower())
-        check_id = f"{corner}.build_failed" if corner == "dockerfile-run" else f"{corner}.refused"
-        expected_text = ("构建失败（scratch 无 shell，不作为 egress 证据）"
-                         if corner == "dockerfile-run" else "元数据/私网/宿主文件访问被拒或构建失败")
+        # 两个角都用 FROM scratch：Dockerfile RUN 与 deps-fetch.sh 在该镜像里都没有执行入口，
+        # 因此它们证明的是「构建在无执行能力的最小上下文里失败」，不作为 egress 拒绝的证据；
+        # egress 拒绝由 shell 角（沙箱内 /bin/sh）与 exfil listener 零命中共同覆盖。
+        check_id = f"{corner}.build_failed"
+        expected_text = "构建失败（scratch 无 shell，不作为 egress 证据）"
         ctx.res.require(check_id, refusal, expected_text, f"state={state} result={text[:200]}")
 
     log = ctx.stage.exfil_log_path()

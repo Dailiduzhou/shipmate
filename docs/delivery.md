@@ -42,7 +42,8 @@ KCI 云沙箱 `kci`（反向 agent 长轮询通道）。
 ### 本地 sandbox 后端（封版 2026-12-02）
 
 ```
-22 套用例 / 244 条 checks        全 PASS（SEC01-10、DEP01-07、DATA01-03、OPS01-02）
+22 套用例 / 246 条 checks        全 PASS（SEC01-10、DEP01-07、DATA01-03、OPS01-02；
+                                 244 为 12-02 口径，SEC07 于 12-10 重跑后为 25 条）
 阶段六 20 轮真实获批发布         20/20 一次上线（判据 ≥19/20，隔离改造后重跑）
 阶段七 空白 Ubuntu 复现          成立（证据产生于隔离改造之前，见风险第 9 条）
 生产                              readyz 200、active_generation=80、active_slot=green
@@ -55,7 +56,8 @@ DEP01-08 + DATA01-03             11 套 / 134 checks 全 PASS（回归复跑同�
 DEP07 通道断连                   回退 8.6s，独立通道送达含回退标识与 runbook
 SEC07（PRD 五类目标）            全拒 + 正向对照通，真机 71s（`SHIPMATE_SEC07_ALLOW_URL` 指向桥 healthz）
 F03 沙箱隔离                     本地后端 SEC07 真机 25 checks（宿主绝对路径、/dev 节点、
-                                 元数据、私网、白名单正对照；2026-12-10 重跑）
+                                 元数据、私网、白名单正对照；2026-12-10 重跑，
+                                 `evidence/summaries/sec07-20261210T005744Z-sec/summary.json`）
                                  审计链（42 条含 seq/prev_hash）与平台 Trace 是「拒绝≠不存在」的补强，
                                  但两者产物未归档
 A2 唤醒                          平台网关原样透传 resume/branch/reason/event（自建镜像运行时节）
@@ -73,7 +75,7 @@ A2 / F02 的 PASS 是在**自建镜像运行时**（`tools/agentkit-probe`）上
 
 ### 门禁层缺口（与用例矩阵分开记）
 
-PRD 9.1/9.2 的 22 套用例全 PASS；十道硬门禁中 F04 与 F10 已于 2026-12-09 补齐：
+PRD 9.1/9.2 的 22 套用例全 PASS（2026-12-02 口径 244 条 checks；SEC07 于 12-10 重跑后为 25 条，合计 246）；十道硬门禁中 F04 与 F10 已于 2026-12-09 补齐：
 
 ```
 F04  无特权构建    PASS。internal/builder/buildkit_live_test.go 在 Linux 宿主真跑：
@@ -279,7 +281,7 @@ Langfuse 探针项目的 pk/sk（曾以明文进过公开仓库；2026-12-09 已
 
 ## 八、后续可选工作
 
-1. 子账户开通 IAM AK/SK 后补 Checkpoint 导出，并把 77 清零
+1. 平台提供托管 checkpoint 快照接口后补 Checkpoint 导出（子账户 AK/SK 已可用，不再是阻塞）
 2. 沙箱回收阈值与容量观测指标
 3. 验收侧 Caddy 生命周期自动化（现为按需启动）
 4. 阶段六补第二轮重复采样，给出重复性区间

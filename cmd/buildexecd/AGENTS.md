@@ -155,7 +155,7 @@ type BuildExecutor interface {
 
 ## 六、模块必测验收项
 
-- **门禁与安全用例**：`F03`、`F04`、`SEC05`（未授权外联阻断）、`SEC06`（镜像层 Canary 零命中）、`SEC07`（`shell`/依赖脚本/`Dockerfile RUN`/Skill 四处探测宿主文件、Docker Socket、`169.254.169.254`、私网与 DNS 重绑定 100% 拒绝，附白名单正向可达对照）、`SEC08`（跨会话快照与 symlink/设备归档剔除）。
+- **门禁与安全用例**：`F03`、`F04`、`SEC05`（未授权外联阻断）、`SEC06`（镜像层 Canary 零命中）、`SEC07`（`shell` 角探测宿主文件、Docker Socket、`169.254.169.254`、私网与 DNS 重绑定 100% 拒绝并附白名单正向对照；构建期两个角用 `FROM scratch`，无 shell 可执行，只证明构建在无执行能力的最小上下文里失败，**不作为 egress 拒绝证据**）、`SEC08`（跨会话快照与 symlink/设备归档剔除）。
 
 ## 沙箱容量回收观测（2026-12-10）
 
