@@ -83,7 +83,7 @@ tar -C /usr/local -xzf /tmp/go.tgz && rm -f /tmp/go.tgz && export PATH=/usr/loca
 ```bash
 # github.com 直连 TLS 不稳时用镜像 tarball（与 git clone 等价）
 mkdir -p /opt/shipmate-src
-curl -fsSL "https://ghfast.top/https://github.com/Dailiduzhou/shipmate/archive/refs/heads/main.tar.gz" \
+curl -fsSL "https://镜像加速源/https://github.com/Dailiduzhou/shipmate/archive/refs/heads/main.tar.gz" \
   | tar -C /opt/shipmate-src --strip-components=1 -xz
 # 或直连：git clone https://github.com/Dailiduzhou/shipmate.git /opt/shipmate-src
 cd /opt/shipmate-src
@@ -120,7 +120,7 @@ bootstrap（幂等，只会补 `deployer.env`）。
 `scripts/preflight.sh` 探测五条网络前提：`go.dev`、`github.com`、
 `proxy.golang.org`、`registry-1.docker.io`、`api.github.com`。单项探测超时
 8s、总耗时上限 60s；直连失败时逐项降级镜像并复测（`go.dev` 降级
-`mirrors.aliyun.com/golang`，`github.com` 降级 `ghfast.top`，
+`mirrors.aliyun.com/golang`，`github.com` 降级 `镜像加速源`，
 `proxy.golang.org` 降级 `goproxy.cn`，`registry-1.docker.io` 降级 docker
 镜像站；`api.github.com` 无标准镜像，直连不通即失败）。结果逐项打印为表，
 任一关键项"直连与降级均不通"才 exit 1。

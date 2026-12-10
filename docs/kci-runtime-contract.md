@@ -76,6 +76,7 @@ buildexecd 对应参数：
 
 ```bash
 -sandbox-backend kci \
+-sandbox-root /var/lib/buildexecd/sandbox \
 -kci-base-url http://<bridge-host>:8080 \
 -kci-token-file /etc/kci-bridge/kci-token \   # 0400，内容为 BRIDGE_TOKEN
 -kci-template shipmate=<template-id> \

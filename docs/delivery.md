@@ -89,7 +89,8 @@ F10  异地备份恢复  PASS。备份经 age 加密上传对象存储，空白 
                  `evidence/summaries/f10-remote-restore-20261210.json`
 ```
 
-因此当前口径是：**PRD 用例矩阵全 PASS；十道门禁九项 PASS，F02 真实 AgentEngine 段仍记 77**。
+因此当前口径是：**PRD 用例矩阵全 PASS；十道门禁九项 PASS（其中 F01 / F05 / F08 为结论级 PASS，原始归档已随验证机临时目录丢失），
+F02 真实 AgentEngine 段仍记 77**。
 F02 的判据是「模型上下文原文可被平台侧读取」，而平台观测项目的内容只能从控制台读取
 （控制面无观测查询动作、Langfuse 项目级密钥不能跨项目使用），因此判据核心缺证据。
 已分别验证的子项：Code 运行时可用、同 session 记忆成立、网关不拒绝 resume 类字段、
@@ -101,8 +102,8 @@ checkpoint 见残留风险第 1 条。
 
 ```
 F02 真实 AgentEngine 段   77
-原因   判据要求「平台侧可读模型上下文原文」，但平台无观测查询接口，
-       Langfuse 项目级密钥只在控制台可见；可读内容能力已在自建镜像运行时上验证
+原因   判据要求「平台侧可读模型上下文原文」，但本账号与当前 API 版本下未观察到观测查询接口，
+       Langfuse 项目级密钥只在控制台可见（不排除权限或版本差异）；可读内容能力已在自建镜像运行时上验证
 补齐   拿到该 Agent 观测项目的密钥后可复验：跑一轮对话 -> 读 /api/public/traces
        看 input/output 是否落库
 
@@ -159,8 +160,10 @@ export SHIPMATE_KCI_TOKEN_FILE=/etc/kci-bridge/kci-token   # 0400
 export SHIPMATE_KCI_TEMPLATE='kci=allow1,allow2'      # 模板名=允许出网列表，分号分隔多模板
 export SHIPMATE_KCI_EGRESS_POLICY=allowed-by-design   # 默认 denied 会把设计内回连判成违规
 
-# buildexecd 必填三个 flag（缺任一个直接启动失败，见 cmd/buildexecd/sandbox.go）
+# buildexecd：KCI 专有 flag 三个 + 两个后端共用的 -sandbox-root（缺任一项直接启动失败，
+# 见 cmd/buildexecd/sandbox.go）
 buildexecd -sandbox-backend kci \
+           -sandbox-root /var/lib/buildexecd/sandbox \
            -kci-base-url http://<bridge-host>:8080 \
            -kci-token-file /etc/kci-bridge/kci-token \
            -kci-template 'kci=allow1,allow2' \
@@ -247,7 +250,8 @@ Langfuse 探针项目的 pk/sk（曾以明文进过公开仓库；2026-12-09 已
    依据是改造只动验收侧前缀/端口/admin，生产默认值经单测与生产快照比对未变。
 10. **F02 真实 AgentEngine 段为 77**：Code 运行时本身已能部署并跑通（根因是创建接口的
     `Advanced.ProjectId` 必须整数），但 F02 判据要求的「平台侧可读模型上下文原文」仍取不到——
-    平台没有观测查询接口，Langfuse 项目级密钥只在控制台可见。可读内容能力已在自建镜像运行时上验证。
+    本账号与当前 API 版本下未观察到观测查询接口，Langfuse 项目级密钥只在控制台可见。
+    可读内容能力已在自建镜像运行时上验证。
 11. **DEP08 是「唤醒闭环契约」在双后端层面的验证**：KCI 全量 run 里的 44 条，以及 2026-12-10
     补跑的本地后端 `dep08-local-20261209T235048Z-deploy`（44/44，`release_mode=fixture`）。
     两次都跑在 harness 的替身运行入口与脚本化替身上，**不覆盖**真实模型传输与 GitHub 侧 Broker；

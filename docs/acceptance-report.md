@@ -188,7 +188,7 @@ KCI 反向 agent 必须主动出网回连桥，本地后端 SEC07 的「默认�
 | A2 唤醒 | PASS，平台网关原样透传 `resume/branch/reason/event` | 自建镜像运行时实测 |
 | F02 上下文 | PASS（仅在自建镜像运行时上成立），平台 Langfuse 完整保存 `input`/`output` 原文 | Langfuse trace `probe.turn` |
 | session 并发 | 40 并发全 200；同 session 10 并发 1s 无阻塞 | 实测，未测到上限 |
-| Checkpoint 导出 | 77（本账号/当前 API 版本下未观察到托管 checkpoint 能力）：控制面无相关动作，平台自带托管运行时为 `dsh-native`；运行时侧 checkpoint 累积与状态原文已实测 | 平台无托管 checkpoint 存储，运行时侧 checkpoint 已实测 |
+| Checkpoint 导出 | 77（本账号/当前 API 版本下未观察到托管 checkpoint 能力，不排除权限或版本差异）：控制面无相关动作，平台自带托管运行时为 `dsh-native`；运行时侧 checkpoint 累积与状态原文已实测 | 本账号下未观察到托管 checkpoint 能力，运行时侧 checkpoint 已实测 |
 
 差异说明：本地后端的「沙箱出网全拒」判据在反向后端不成立（沙箱必须回连桥），
 按 PRD FR-04 的 `allowed-by-design` 豁免口径改为判五类具体目标；该残留风险不掩盖。
