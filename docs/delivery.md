@@ -55,6 +55,8 @@ DEP01-08 + DATA01-03             11 套 / 134 checks 全 PASS（回归复跑同�
 DEP07 通道断连                   回退 8.6s，独立通道送达含回退标识与 runbook
 SEC07（PRD 五类目标）            全拒 + 正向对照通，真机 71s（`SHIPMATE_SEC07_ALLOW_URL` 指向桥 healthz）
 F03 审计                         自有链式审计（42 条含 seq/prev_hash）+ 平台 Trace 双证
+                                 （F03 门禁判据按 implementation.md 是沙箱 Canary/私网不可达，
+                                  证据见 SEC07 行；审计链是「拒绝≠不存在」的补强）
 A2 唤醒                          平台网关原样透传 resume/branch/reason/event（自建镜像运行时节）
 F02 上下文                       平台 Langfuse 完整保存 input/output 原文（自建镜像运行时节）
 session 并发                     40 并发全 200；同 session 10 并发 1s
@@ -85,18 +87,25 @@ F10  异地备份恢复  PASS。备份经 age 加密上传对象存储，空白 
                  行数与迁移版本逐项断言通过，应用容器 /livez /readyz /version 与
                  /internal/smoke 全过（app_smoke=pass、t_smoke_seconds=1），
                  篡改期望 SHA256 的负向用例 exit 1 并打印期望/实际两个值；
-                 正向的镜像引用、备份时刻、对象存储路径与 PG 版本都记在
+                 正向的镜像引用、备份时刻、对象存储路径形态（存储与桶名已脱敏）与 PG 版本都记在
                  `evidence/summaries/f10-remote-restore-20261210.json`
 ```
 
 因此当前口径是：**PRD 用例矩阵全 PASS；十道门禁九项 PASS（其中 F01 / F05 / F08 为结论级 PASS，原始归档已随验证机临时目录丢失），
 F02 真实 AgentEngine 段仍记 77**。
 F02 的判据是「模型上下文原文可被平台侧读取」，而平台观测项目的内容只能从控制台读取
-（控制面无观测查询动作、Langfuse 项目级密钥不能跨项目使用），因此判据核心缺证据。
+（本账号与当前 API 版本下控制面无观测查询动作，Langfuse 项目级密钥也不能跨项目使用），
+因此判据核心缺证据。
 已分别验证的子项：Code 运行时可用、同 session 记忆成立、网关不拒绝 resume 类字段、
 自建镜像运行时上平台 Langfuse 能保存 input/output 原文。
 另有平台托管 checkpoint 这一限制：两项都列在下方「未验证项」，F02 另见残留风险第 10 条，
 checkpoint 见残留风险第 1 条。
+
+### 发布源口径
+
+仓库内 22 份 `summary.json` 的 `release_mode` 均为 `fixture`（stage 自带 GitHub 发布源替身），
+**不能当作真实审批闸门的证据**；真实审批链的证据只有阶段六的 20 轮发布与 F01（后者的归档已丢失，
+见残留风险 12）。
 
 ### 未验证项
 
