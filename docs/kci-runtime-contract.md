@@ -257,3 +257,26 @@ ListObservabilityProjects / GetAgentTrace / ListAgentTraces    -> 10/10 返回�
 
 据此只能表述为「在本账号与当前 API 版本下未观察到托管 checkpoint 与观测查询能力」，
 不能断言平台在任何形态下都没有该能力。
+
+### checkpoint：接口存在，状态库缺失（2026-12-10 补充）
+
+上面那批动作名不合法，但会话侧的 checkpoint 接口是存在的，实测可用：
+
+```
+ListSessionCheckpoints   可用，返回 Checkpoints / ResumableTotal / HasResumableCheckpoint
+ResumeRun                网关暴露，要求 RunId + CheckpointId（缺参分别报 422）
+```
+
+问题在状态库：checkpoints 只在运行时把会话状态写进 PostgreSQL 时才产生。设
+`KSADK_SESSION_BACKEND=postgres` + `KSADK_SESSION_DSN` 后实测：
+
+```
+平台运行时可访问的只有内网域名（模型网关），没有公网出口
+  指向公网 PostgreSQL      -> /RunAgent 返回 503（session_backend_unavailable）
+  宿主做 TCP 转发也一样    -> 平台 pod 连不到宿主公网地址，socat 侧零连接
+  因此 ListSessionCheckpoints 始终为空，ResumeRun 没有 CheckpointId 可用
+  回滚配置后（去掉这两个 env）会话恢复正常，单副本内多轮上下文仍可用
+```
+
+结论：**断点恢复的接口在，托管状态库不在**。要让该项从 77 变 PASS，需要平台在控制台给该
+Agent 开「断点恢复」并注入内网 PostgreSQL，或把我们的库加进平台可访问的内网。

@@ -39,6 +39,8 @@ ACTIONS = [
     "ResumeAgent", "GetAgentCheckpoint",
     "GetAgentObservability", "DescribeAgentMetrics", "ListObservabilityProjects",
     "GetAgentTrace", "ListAgentTraces",
+    # 会话侧接口（存在且可用，用于核对 checkpoint / 会话能力）
+    "ListSessionCheckpoints", "ResumeRun", "ListSessionMessages", "GetSession",
 ]
 
 results = {}
