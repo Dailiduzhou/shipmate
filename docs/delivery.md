@@ -57,7 +57,8 @@ DEP07 通道断连                   回退 8.6s，独立通道送达含回退�
 SEC07（PRD 五类目标）            全拒 + 正向对照通，真机 71s（`SHIPMATE_SEC07_ALLOW_URL` 指向桥 healthz）
 F03 沙箱隔离                     本地后端 SEC07 真机 25 checks（宿主绝对路径、/dev 节点、
                                  元数据、私网、白名单正对照；2026-12-10 重跑，
-                                 `evidence/summaries/sec07-20261210T005744Z-sec/summary.json`）
+                                 `evidence/summaries/sec07-20261210T005744Z-sec/summary.json`，原始 run 目录未归档；
+                                 该摘要生成于判据改名前，观测值与结论不变）
                                  审计链（42 条含 seq/prev_hash）与平台 Trace 是「拒绝≠不存在」的补强，
                                  但两者产物未归档
 A2 唤醒                          平台网关原样透传 resume/branch/reason/event（自建镜像运行时节）
@@ -107,7 +108,7 @@ F02 门禁判据（mTLS 拒握手、401/403/400、审计 Fail-Closed、零认证
 
 未验证项除托管 checkpoint 快照外，还有三处已在残留风险登记：
 F03 的审计链与平台 Trace 产物未归档（风险 15）、session 并发上限未测到（风险 16）、
-F10 恢复实例与生产同机（风险 6）。
+F10 恢复实例与生产同机（风险 3）。
 
 ### 发布源口径
 

@@ -90,7 +90,7 @@ Agent-in-the-Loop 容器化持续交付系统在单台 Linux 云主机上完成�
 
 | 位置 | 内容 |
 | --- | --- |
-| `evidence/summaries/` | 22 套用例摘要（逐条 checks），另含 DEP08（KCI 与本地各 44 checks）、F10 异地恢复计时、F04 构建链 run 记录、平台能力探测结果 |
+| `evidence/summaries/` | 22 套用例摘要（逐条 checks，12-02 口径 + SEC07 12-10 重跑版），另含 DEP08（KCI 与本地各 44 checks）、F10 异地恢复计时、F04 构建链 run 记录、平台能力探测结果 |
 | 验证主机 `Projects/shipmate-acceptance-evidence/`（不入库） | 完整 run 目录、控制台日志、生产探针日志、事故现场存档（约 93M，另有同名 tar.gz 便于传输） |
 | `docs/host-provisioning.md` | 宿主搭建与运维红线 |
 
@@ -186,7 +186,7 @@ KCI 反向 agent 必须主动出网回连桥，本地后端 SEC07 的「默认�
 | SEC07（PRD 五类目标） | PASS，五类目标全拒 + 正向对照通，真机 71s | `internal/sandbox/kci_live_test.go` |
 | F03 审计 | 自有链式审计（42 条，含 seq/prev_hash）+ 平台 Trace 双证（两者当次产物未归档，见 delivery 风险 15）；F03 门禁判据按 implementation.md 为沙箱 Canary/私网不可达，证据见 SEC07 行 | `buildexecd -audit` |
 | A2 唤醒 | PASS，平台网关原样透传 `resume/branch/reason/event` | 自建镜像运行时实测 |
-| F02 上下文 | PASS（自建镜像运行时 + 平台会话接口两处），Langfuse 保存 `input`/`output` 原文；`ListSessionMessages` 可读回会话消息原文 | Langfuse trace `probe.turn`、`evidence/summaries/f02-platform-session-context-20261210.json` |
+| F02 上下文 | PASS（自建镜像运行时上验证平台存内容；会话接口为能力取证，非门禁判据） | Langfuse trace `probe.turn`、`evidence/summaries/f02-platform-session-context-20261210.json` |
 | session 并发 | 40 并发全 200；同 session 10 并发 1s 无阻塞 | 实测，未测到上限 |
 | Checkpoint 导出 | 77（本账号/当前 API 版本下未观察到托管 checkpoint 快照接口）：会话消息与用量可经平台会话接口读取，但 LangGraph 的图状态快照仍落运行时本地 | 本账号下未观察到托管 checkpoint 能力，运行时侧 checkpoint 已实测 |
 
