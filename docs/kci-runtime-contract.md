@@ -202,7 +202,7 @@ state 可读性            checkpoint 里保存业务状态原文，按 thread �
 因此在本账号下**未观察到平台托管 checkpoint 能力**（既未见向容器注入存储配置，也未见查询/恢复接口）；
 这不排除其他账号、API 版本或控制台形态下存在该能力，
 「运行时侧 checkpoint 累积与状态原文可读」已验证。验收文档中 Checkpoint 导出仍记 77，
-原因更新为「本账号下未观察到托管 checkpoint 能力；外部库方案需按平台出口放行网络」。
+原因更新为「本账号与当前 API 版本下未观察到托管 checkpoint 能力；外部库方案需按平台出口放行网络」。
 
 ### Code 模式实测（2026-12-10）
 
@@ -233,7 +233,7 @@ KSADK session backend local is not cross-pod recoverable; use postgres for K8s m
 
 说明 Code 模式默认把会话状态放在容器本地（SQLite），单副本可用、跨副本不可恢复；要跨副本恢复
 必须由运行方显式配 PostgreSQL。创建接口上没有可用的 checkpoint/会话后端字段（传入自定义字段
-不回显、也无法从日志确认生效），因此**平台托管 checkpoint 仍然不成立**，这一条与前面的控制面
+不回显、也无法从日志确认生效），因此**本账号下仍未观察到平台托管 checkpoint**，这一条与前面的控制面
 动作探测结论一致。
 
 ### 能力探测（可复跑）

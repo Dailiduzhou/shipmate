@@ -16,7 +16,7 @@ Agent-in-the-Loop 容器化持续交付系统在单台 Linux 云主机上完成�
 22 套用例与阶段六（20 轮重跑）的运行目录均产生于验收环境隔离改造**之后**（12-02）；阶段七的证据产生于改造之前，边界见第六节。
 
 > 2026-12-09 追加：KCI 沙箱后端（反向后端）跑通同一套用例的 DEP01-08 + DATA01-03 共 **11 套 / 134 条 checks 全 PASS**，
-> 并补验了 A2 唤醒与 F02 上下文上报，见第十二节。本报告第一节的数字（22 套 / 244 checks）指本地 sandbox 后端。
+> 并补验了 A2 唤醒与 F02 上下文上报（均仅在自建镜像运行时上成立），见第十二节。本报告第一节的数字（22 套 / 244 checks）指本地 sandbox 后端。
 
 ## 二、验收环境
 
@@ -90,7 +90,7 @@ Agent-in-the-Loop 容器化持续交付系统在单台 Linux 云主机上完成�
 
 | 位置 | 内容 |
 | --- | --- |
-| `evidence/summaries/` | 22 套用例摘要（逐条 checks），另含 DEP08（44 checks）与 F10 异地恢复计时 |
+| `evidence/summaries/` | 22 套用例摘要（逐条 checks），另含 DEP08（KCI 与本地各 44 checks）、F10 异地恢复计时、F04 构建链 run 记录、平台能力探测结果 |
 | 验证主机 `Projects/shipmate-acceptance-evidence/`（不入库） | 完整 run 目录、控制台日志、生产探针日志、事故现场存档（约 93M，另有同名 tar.gz 便于传输） |
 | `docs/host-provisioning.md` | 宿主搭建与运维红线 |
 

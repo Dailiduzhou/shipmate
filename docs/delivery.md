@@ -83,7 +83,7 @@ F04  无特权构建    PASS。internal/builder/buildkit_live_test.go 在 Linux 
 F10  异地备份恢复  PASS。备份经 age 加密上传对象存储，空白 PG16 从对象存储恢复，
                  RTO 5s / RPO 37130s（判据 3600s / 86400s；RPO 基准时刻由 BACKUP_TAKEN_AT 显式传入），
                  行数与迁移版本逐项断言通过，应用容器 /livez /readyz /version 与
-                 /internal/smoke 全过（app_smoke=pass，t_smoke=1s），
+                 /internal/smoke 全过（app_smoke=pass、t_smoke_seconds=1），
                  篡改期望 SHA256 的负向用例 exit 1 并打印期望/实际两个值；
                  正向的镜像引用、备份时刻、对象存储路径与 PG 版本都记在
                  `evidence/summaries/f10-remote-restore-20261210.json`
