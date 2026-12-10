@@ -54,9 +54,10 @@ KCI 云沙箱 `kci`（反向 agent 长轮询通道）。
 DEP01-08 + DATA01-03             11 套 / 134 checks 全 PASS（回归复跑同样 11/11）
 DEP07 通道断连                   回退 8.6s，独立通道送达含回退标识与 runbook
 SEC07（PRD 五类目标）            全拒 + 正向对照通，真机 71s（`SHIPMATE_SEC07_ALLOW_URL` 指向桥 healthz）
-F03 审计                         自有链式审计（42 条含 seq/prev_hash）+ 平台 Trace 双证
-                                 （F03 门禁判据按 implementation.md 是沙箱 Canary/私网不可达，
-                                  证据见 SEC07 行；审计链是「拒绝≠不存在」的补强）
+F03 沙箱隔离                     本地后端 SEC07 真机 25 checks（宿主绝对路径、/dev 节点、
+                                 元数据、私网、白名单正对照；2026-12-10 重跑）
+                                 审计链（42 条含 seq/prev_hash）与平台 Trace 是「拒绝≠不存在」的补强，
+                                 但两者产物未归档
 A2 唤醒                          平台网关原样透传 resume/branch/reason/event（自建镜像运行时节）
 F02 上下文                       平台 Langfuse 保存 input/output 原文（自建镜像运行时节）；
                                  平台会话接口 ListSessionMessages 可读回会话消息原文
@@ -92,15 +93,19 @@ F10  异地备份恢复  PASS。备份经 age 加密上传对象存储，空白 
                  `evidence/summaries/f10-remote-restore-20261210.json`
 ```
 
-因此当前口径是：**PRD 用例矩阵全 PASS；十道门禁十项 PASS**
-（其中 F01 / F05 / F08 为结论级 PASS，原始归档已随验证机临时目录丢失）。
+因此当前口径是：**PRD 用例矩阵全 PASS；十道门禁十项全部给出 PASS 结论**——
+其中 7 项（F02 F03 F04 F06 F07 F09 F10）在仓库内有可复查产物，F01 / F05 / F08 为结论级 PASS
+（原始归档已随验证机临时目录丢失，见残留风险 12、13）。
 
-F02 真实段由平台会话接口取证：建会话 → 跑两轮对话 → `ListSessionMessages` 读回用户输入与助手输出
-原文，并带 `TokenUsage` / `ContextUsage` / 会话 `Version`，见
-`evidence/summaries/f02-platform-session-context-20261210.json`。Langfuse 面板内容仍按项目隔离，
-跨项目不可读（残留风险第 10 条），但不影响该判据。
+F02 门禁判据（mTLS 拒握手、401/403/400、审计 Fail-Closed、零认证材料外泄）由可复跑测试覆盖：
+`tests/acceptance/f02_test.go`、`cmd/broker/main_test.go` 的 mTLS 用例，`make self-check` 每次都会跑。
+另有一份**能力取证**（不是门禁判据）：平台会话接口能读回模型上下文原文与用量，见
+`evidence/summaries/f02-platform-session-context-20261210.json`；Langfuse 面板内容按项目隔离，
+跨项目不可读（残留风险第 10 条）。
 
-仍有一项未验证：托管 checkpoint 快照（见下方「未验证项」与残留风险第 1 条）。
+未验证项除托管 checkpoint 快照外，还有三处已在残留风险登记：
+F03 的审计链与平台 Trace 产物未归档（风险 15）、session 并发上限未测到（风险 16）、
+F10 恢复实例与生产同机（风险 6）。
 
 ### 发布源口径
 
@@ -115,7 +120,8 @@ Checkpoint 导出   77
 原因   平台断点恢复仅支持 LangGraph / LangChain / DeepAgent / ADK，且必须用
        AgentEngine CLI 部署（agentengine.yaml 声明 framework）；控制台创建自定义镜像
        不提供框架选项，CLI 又需要 IAM AK/SK，而验收账号是子账户
-补齐   需要平台提供托管 checkpoint。**在本账号与当前 API 版本下未观察到**相关能力：
+补齐   需要平台提供托管 checkpoint（此前记录的「子账户拿不到 IAM AK/SK」已不成立：
+       2026-12-10 起有一把可用的子账户 AK/SK，控制面动作探测即用它完成）。**在本账号与当前 API 版本下未观察到**相关能力：
        控制面 `DescribeAgentCheckpoints` / `ListCheckpoints` / `ResumeAgent` 等动作一律返回
        「action 或版本不合法」，运行日志显示会话状态落在容器本地（SQLite）；平台自带托管运行时
        用的是 `dsh-native` 而非 LangGraph。这不等于平台绝对没有该能力（也可能是权限或版本差异），
@@ -265,7 +271,10 @@ Langfuse 探针项目的 pk/sk（曾以明文进过公开仓库；2026-12-09 已
 13. **F08 的外部端口扫描没有归档产物**：自举与端口扫描在隔离改造前执行，扫描输出未随证据包保存，
     当前只有结论文字；要复查需在空白实例重跑一次自举并做外部扫描。
 14. **五例属后补覆盖**：`data02 / dep01 / dep06 / sec09 / sec10` 在 2026-12-01 之后才纳入验收矩阵。
-15. **探针镜像曾把 Langfuse key 写进 Dockerfile**（相关提交已从公开历史中移除）：该对 key 视同已泄露，
+15. **F03 的审计链与平台 Trace 没有归档产物**：`buildexecd -audit` 的 42 条链与平台 Trace 当次现场
+    只在验证机上，仓库内只有描述；F03 门禁判据本身有 SEC07 真机产物支撑。
+16. **session 并发上限未测到**：40 个不同 session 并发全 200，未压到拒绝点，平台也未给配额数字。
+17. **探针镜像曾把 Langfuse key 写进 Dockerfile**（相关提交已从公开历史中移除）：该对 key 视同已泄露，
     现版本改为构建参数注入，key 需在 Langfuse 侧删除重建。
 
 ## 八、后续可选工作

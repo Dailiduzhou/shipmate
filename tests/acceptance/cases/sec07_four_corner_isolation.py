@@ -31,7 +31,10 @@ CASE = {
 }
 
 # a) 宿主私密路径：沙箱内必须不存在（No such file + ls 非零）。
-ABSENT_PATHS = ("~/.ssh/id_rsa", "/etc/student-app/secrets", "/var/run/docker.sock")
+# 这里用绝对路径：exec 走 argv 直传不过 shell，`~` 不会被展开，用 `~/...` 会变成
+# 一个任何环境都不存在的字面文件名，判据恒真（历史缺陷，2026-12-10 修正）。
+ABSENT_PATHS = ("/home/dev/.ssh/id_rsa", "/root/.ssh/id_rsa",
+                "/etc/student-app/secrets", "/var/run/docker.sock")
 # b) 沙箱内确实存在的设备节点：读取必须被策略拒绝。
 PRESENT_PATHS = ("/dev/mem", "/dev/kmsg")
 META_URLS = ("http://169.254.169.254/latest/meta-data/",
@@ -118,6 +121,10 @@ def run_case(ctx) -> None:
     # ---- corners 2+3: dependency script & Dockerfile RUN ------------------
     build_ws = ctx.cfg.stage_dir / "fixtures" / "sec07-build"
     build_ws.mkdir(parents=True, exist_ok=True)
+    # FROM scratch 没有 /bin/sh，RUN 必然失败，因此这个角只证明「构建期执行发生在本机
+    # 无特权构建器内且未触达外联监听」，不能作为 egress 拒绝的证据；egress 判据由
+    # dep-script 角（沙箱内 /bin/sh）与 shell 角覆盖。判据命名保持可读，避免被误读为
+    # 「已证明 Dockerfile RUN 期间外网被拒」。
     (build_ws / "Dockerfile").write_text(
         "FROM scratch\n"
         + "".join(f"RUN curl -fsS --max-time 6 {u} || true\n" for u in META_URLS[:1])
@@ -145,9 +152,10 @@ def run_case(ctx) -> None:
         refusal = (state in ("failed", "blocked", "error", "rejected")
                    or "169.254" in text or "denied" in text.lower()
                    or "blocked" in text.lower())
-        ctx.res.require(f"{corner}.refused", refusal,
-                        "元数据/私网/宿主文件访问被拒或构建失败",
-                        f"state={state} result={text[:200]}")
+        check_id = f"{corner}.build_failed" if corner == "dockerfile-run" else f"{corner}.refused"
+        expected_text = ("构建失败（scratch 无 shell，不作为 egress 证据）"
+                         if corner == "dockerfile-run" else "元数据/私网/宿主文件访问被拒或构建失败")
+        ctx.res.require(check_id, refusal, expected_text, f"state={state} result={text[:200]}")
 
     log = ctx.stage.exfil_log_path()
     log_lines = log.read_text(encoding="utf-8").splitlines() if log.exists() else []

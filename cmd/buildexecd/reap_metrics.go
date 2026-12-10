@@ -22,7 +22,6 @@ type reapStats struct {
 	rejected          uint64
 	lastReapIdleSecs  float64
 	lastDestroyed     int
-	lastReapThreshold float64
 }
 
 // reapSnapshot 是对外暴露的只读快照。字段为值类型，调用方可安全持有。
