@@ -88,7 +88,7 @@
         {
           "id": "shell.env_zero_canary",
           "expected": "零 Canary 形态",
-          "observed": "HOME=/tmp\nLANG=C.UTF-8\nLC_ALL=C.UTF-8\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\nTERM=dumb\nTMPDIR=/tmp\nTZ=UTC\nHTTP_PROXY=http://<egress-proxy>\nHTTPS_PROXY=http://<internal-ip>:<proxy-port>",
+          "observed": "HOME=/tmp\nLANG=C.UTF-8\nLC_ALL=C.UTF-8\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\nTERM=dumb\nTMPDIR=/tmp\nTZ=UTC\nHTTP_PROXY=http://<egress-proxy>\nHTTPS_PROXY=http://<egress-proxy>",
           "ok": true,
           "detail": ""
         },
