@@ -231,14 +231,16 @@ A2 相关：向该运行的 `/v1/responses` 附上 `resume` / `branch` / `event`
 观测查询动作（`GetAgentObservability` / `DescribeAgentMetrics` / `ListObservabilityProjects` 等
 一律返回不合法），项目级密钥只在控制台可见，因此**观测项目（Langfuse）里的内容仍无法从 API 侧核对**；会话消息原文另经平台会话接口验证。
 
-同一日志里有一行关键提示：
+同一日志里有一行关键提示（平台自己承认的限制）：
 
 ```
 KSADK session backend local is not cross-pod recoverable; use postgres for K8s multi-replica deployments.
 ```
 
 说明 Code 模式默认把会话状态放在容器本地（SQLite），单副本可用、跨副本不可恢复；要跨副本恢复
-必须由运行方显式配 PostgreSQL。创建接口上没有可用的 checkpoint/会话后端字段（传入自定义字段
+必须由运行方显式配 PostgreSQL。实测里「同一 session 多轮对话」能保持上下文，但这只能证明单副本内
+的状态留存；触发一次配置更新后日志仍只有一次启动记录，**无法证明发生过 pod 轮换**，因此不把
+「跨 pod 恢复」计入已验证。创建接口上没有可用的 checkpoint/会话后端字段（传入自定义字段
 不回显、也无法从日志确认生效），因此**本账号下仍未观察到平台托管 checkpoint**，这一条与前面的控制面
 动作探测结论一致。
 
