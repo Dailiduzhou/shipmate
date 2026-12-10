@@ -221,6 +221,11 @@ A2 相关：向该运行的 `/v1/responses` 附上 `resume` / `branch` / `event`
 `400 UNSUPPORTED_FIELD`（托管 Harness 上曾出现后者），说明网关层不拒绝这类字段；实际是否被运行时
 消费取决于运行入口实现，`ksadk web` 的 OpenAI 兼容入口只认标准字段。
 
+会话接口（F02 取证的正式通道）：`CreateSession` / `RunAgent` / `ListSessionMessages` / `GetSession`
+可用。实测建会话后跑两轮对话，`ListSessionMessages` 返回 user 与 assistant 消息原文、`SeqId`、
+`InvocationId`；`GetSession` 返回 `Version`、`TokenUsage`（含 input/output token 与 reasoning 明细）、
+`ContextUsage`、`ActiveRunStatus`。
+
 可观测：`GetAgent` 返回 `ObservabilityUrl`，形如
 `.../project/<instance-id 去掉连字符>/traces`，即每个 Agent 一个独立观测项目；但控制面没有任何
 观测查询动作（`GetAgentObservability` / `DescribeAgentMetrics` / `ListObservabilityProjects` 等

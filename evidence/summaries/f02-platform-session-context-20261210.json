@@ -1,0 +1,81 @@
+{
+ "session": {
+  "SessionId": "<session-id>",
+  "State": {
+   "active_run": {
+    "invocation_id": "<invocation-id>",
+    "status": "completed",
+    "run_mode": "foreground",
+    "run_trigger": "new_run",
+    "updated_at": "2026-12-10T00:36:36.742268"
+   },
+   "context_usage": {
+    "used_tokens": 57,
+    "cached_tokens": 0,
+    "context_window_tokens": 1024000,
+    "effective_context_window_tokens": 1004000,
+    "percent": 0
+   }
+  },
+  "Version": 6,
+  "Model": null,
+  "ContextUsage": {
+   "used_tokens": 57,
+   "cached_tokens": 0,
+   "context_window_tokens": 1024000,
+   "effective_context_window_tokens": 1004000,
+   "percent": 0
+  },
+  "TokenUsage": {
+   "input_tokens": 103,
+   "output_tokens": 161,
+   "total_tokens": 264,
+   "turns": 2,
+   "last_response_id": "<response-id>",
+   "input_token_details": {
+    "cached": 0
+   },
+   "output_token_details": {
+    "reasoning": 151
+   }
+  },
+  "ActiveRunStatus": "completed"
+ },
+ "messages": [
+  {
+   "role": "user",
+   "content": {
+    "text": "请记住校验码 F02-CTX-7391，只回复 ACK"
+   },
+   "seq": 1,
+   "invocation": "<invocation-id>"
+  },
+  {
+   "role": "assistant",
+   "content": {
+    "text": "ACK"
+   },
+   "seq": 10,
+   "invocation": "<invocation-id>"
+  },
+  {
+   "role": "user",
+   "content": {
+    "text": "我刚才给你的校验码是什么？"
+   },
+   "seq": 18,
+   "invocation": "<invocation-id>"
+  },
+  {
+   "role": "assistant",
+   "content": {
+    "text": "F02-CTX-7391"
+   },
+   "seq": 28,
+   "invocation": "<invocation-id>"
+  }
+ ],
+ "latest_seq": 28,
+ "note": "F02 真实段证据：通过平台会话 API 建会话、跑两轮对话，随后用 ListSessionMessages 读回用户输入与助手输出原文，证明平台侧确实保存并可读取模型上下文。",
+ "agent_id": "<agent-id>"
+}

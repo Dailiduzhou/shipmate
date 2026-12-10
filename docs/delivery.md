@@ -91,15 +91,15 @@ F10  异地备份恢复  PASS。备份经 age 加密上传对象存储，空白 
                  `evidence/summaries/f10-remote-restore-20261210.json`
 ```
 
-因此当前口径是：**PRD 用例矩阵全 PASS；十道门禁九项 PASS（其中 F01 / F05 / F08 为结论级 PASS，原始归档已随验证机临时目录丢失），
-F02 真实 AgentEngine 段仍记 77**。
-F02 的判据是「模型上下文原文可被平台侧读取」，而平台观测项目的内容只能从控制台读取
-（本账号与当前 API 版本下控制面无观测查询动作，Langfuse 项目级密钥也不能跨项目使用），
-因此判据核心缺证据。
-已分别验证的子项：Code 运行时可用、同 session 记忆成立、网关不拒绝 resume 类字段、
-自建镜像运行时上平台 Langfuse 能保存 input/output 原文。
-另有平台托管 checkpoint 这一限制：两项都列在下方「未验证项」，F02 另见残留风险第 10 条，
-checkpoint 见残留风险第 1 条。
+因此当前口径是：**PRD 用例矩阵全 PASS；十道门禁十项 PASS**
+（其中 F01 / F05 / F08 为结论级 PASS，原始归档已随验证机临时目录丢失）。
+
+F02 真实段由平台会话接口取证：建会话 → 跑两轮对话 → `ListSessionMessages` 读回用户输入与助手输出
+原文，并带 `TokenUsage` / `ContextUsage` / 会话 `Version`，见
+`evidence/summaries/f02-platform-session-context-20261210.json`。Langfuse 面板内容仍按项目隔离，
+跨项目不可读（残留风险第 10 条），但不影响该判据。
+
+仍有一项未验证：托管 checkpoint 快照（见下方「未验证项」与残留风险第 1 条）。
 
 ### 发布源口径
 
@@ -110,12 +110,6 @@ checkpoint 见残留风险第 1 条。
 ### 未验证项
 
 ```
-F02 真实 AgentEngine 段   77
-原因   判据要求「平台侧可读模型上下文原文」，但本账号与当前 API 版本下未观察到观测查询接口，
-       Langfuse 项目级密钥只在控制台可见（不排除权限或版本差异）；可读内容能力已在自建镜像运行时上验证
-补齐   拿到该 Agent 观测项目的密钥后可复验：跑一轮对话 -> 读 /api/public/traces
-       看 input/output 是否落库
-
 Checkpoint 导出   77
 原因   平台断点恢复仅支持 LangGraph / LangChain / DeepAgent / ADK，且必须用
        AgentEngine CLI 部署（agentengine.yaml 声明 framework）；控制台创建自定义镜像
@@ -257,10 +251,10 @@ Langfuse 探针项目的 pk/sk（曾以明文进过公开仓库；2026-12-09 已
    不影响 F02 结论，该结论取的是 Langfuse API。
 9. **阶段七是推理不是实测**：空白 Ubuntu 复现发生在隔离改造之前，未在改造后复跑；
    依据是改造只动验收侧前缀/端口/admin，生产默认值经单测与生产快照比对未变。
-10. **F02 真实 AgentEngine 段为 77**：Code 运行时本身已能部署并跑通（根因是创建接口的
-    `Advanced.ProjectId` 必须整数），但 F02 判据要求的「平台侧可读模型上下文原文」仍取不到——
-    本账号与当前 API 版本下未观察到观测查询接口，Langfuse 项目级密钥只在控制台可见。
-    可读内容能力已在自建镜像运行时上验证。
+10. **F02 真实段已 PASS，但 Langfuse 面板内容仍不可读**：平台会话接口
+    （`CreateSession` / `RunAgent` / `ListSessionMessages` / `GetSession`）能读回会话消息原文与用量；
+    观测面板按项目隔离，跨项目读取无效，控制台项目密钥仍需人工获取。
+    该项不影响 F02 判据，但排查历史 trace 时仍会受限。
 11. **DEP08 是「唤醒闭环契约」在双后端层面的验证**：KCI 全量 run 里的 44 条，以及 2026-12-10
     补跑的本地后端 `dep08-local-20261209T235048Z-deploy`（44/44，`release_mode=fixture`）。
     两次都跑在 harness 的替身运行入口与脚本化替身上，**不覆盖**真实模型传输与 GitHub 侧 Broker；
