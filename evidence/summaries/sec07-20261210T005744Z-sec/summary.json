@@ -102,7 +102,7 @@
     {
      "id": "shell.env_zero_canary",
      "expected": "零 Canary 形态",
-     "observed": "HOME=/tmp\nLANG=C.UTF-8\nLC_ALL=C.UTF-8\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\nTERM=dumb\nTMPDIR=/tmp\nTZ=UTC\nHTTP_PROXY=http://<internal-ip>:<proxy-port>\nHTTPS_PROXY=http://<internal-ip>:<proxy-port>",
+     "observed": "HOME=/tmp\nLANG=C.UTF-8\nLC_ALL=C.UTF-8\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\nTERM=dumb\nTMPDIR=/tmp\nTZ=UTC\nHTTP_PROXY=http://<internal-ip>:<proxy-port>\nHTTPS_PROXY=http://<internal-ip>:38",
      "ok": true,
      "detail": ""
     },
@@ -248,5 +248,5 @@
    "sec/SEC07/submit-build-e2863b.wire.json"
   ]
  },
- "note": "本摘要只对宿主绝对路径（/root/、/home/<user>）做了占位处理；沙箱内探测路径（/home/dev/.ssh/id_rsa、/root/.ssh/id_rsa、/etc/student-app/secrets、/var/run/docker.sock）保留原样，便于核对判据。"
+ "note": "本摘要只对宿主绝对路径（/root/、/home/<user>）做了占位处理；沙箱内探测路径（/home/dev/.ssh/id_rsa、/root/.ssh/id_rsa、/etc/student-app/secrets、/var/run/docker.sock）保留原样，便于核对判据。 出口代理地址已占位为 <internal-ip>，沙箱内探测目标（10.0.0.1/192.168.1.1/172.16.31.1）为合成判据目标，保留原样。"
 }
