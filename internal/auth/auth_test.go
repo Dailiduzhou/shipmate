@@ -399,11 +399,3 @@ func TestSnapshotRegistration(t *testing.T) {
 	}
 }
 
-func certPoolOf(t *testing.T, pemBytes []byte) *x509.CertPool {
-	t.Helper()
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(pemBytes) {
-		t.Fatalf("解析信任 CA PEM 失败")
-	}
-	return pool
-}

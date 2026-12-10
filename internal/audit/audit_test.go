@@ -279,7 +279,6 @@ func TestTornTailHealsOnOpen(t *testing.T) {
 type flakyStore struct {
 	mu       sync.Mutex
 	lines    [][]byte
-	syncFail bool
 	failNext int
 }
 

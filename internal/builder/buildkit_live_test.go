@@ -267,7 +267,6 @@ func resolveLiveOCIImage(ctx context.Context, t *testing.T, proxy *EgressProxy, 
 	if err := json.Unmarshal(body, &manifest); err != nil {
 		t.Fatalf("decode OCI manifest: %v", err)
 	}
-	digest := fmt.Sprintf("%x", sha256.Sum256(body))
 	var normalized map[string]json.RawMessage
 	if err := json.Unmarshal(body, &normalized); err != nil {
 		t.Fatal(err)
@@ -277,7 +276,7 @@ func resolveLiveOCIImage(ctx context.Context, t *testing.T, proxy *EgressProxy, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	digest = fmt.Sprintf("%x", sha256.Sum256(body))
+	digest := fmt.Sprintf("%x", sha256.Sum256(body))
 	spec := OCIImageSpec{
 		Manifest:  PreloadArtifact{URL: manifestURL, SHA256: digest},
 		Reference: "golang",
@@ -572,8 +571,8 @@ func liveMigrationsSHA256() string {
 		if err != nil {
 			panic(err)
 		}
-		digest := fmt.Sprintf("%x", sha256.Sum256(body))
-		h.Write([]byte(digest + "  " + name + "\n"))
+		sum := fmt.Sprintf("%x", sha256.Sum256(body))
+		h.Write([]byte(sum + "  " + name + "\n"))
 	}
 	return fmt.Sprintf("%x", h.Sum(nil))
 }

@@ -43,7 +43,3 @@ func upstreamErr(format string, args ...any) *Error {
 		Detail: fmt.Sprintf(format, args...)}
 }
 
-func casErr(format string, args ...any) *Error {
-	return &Error{ErrCode: ErrCodeHeadCAS, Status: http.StatusConflict,
-		Detail: fmt.Sprintf(format, args...)}
-}

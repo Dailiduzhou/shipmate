@@ -21,7 +21,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -238,7 +237,6 @@ type server struct {
 	egressAddr      string
 	egressTransport http.RoundTripper
 	egressAllowHTTP bool
-	mu              sync.Mutex
 }
 
 func newServer(cfg config, log *slog.Logger) (*server, error) {

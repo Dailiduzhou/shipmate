@@ -62,8 +62,6 @@ const (
 )
 
 var (
-	noNewPrivsOnce sync.Once
-	noNewPrivsErr  error
 	dumpableOnce   sync.Once
 	dumpableErr    error
 )
@@ -745,15 +743,6 @@ func waitEgressSync(f *os.File, timeout time.Duration) (bool, error) {
 	}
 }
 
-func writeFilePrivate(path, content string) error {
-	f, err := os.OpenFile(path, os.O_WRONLY, 0)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	_, err = f.WriteString(content)
-	return err
-}
 
 // rlimitNproc 为 Linux 内核 ABI 固定资源 ID（RLIMIT_NPROC = 6；Go syscall 包未导出）。
 const rlimitNproc = 6

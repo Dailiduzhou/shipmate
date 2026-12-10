@@ -578,7 +578,7 @@ func (m *Machine) candidatePhase(ctx context.Context, st *State, j *Journal, man
 // waitCandidateReady 轮询候选槽位本地健康（Docker healthy 已由 compose --wait 保证）。
 func (m *Machine) waitCandidateReady(ctx context.Context, slot Slot, expectSourceSHA string) error {
 	deadline := m.now().Add(m.CandidateReadyTimeout)
-	var lastErr error = fmt.Errorf("candidate probe never executed")
+	var lastErr error
 	for {
 		if err := m.verifySlotServing(ctx, slot, expectSourceSHA); err == nil {
 			return nil
@@ -586,6 +586,9 @@ func (m *Machine) waitCandidateReady(ctx context.Context, slot Slot, expectSourc
 			lastErr = err
 		}
 		if m.now().After(deadline) {
+			if lastErr == nil {
+				return fmt.Errorf("candidate ready deadline %s exceeded before any probe", m.CandidateReadyTimeout)
+			}
 			return fmt.Errorf("candidate ready deadline %s exceeded: %w", m.CandidateReadyTimeout, lastErr)
 		}
 		m.sleep(ctx, 2*time.Second)

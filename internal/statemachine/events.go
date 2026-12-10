@@ -136,9 +136,6 @@ func (el *EventLog) Emit(now time.Time, releaseID, step, status string, duration
 }
 
 // emitFail 是 errs 便捷封装：req 秒级事件（失败必附 err_code）。
-func (el *EventLog) emitFail(now time.Time, releaseID, step, errCode string, err error) {
-	_ = el.Emit(now, releaseID, step, EventStatusFailed, 0, errCode, err.Error())
-}
 
 // alarmLevelFor 返回错误码对应的告警级别（独立告警通道策略）。
 func alarmLevelFor(errCode string) string {
