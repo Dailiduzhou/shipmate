@@ -280,3 +280,24 @@ ResumeRun                网关暴露，要求 RunId + CheckpointId（缺参分�
 
 结论：**断点恢复的接口在，托管状态库不在**。要让该项从 77 变 PASS，需要平台在控制台给该
 Agent 开「断点恢复」并注入内网 PostgreSQL，或把我们的库加进平台可访问的内网。
+
+### 断点恢复实测（2026-12-11）
+
+平台侧开关打开后会向运行时注入 6 个环境变量（`KSADK_SESSION_BACKEND` / `KSADK_SESSION_DSN` /
+`KSADK_LANGGRAPH_CHECKPOINT_BACKEND` / `KSADK_LANGGRAPH_CHECKPOINT_DSN` /
+`KSADK_LANGGRAPH_AUTO_CHECKPOINT` / `KSADK_SESSION_NAMESPACE`），因此这项能力确实存在。
+
+但注入的 DSN 需要平台 pod 能连上那台库。实测两种情形：
+
+```
+外部 PostgreSQL（<pg-host>:53633）
+  平台 pod 连接超时：ConnectionTimeout: connection timeout expired
+  /RunAgent 返回 503 session_backend_unavailable，ListSessionCheckpoints 恒为 0
+  同一 DSN 在验收宿主上用同一镜像连得上（[lg] checkpoint backend=postgres connected），
+  说明不是凭据或驱动问题，是平台网络到不了该库
+控制台填的密码也会影响：注入过 hmds2026!（错）与 hmds2026X!（对）两种，
+  错的那次同样是超时，正确密码同样超时
+```
+
+结论：断点恢复要用起来，需要一台**平台内网可达**的 PostgreSQL（平台托管实例或同 VPC 自建），
+当前账号下没有这样的库，因此该项仍记 77。
