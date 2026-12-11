@@ -333,4 +333,9 @@ www.baidu.com:80        reachable
 ```
 
 据此：**会话恢复（跨 pod）可判 PASS；图状态 checkpoint 的存储可判 PASS（数据在 PG 且可读）；
-平台 ResumeRun 交互仍为 77**，根因是运行框架侧没有产出平台可识别的 checkpoint 记录。
+平台 ResumeRun 交互仍为 77**。根因在框架侧：平台的 checkpoint 事件（`checkpoint.created`）由
+harness 引擎的 `ContinuationCreated(graph_checkpoint)` 投射而来，而 Code 模式的容器命令是
+`ksadk web`（UI/调试入口），它只写会话与状态，不产生 harness 的 continuation 事件，
+因此平台侧 `ListSessionCheckpoints` 永远是空的，`ResumeRun` 也就没有 `CheckpointId` 可用。
+要打通需要平台把 LangGraph 跑在 harness 运行时上（当前托管运行时是 `dsh-native`），
+不是应用侧能补的。
