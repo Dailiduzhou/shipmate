@@ -105,6 +105,19 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self) -> None:  # noqa: N802
+        if self.path.startswith("/env"):
+            # 只回显会话/checkpoint 相关变量，密码打码；用于核对平台注入的实际目标。
+            out = {}
+            for k, v in os.environ.items():
+                if "SESSION" not in k and "CHECKPOINT" not in k:
+                    continue
+                if k.endswith("_DSN") and v:
+                    import re
+                    out[k] = re.sub(r"(://[^:]+:)[^@]*@", r"\1<pw>@", v)
+                else:
+                    out[k] = v
+            self._json(200, out)
+            return
         if self.path.startswith("/egress"):
             # 按需出网探测：把「平台 pod 能不能连到某个地址」变成可查询结果。
             from urllib.parse import parse_qs, urlparse
