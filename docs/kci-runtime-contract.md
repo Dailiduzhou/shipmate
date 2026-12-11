@@ -291,13 +291,23 @@ Agent 开「断点恢复」并注入内网 PostgreSQL，或把我们的库加进
 
 ```
 外部 PostgreSQL（<pg-host>:53633）
-  平台 pod 连接超时：ConnectionTimeout: connection timeout expired
+  平台 pod 连接超时（connect_timeout=5 后仍 ConnectionTimeout）
   /RunAgent 返回 503 session_backend_unavailable，ListSessionCheckpoints 恒为 0
   同一 DSN 在验收宿主上用同一镜像连得上（[lg] checkpoint backend=postgres connected），
-  说明不是凭据或驱动问题，是平台网络到不了该库
-控制台填的密码也会影响：注入过 hmds2026!（错）与 hmds2026X!（对）两种，
-  错的那次同样是超时，正确密码同样超时
+  说明不是凭据或驱动问题
 ```
+
+为了排除「密码填错」与「根本连不上」两种可能，在运行时镜像里加了按需出网探测
+（`GET /egress?targets=host:port`，结果如下）：
+
+```
+<bridge-host>:8080      reachable        # 平台 pod 有公网出口
+www.baidu.com:80        reachable
+<pg-host>:53633         TimeoutError: timed out
+10.0.0.1:80             TimeoutError: timed out
+```
+
+即平台出网是受限的（可到部分目标，到不了该 PG 的 53633），不是我们填错密码。
 
 结论：断点恢复要用起来，需要一台**平台内网可达**的 PostgreSQL（平台托管实例或同 VPC 自建），
 当前账号下没有这样的库，因此该项仍记 77。

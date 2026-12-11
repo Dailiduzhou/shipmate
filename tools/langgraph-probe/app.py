@@ -43,20 +43,41 @@ def make_checkpointer():
     """有 DSN 走 PostgreSQL，否则落到容器内 SQLite。
 
     from_conn_string 返回上下文管理器，必须显式进入并保持引用，否则连接会被回收。
+    PostgreSQL 建连失败时**不**让进程崩掉：记录原因并回退 SQLite，便于在平台日志里
+    直接看到「库连不上」而不是看到一个反复重启的容器。
     """
     if DSN:
-        from langgraph.checkpoint.postgres import PostgresSaver
-        saver = PostgresSaver.from_conn_string(DSN).__enter__()
-        saver.setup()
-        return saver
+        try:
+            # 用显式连接而不是 from_conn_string 的上下文管理器：后者在生成器退出时
+            # 会关掉连接，表现为 setup() 阶段 "the connection is closed"。
+            import psycopg
+            from langgraph.checkpoint.postgres import PostgresSaver
+            conn = psycopg.connect(DSN, autocommit=True, prepare_threshold=0, connect_timeout=5)
+            saver = PostgresSaver(conn)
+            saver.setup()
+            print("[lg] checkpoint backend=postgres connected", flush=True)
+            return saver
+        except Exception as exc:  # 记录后回退，保证服务可用且原因可见
+            host = DSN.split("@")[-1].split("/")[0] if "@" in DSN else "?"
+            print(f"[lg] checkpoint backend=postgres FAILED target={host}: {type(exc).__name__}: {exc}", flush=True)
     import sqlite3
     from langgraph.checkpoint.sqlite import SqliteSaver
     conn = sqlite3.connect("/tmp/checkpoint.sqlite", check_same_thread=False)
     return SqliteSaver(conn)
 
 
-GRAPH = build_graph(make_checkpointer())
 _GRAPH_LOCK = threading.Lock()
+GRAPH = None
+_READY = threading.Event()
+
+
+def init_backend() -> None:
+    """后台初始化 checkpointer：先让 HTTP 端口起来，避免被平台健康检查判死。"""
+    global GRAPH
+    try:
+        GRAPH = build_graph(make_checkpointer())
+    finally:
+        _READY.set()
 
 
 def run_turn(session_id: str, text: str) -> dict[str, Any]:
@@ -84,6 +105,24 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self) -> None:  # noqa: N802
+        if self.path.startswith("/egress"):
+            # 按需出网探测：把「平台 pod 能不能连到某个地址」变成可查询结果。
+            from urllib.parse import parse_qs, urlparse
+            qs = parse_qs(urlparse(self.path).query)
+            targets = (qs.get("targets") or [""])[0]
+            items = [t for t in targets.split(",") if t.strip()]
+            http_url = (qs.get("http") or [""])[0]
+            payload = {"results": probe_targets(items) if items else []}
+            if http_url:
+                import urllib.request
+                try:
+                    with urllib.request.urlopen(http_url, timeout=8) as r:
+                        payload["http"] = {"url": http_url, "status": r.status,
+                                           "body": r.read(200).decode("utf-8", "replace")}
+                except Exception as exc:
+                    payload["http"] = {"url": http_url, "error": f"{type(exc).__name__}: {exc}"}
+            self._json(200, payload)
+            return
         if self.path == "/healthz":
             self._json(200, {"status": "ok", "checkpoint_store": "postgres" if DSN else "sqlite"})
             return
@@ -120,6 +159,9 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             self._json(400, {"error": "invalid json"})
             return
+        if not _READY.is_set() or GRAPH is None:
+            self._json(503, {"error": "backend initializing"})
+            return
         session_id = str(payload.get("session_id") or f"conv_{uuid.uuid4().hex[:12]}")
         text = str(payload.get("input") or payload.get("prompt") or "")
         try:
@@ -134,6 +176,39 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+def probe_targets(targets: list[str]) -> list[dict]:
+    import socket
+    out = []
+    for t in targets:
+        host, _, port = t.strip().partition(":")
+        rec = {"target": t.strip()}
+        try:
+            with socket.create_connection((host, int(port or "80")), timeout=5):
+                rec["result"] = "reachable"
+        except Exception as exc:
+            rec["result"] = f"{type(exc).__name__}: {exc}"
+        out.append(rec)
+    return out
+
+
+def egress_probe() -> None:
+    """启动时做一次出网探测：直接 TCP 连目标，记录成功/超时与对端。
+    用于判断平台 pod 是否能访问外部地址（不是凭据问题）。"""
+    targets = [t for t in (os.environ.get("PROBE_EGRESS_TARGETS") or "").split(",") if t.strip()]
+    if not targets:
+        return
+    import socket
+    for t in targets:
+        host, _, port = t.strip().partition(":")
+        try:
+            with socket.create_connection((host, int(port or "80")), timeout=6):
+                print(f"[egress] {t} reachable", flush=True)
+        except Exception as exc:
+            print(f"[egress] {t} failed: {type(exc).__name__}: {exc}", flush=True)
+
+
 if __name__ == "__main__":
+    threading.Thread(target=init_backend, daemon=True).start()
+    threading.Thread(target=egress_probe, daemon=True).start()
     print(f"[lg] listening :{PORT} store={'postgres' if DSN else 'sqlite'}", flush=True)
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
