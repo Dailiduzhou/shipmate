@@ -101,8 +101,9 @@ F10  异地备份恢复  PASS。备份经 age 加密上传对象存储，空白 
 
 F02 门禁判据（mTLS 拒握手、401/403/400、审计 Fail-Closed、零认证材料外泄）由可复跑测试覆盖：
 `tests/acceptance/f02_test.go`、`cmd/broker/main_test.go` 的 mTLS 用例，`make self-check` 每次都会跑。
-另有一份**能力取证**（不是门禁判据）：平台会话接口能读回模型上下文原文与用量，见
-`evidence/summaries/f02-platform-session-context-20261210.json`；Langfuse 面板内容按项目隔离，
+另有两份**能力取证**（不是门禁判据）：平台会话接口能读回模型上下文原文与用量
+（`evidence/summaries/f02-platform-session-context-20261210.json`），以及平台 Langfuse 在运行时上报后
+完整保存 input/output 原文（`evidence/summaries/f02-langfuse-live-20261211.json`，用当前项目密钥实测）；Langfuse 面板内容按项目隔离，
 跨项目不可读（残留风险第 10 条）。
 
 未验证项除托管 checkpoint 快照外，还有三处已在残留风险登记：

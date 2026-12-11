@@ -1,0 +1,23 @@
+{
+ "note": "平台侧 Langfuse 实时取证（2026-12-11）：用当前项目密钥调用平台托管 Agent，运行时上报后，Langfuse 完整保存模型输入与输出原文。",
+ "project": {
+  "id": "ar202612092020089104433f",
+  "name": "lf-agent-shipmate-new-ar-20261209202008-9104433f"
+ },
+ "agent": "<agent-id>",
+ "trace": {
+  "name": "probe.turn",
+  "session_id": "<session-id>",
+  "input": {
+   "input": "LANGFUSE-VERIFY-V4",
+   "session_id": "conv_lf_v4"
+  },
+  "output": {
+   "probe": "v4",
+   "echo": "LANGFUSE-VERIFY-V4"
+  },
+  "timestamp": "2026-12-11T08:11:46.000Z"
+ },
+ "captured_at": "2026-12-11T08:12:16Z",
+ "channel": "Langfuse public API /api/public/traces（项目级密钥）"
+}
