@@ -39,6 +39,7 @@ from agent.graph import (
     write_human_todo,
 )
 from agent.graph.human_todo import render_human_todo
+from agent.graph.nodes import READ_PATHS
 
 DIFF = (
     "diff --git a/Dockerfile b/Dockerfile\n"
@@ -466,6 +467,58 @@ class PortConformanceTest(unittest.TestCase):
         self.assertEqual(sandbox.exec_command(["find", ".", "-type", "f"], 5, 64),
                          ExecResult(exit_code=0, stdout="", truncated=False))
         self.assertEqual(sandbox.executed, [["find", ".", "-type", "f"]])
+
+
+class RepoReadCandidatesTest(unittest.TestCase):
+    """analyze 节点对 repo.read 的用法：Broker 无目录列举，缺失的候选文件逐个跳过。"""
+
+    def run_analyze(self, broker):
+        model = FakeModel([ModelTurn(text="unused")])
+        ports = Ports(model=model, sandbox=FakeSandbox(), builder=FakeBuilder([]),
+                      broker=broker, trace=lambda event: None)
+        return GraphRuntime(ports, clock=lambda: 1000.0).run(State())
+
+    def test_candidates_are_relative_files_never_directories(self):
+        self.assertGreaterEqual(len(READ_PATHS), 20)
+        for path in READ_PATHS:
+            with self.subTest(path=path):
+                self.assertFalse(path.startswith("/") or path.endswith("/"))
+                self.assertNotIn("..", path)
+
+    def test_absent_candidates_are_skipped_and_present_ones_are_analyzed(self):
+        class SparseBroker(FakeBroker):
+            def __init__(self):
+                super().__init__()
+                self.requested = []
+
+            def repo_read(self, paths):
+                self.requested.append(list(paths))
+                if paths[0] not in self.files:
+                    raise RuntimeError("broker repo.read rejected: HTTP 502 ERR_REPO_READ_FAILED")
+                return {paths[0]: self.files[paths[0]]}
+
+        broker = SparseBroker()
+        broker.files = {"go.mod": b"module example.com/demo\n\ngo 1.23\n",
+                        "Dockerfile": b"FROM golang:1.23 AS build\n"}
+
+        state = self.run_analyze(broker)
+
+        self.assertNotEqual(state.termination, PLATFORM_UNAVAILABLE)
+        self.assertEqual(broker.requested, [[path] for path in READ_PATHS],
+                         "every candidate is requested on its own")
+        self.assertEqual(state.analysis["language_stack"], ["go"])
+        self.assertEqual(state.context["repo_files_count"], 2)
+        self.assertEqual([event for event in state.trace if event["node"] == "analyze"][0]["files"], 2)
+
+    def test_reading_nothing_at_all_stops_the_session(self):
+        class EmptyBroker(FakeBroker):
+            def repo_read(self, paths):
+                raise RuntimeError("broker unreachable")
+
+        state = self.run_analyze(EmptyBroker())
+
+        self.assertEqual(state.termination, PLATFORM_UNAVAILABLE)
+        self.assertIn("repo.read 未读到任何候选文件", state.escalation_detail)
 
 
 if __name__ == "__main__":

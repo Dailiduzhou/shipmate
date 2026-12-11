@@ -71,7 +71,7 @@
 
 ```bash
 python3 -B -m unittest discover -s agent/adapters -p 'test_*.py'   # 111 例：绑定契约、两种模型后端、两种会话存储、两种沙箱通道、Broker 四动作映射、运行入口与常驻进程、静态门禁
-python3 -B -m unittest discover -s agent/graph -p 'test_*.py'       # 29 例：正常推进、四类预算耗尽、受保护路径、Workflow 权限止损、唤醒准入与续跑、会话记录重建、确定性、零认证材料、端口假件与 Protocol 签名一致
+python3 -B -m unittest discover -s agent/graph -p 'test_*.py'       # 32 例：正常推进、四类预算耗尽、受保护路径、Workflow 权限止损、唤醒准入与续跑、会话记录重建、repo.read 候选文件逐个读取、确定性、零认证材料、端口假件与 Protocol 签名一致
 python3 -B -m unittest discover -s agent/tests -p 'test_*.py'        # 13 例：Skill 注册表
 ```
 

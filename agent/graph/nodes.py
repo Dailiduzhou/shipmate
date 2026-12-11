@@ -43,7 +43,17 @@ PHASE_SANDBOX_BUILD = "sandbox_build"
 PHASE_PROPOSAL_SUBMIT = "proposal_submit"
 PHASE_CI_READ = "ci_read"
 
-READ_PATHS = ("/",)            # repo.read 目录列举：服务端会话绑定 student-app 基准树
+# repo.read 的候选文件：Broker 不提供目录列举，请求的每个路径都必须是会话基准树里存在的
+# 普通文件，所以逐个请求并跳过不存在的路径。取值为分析器识别语言栈、框架、构建命令、
+# 容器资产与 ENV 模板所依赖的根目录文件。
+READ_PATHS = (
+    "go.mod", "package.json", "requirements.txt", "pyproject.toml", "Pipfile", "setup.py",
+    "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts",
+    "Cargo.toml", "main.go", "manage.py", "server.js", "app.py",
+    "Dockerfile", ".dockerignore", ".env.example",
+    "compose.yaml", "compose.yml", "compose.dev.yaml",
+    "docker-compose.yml", "docker-compose.yaml",
+)
 BUILD_PRESET = "go-http"       # 固定构建预设（服务端登记，拒绝模型参数覆盖）
 BUILD_TIMEOUT_S = 15 * 60
 
@@ -86,11 +96,16 @@ def _context_text(state: State) -> str:
 
 def node_analyze(state: State, ports, config: BudgetConfig) -> State:
     """fetch_and_analyze：repo.read 内存映射 → 确定性静态分析。"""
-    try:
-        files = ports.broker.repo_read(READ_PATHS)
-    except Exception as exc:
+    files = {}
+    for path in READ_PATHS:
+        # Broker 对「基准树里没有该文件」与读取失败返回同一个错误码，只能逐个请求后跳过。
+        try:
+            files.update(ports.broker.repo_read([path]))
+        except Exception:
+            continue
+    if not files:
         return escalate(state, PLATFORM_UNAVAILABLE,
-                        detail=f"repo.read 失败，Fail-Closed 终止：{exc}")
+                        detail="repo.read 未读到任何候选文件，Fail-Closed 终止")
     try:
         state.analysis = analyze_files(files)
     except Exception as exc:
