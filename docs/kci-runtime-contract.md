@@ -317,5 +317,20 @@ www.baidu.com:80        reachable
 
 把这几个地址（或 110.43.160.0/24）加进 PostgreSQL 的白名单/安全组，平台侧才能读写会话库。
 
-结论：断点恢复要用起来，需要一台**平台内网可达**的 PostgreSQL（平台托管实例或同 VPC 自建），
-当前账号下没有这样的库，因此该项仍记 77。
+### PG 放行后实测（2026-12-11 下午）
+
+把平台出口网段（`110.43.160.0/24`）加进该 PostgreSQL 白名单后，平台 pod 到
+`<pg-host>:53633` 变为 reachable，会话与 checkpoint 都有进展：
+
+```
+会话持久化     CreateSession + RunAgent 成功；同一 session 第二轮答出上一轮记下的数字
+               PostgreSQL 里写入 ksadk_sessions / ksadk_states / ksadk_events
+图状态 checkpoint  运行时接上平台注入的 KSADK_LANGGRAPH_CHECKPOINT_DSN 后，
+               checkpoints / checkpoint_blobs / checkpoint_writes 有数据（thread 维度的状态原文可读）
+平台 ResumeRun     仍未跑通：ListSessionCheckpoints 恒为 0，
+               Code 模板默认不带 checkpointer（我改造加了 PostgresSaver 的版本 RunAgent 返回 500），
+               因此平台拿不到 CheckpointId，ResumeRun 无从触发
+```
+
+据此：**会话恢复（跨 pod）可判 PASS；图状态 checkpoint 的存储可判 PASS（数据在 PG 且可读）；
+平台 ResumeRun 交互仍为 77**，根因是运行框架侧没有产出平台可识别的 checkpoint 记录。
