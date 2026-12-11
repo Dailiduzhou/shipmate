@@ -1,0 +1,41 @@
+# student-agent-runtime.service.tmpl — Agent 运行时 systemd 单元（自托管部署位）
+#
+# 由 scripts/bootstrap.sh 渲染后安装为 /etc/systemd/system/student-agent-runtime.service：
+#   @ENV_FILE@   运行时环境文件（docker --env-file，root 0400）
+#   @IMAGE_FILE@ 镜像引用文件（EnvironmentFile，键 SHIPMATE_AGENT_IMAGE=<image@sha256:…>）
+#   @STATE_DIR@  可写状态目录（会话记录与 Trace，0700 10001:10001）
+#   @SOCKET_DIR@ buildexecd 与 notifier 控制面的 unix 套接字目录
+#   @AGENT_DIR@  运行时输入目录（buildexecd 令牌池、Broker 绑定清单与 CA，只读挂载）
+#   @SECRETS_DIR@ 模型密钥与运行时 API Key（各为 0400 10001:10001，逐文件只读挂载）
+#
+# 容器约束与全仓基线一致：非 root、只读根文件系统、/tmp 为 noexec tmpfs、cap_drop ALL、
+# no-new-privileges、init。--network host 只为监听回环地址与访问本机回环控制面。
+[Unit]
+Description=Shipmate student-agent runtime (self-hosted backend)
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+EnvironmentFile=@IMAGE_FILE@
+ExecStart=/usr/bin/docker run --rm --name student-agent-runtime \
+  --network host \
+  --user 10001:10001 \
+  --read-only \
+  --init \
+  --cap-drop ALL \
+  --security-opt no-new-privileges:true \
+  --tmpfs /tmp:size=64m,mode=1777,noexec,nosuid,nodev \
+  --memory 512m --memory-swap 512m --cpus 1.0 --pids-limit 128 \
+  --log-driver local --log-opt max-size=10m --log-opt max-file=3 \
+  --env-file @ENV_FILE@ \
+  --volume @STATE_DIR@:/state \
+  --volume @SOCKET_DIR@:/sockets \
+  --volume @AGENT_DIR@:/run/agent:ro \
+  --volume @SECRETS_DIR@/agent_runtime_api_key:/run/secrets/agent_runtime_api_key:ro \
+  --volume @SECRETS_DIR@/agent_model_api_key:/run/secrets/agent_model_api_key:ro \
+  ${SHIPMATE_AGENT_IMAGE}
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20

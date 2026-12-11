@@ -1,0 +1,498 @@
+"""常驻运行时进程：承载 ``ResumeEntry`` 与任务入口，并装配全部端口。
+
+同一份代码在两种部署位置运行，后端只由配置决定（docs/dual-backend-plan.md §二）：
+
+    SHIPMATE_MODEL_BACKEND=direct|ksadk     模型接入
+    SHIPMATE_SESSION_STORE=sqlite|postgres  会话记录存储
+    SHIPMATE_AGENT_SERVICES=unix|https      沙箱通道与会话登记通道
+
+任一取值不在枚举内，或所选后端需要的文件与变量缺失，进程拒绝启动并退出 ``2``，不回退到
+另一个后端。进程只监听回环地址；两个入口都以运行时 API Key 鉴权：
+
+    POST /v1/responses   notifier 的唤醒请求 → 读会话记录 → ``GraphRuntime.resume`` → 写回
+    POST /v1/tasks       取一条未用的会话令牌 → ``GraphRuntime.run`` → 写回 → 向 notifier 登记
+
+模型密钥、buildexecd 令牌与 Broker 令牌只存在于本进程内的适配器。
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import logging
+import os
+import re
+import signal
+import socketserver
+import sys
+import threading
+from dataclasses import dataclass
+from urllib.parse import urlsplit
+from pathlib import Path
+from typing import Any, Callable, Mapping
+from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
+
+from agent.adapters.broker_mcp_adapter import BrokerMCPAdapter
+from agent.adapters.broker_tools_adapter import BrokerBuildExecutor, BrokerToolsAdapter
+from agent.adapters.model_adapter import ModelBindingError, ModelClient, model_client_from_env
+from agent.adapters.ports import BuildExecutor, BrokerClient, SandboxProvider
+from agent.adapters.resume_entry import (
+    MAX_BODY_BYTES,
+    ResumeEntry,
+    WakeEntryRejected,
+    authenticate,
+    read_json_body,
+)
+from agent.adapters.session_store import (
+    SessionRecordMissing,
+    SessionStore,
+    SessionStoreError,
+    session_store_from_env,
+)
+from agent.adapters.shell_adapter import ShellAdapter, UnixHTTPConnection, agent_tls_context
+from agent.adapters.trace_adapter import TraceAdapter
+from agent.graph import CI_PENDING, GraphRuntime, Ports, State
+
+AGENT_SERVICE_MODES = ("unix", "https")
+TASKS_PATH = "/v1/tasks"
+_LOG = logging.getLogger("shipmate.agent.runtime")
+
+_ENV_LISTEN = "SHIPMATE_LISTEN"
+_ENV_STATE_DIR = "SHIPMATE_STATE_DIR"
+_ENV_MODE = "SHIPMATE_AGENT_SERVICES"
+_ENV_BUILDEXECD_URL = "SHIPMATE_BUILDEXECD_URL"
+_ENV_NOTIFIER_URL = "SHIPMATE_NOTIFIER_URL"
+_ENV_AGENT_CA = "SHIPMATE_AGENT_CA_FILE"
+_ENV_AGENT_CERT = "SHIPMATE_AGENT_CERT_FILE"
+_ENV_AGENT_KEY = "SHIPMATE_AGENT_KEY_FILE"
+_ENV_BUILDEXECD_SESSIONS = "SHIPMATE_BUILDEXECD_SESSIONS"
+_ENV_BROKER_CA = "SHIPMATE_BROKER_CA_FILE"
+_ENV_BROKER_SESSIONS = "SHIPMATE_BROKER_SESSIONS"
+_ENV_RUNTIME_KEY = "SHIPMATE_RUNTIME_API_KEY_FILE"
+_ENV_MODEL_KEY = "SHIPMATE_MODEL_API_KEY_FILE"
+_ENV_MODEL_API_KEY = "OPENAI_API_KEY"
+
+_LOOPBACK = frozenset({"127.0.0.1", "localhost", "::1"})
+_SHA40 = re.compile(r"[0-9a-f]{40}\Z")
+_SESSION_ID = re.compile(r"[A-Za-z0-9._-]{1,128}\Z")
+_BROKER_TOKEN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
+_BROKER_BINDING_KEYS = frozenset({"origin", "token", "cert_file", "key_file"})
+_LISTEN_RE = re.compile(r"(127\.0\.0\.1|localhost|\[::1\]):([0-9]{1,5})\Z")
+_TASK_KEYS = frozenset({"repo", "base_sha", "expected_head_sha", "title", "repo_id",
+                        "repo_full_name", "ci_workflow_ids"})
+
+
+class RuntimeConfigError(ValueError):
+    """运行时配置不成立（枚举外取值、缺失文件或变量、地址不合法）。"""
+
+
+class SessionPoolExhausted(RuntimeError):
+    """令牌池中没有未用的会话令牌。"""
+
+
+def _required(environ: Mapping[str, str], name: str) -> str:
+    value = environ.get(name, "").strip()
+    if not value:
+        raise RuntimeConfigError(f"{name} is required")
+    return value
+
+
+def _read_key_file(path: Path) -> str:
+    try:
+        key = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        raise RuntimeConfigError(f"cannot read {path}") from None
+    if not key:
+        raise RuntimeConfigError(f"{path} is empty")
+    return key
+
+
+def _load_tokens(path: Path) -> dict[str, str]:
+    try:
+        table = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise RuntimeConfigError(f"cannot read session token file {path}") from None
+    if not isinstance(table, dict) or not table or any(
+            not isinstance(k, str) or not _SESSION_ID.fullmatch(k) or not isinstance(v, str) or not v
+            for k, v in table.items()):
+        raise RuntimeConfigError(f"session token file {path} must map session ids to tokens")
+    return table
+
+
+def _load_broker_sessions(path: Path) -> dict[str, tuple[str, Path, Path, str]]:
+    """读取 ``{session_id: {origin, token, cert_file, key_file}}``。
+
+    Broker 是单会话进程（一个 ``BROKER_SESSION_ID``、一张客户端证书、一把 ``session_token``），
+    所以每个会话各有一条绑定；清单由启动 Broker 实例的调度方预置。
+    """
+    try:
+        table = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise RuntimeConfigError(f"cannot read Broker session file {path}") from None
+    bindings: dict[str, tuple[str, Path, Path, str]] = {}
+    for session_id, entry in table.items() if isinstance(table, dict) else ():
+        origin = urlsplit(entry["origin"]) if isinstance(entry, dict) else None
+        if (not isinstance(session_id, str) or not _SESSION_ID.fullmatch(session_id)
+                or not isinstance(entry, dict) or frozenset(entry) != _BROKER_BINDING_KEYS
+                or origin is None or origin.scheme != "https" or not origin.hostname
+                or origin.path not in ("", "/") or origin.query or origin.fragment
+                or origin.username is not None or origin.password is not None
+                or not isinstance(entry["token"], str) or not _BROKER_TOKEN.fullmatch(entry["token"])
+                or not Path(entry["cert_file"]).is_file() or not Path(entry["key_file"]).is_file()):
+            raise RuntimeConfigError(
+                f"Broker session file {path} has an invalid binding for {session_id!r}")
+        bindings[session_id] = (f"https://{origin.netloc}", Path(entry["cert_file"]),
+                                Path(entry["key_file"]), entry["token"])
+    if not bindings:
+        raise RuntimeConfigError(f"Broker session file {path} is empty")
+    return bindings
+
+
+def _channel(environ: Mapping[str, str], name: str, mode: str, *,
+             allow_loopback_http: bool = False) -> str:
+    """校验通道地址的 scheme 与所选后端一致；返回该地址。"""
+    url = _required(environ, name)
+    scheme = url.partition("://")[0]
+    allowed = {"https"} if mode == "https" else {"unix"}
+    if allow_loopback_http and mode == "unix":
+        allowed = allowed | {"http"}
+    if scheme not in allowed:
+        raise RuntimeConfigError(f"{name} must be {mode}:// when {_ENV_MODE}={mode}")
+    if scheme == "http":
+        host = url[len("http://"):].split("/", 1)[0].rsplit(":", 1)[0].strip("[]")
+        if host not in _LOOPBACK:
+            raise RuntimeConfigError(f"{name} over http must address a loopback host")
+    if scheme == "https":
+        rest = url[len("https://"):]
+        if any(marker in rest for marker in ("/", "?", "#", "@")):
+            raise RuntimeConfigError(f"{name} must be an https origin without a path")
+    return url
+
+
+@dataclass(frozen=True)
+class RuntimeConfig:
+    listen: str
+    state_dir: Path
+    api_key: str
+    mode: str
+    buildexecd_url: str
+    notifier_url: str
+    agent_tls: tuple[Path, Path, Path] | None
+    buildexecd_sessions: dict[str, str]
+    broker_ca: Path
+    broker_sessions: dict[str, tuple[str, Path, Path, str]]
+
+    @classmethod
+    def from_env(cls, environ: Mapping[str, str] | None = None) -> "RuntimeConfig":
+        env = os.environ if environ is None else environ
+        listen = _required(env, _ENV_LISTEN)
+        if not _LISTEN_RE.fullmatch(listen):
+            raise RuntimeConfigError(
+                f"{_ENV_LISTEN} must bind a loopback address (127.0.0.1:<port>)")
+        mode = _required(env, _ENV_MODE)
+        if mode not in AGENT_SERVICE_MODES:
+            raise RuntimeConfigError(
+                f"{_ENV_MODE} must be one of: {', '.join(AGENT_SERVICE_MODES)}")
+        state_dir = Path(_required(env, _ENV_STATE_DIR))
+        try:
+            state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        except OSError:
+            raise RuntimeConfigError(f"cannot use state directory {state_dir}") from None
+        agent_tls = None
+        if mode == "https":
+            agent_tls = tuple(Path(_required(env, name)) for name in
+                              (_ENV_AGENT_CA, _ENV_AGENT_CERT, _ENV_AGENT_KEY))
+            for path in agent_tls:
+                if not path.is_file():
+                    raise RuntimeConfigError(f"missing TLS file {path}")
+        elif any(env.get(name, "").strip() for name in (_ENV_AGENT_CA, _ENV_AGENT_CERT, _ENV_AGENT_KEY)):
+            raise RuntimeConfigError(
+                f"{_ENV_AGENT_CA}, {_ENV_AGENT_CERT} and {_ENV_AGENT_KEY} are only used "
+                f"when {_ENV_MODE}=https")
+        broker_ca = Path(_required(env, _ENV_BROKER_CA))
+        if not broker_ca.is_file():
+            raise RuntimeConfigError(f"missing Broker TLS file {broker_ca}")
+        return cls(
+            listen=listen, state_dir=state_dir, mode=mode,
+            api_key=_read_key_file(Path(_required(env, _ENV_RUNTIME_KEY))),
+            buildexecd_url=_channel(env, _ENV_BUILDEXECD_URL, mode),
+            notifier_url=_channel(env, _ENV_NOTIFIER_URL, mode, allow_loopback_http=True),
+            agent_tls=agent_tls,
+            buildexecd_sessions=_load_tokens(Path(_required(env, _ENV_BUILDEXECD_SESSIONS))),
+            broker_ca=broker_ca,
+            broker_sessions=_load_broker_sessions(Path(_required(env, _ENV_BROKER_SESSIONS))),
+        )
+
+
+def model_environ(environ: Mapping[str, str] | None = None) -> Mapping[str, str]:
+    """模型绑定读取的环境：``SHIPMATE_MODEL_API_KEY_FILE`` 给出时，其内容即 ``OPENAI_API_KEY``。"""
+    env = dict(os.environ if environ is None else environ)
+    key_file = env.get(_ENV_MODEL_KEY, "").strip()
+    if key_file:
+        env[_ENV_MODEL_API_KEY] = _read_key_file(Path(key_file))
+    return env
+
+
+def post_json(url: str, path: str, payload: Mapping[str, Any], *,
+              tls: tuple[Path, Path, Path] | None = None, timeout_s: float = 10.0) -> tuple[int, Any]:
+    """向会话登记通道提交一个 JSON 对象；返回 (状态码, 响应体)。"""
+    body = json.dumps(payload).encode("utf-8")
+    headers = {"Content-Type": "application/json", "Accept": "application/json",
+               "Content-Length": str(len(body)), "Cache-Control": "no-store"}
+    scheme, _, rest = url.partition("://")
+    if scheme == "unix":
+        conn: http.client.HTTPConnection = UnixHTTPConnection(rest, timeout_s)
+    elif scheme == "http":
+        host, _, port = rest.rpartition(":")
+        conn = http.client.HTTPConnection(host.strip("[]"), int(port), timeout=timeout_s)
+    else:
+        ca, cert, key = tls
+        conn = http.client.HTTPSConnection(rest, 443, context=agent_tls_context(ca, cert, key),
+                                           timeout=timeout_s)
+    try:
+        conn.request("POST", path, body=body, headers=headers)
+        reply = conn.getresponse()
+        raw = reply.read(1 << 20)
+    finally:
+        conn.close()
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        parsed = None
+    return reply.status, parsed
+
+
+SandboxFactory = Callable[[str, str], SandboxProvider]
+RepoFactory = Callable[[str], tuple[BrokerClient, BuildExecutor]]
+
+
+class RuntimeHost:
+    """WSGI 应用：``/v1/responses`` 续跑已有会话，``/v1/tasks`` 以未用令牌启动新会话。"""
+
+    def __init__(self, config: RuntimeConfig, store: SessionStore, model: ModelClient, *,
+                 sandbox_for: SandboxFactory | None = None,
+                 repo_for: RepoFactory | None = None):
+        self.config = config
+        self._store = store
+        self._model = model
+        self._sandbox_for = sandbox_for or self._default_sandbox
+        self._repo_for = repo_for or self._default_repo
+        self._claim = threading.Lock()
+        self._inflight: set[str] = set()
+        self._resume_entry = ResumeEntry(self._resume, token=config.api_key)
+
+    # ---- 端口装配
+    def _default_sandbox(self, session_id: str, token: str) -> SandboxProvider:
+        ca, cert, key = self.config.agent_tls or (None, None, None)
+        return ShellAdapter.from_url(self.config.buildexecd_url, token, session_id,
+                                     ca_file=ca, cert_file=cert, key_file=key)
+
+    def _default_repo(self, session_id: str) -> tuple[BrokerClient, BuildExecutor]:
+        binding = self.config.broker_sessions.get(session_id)
+        if binding is None:
+            raise RuntimeConfigError(f"no Broker binding for session {session_id}")
+        origin, cert, key, token = binding
+        mcp = BrokerMCPAdapter(origin, self.config.broker_ca, cert, key, token)
+        broker = BrokerToolsAdapter(mcp, session_id=session_id)
+        return broker, BrokerBuildExecutor(broker)
+
+    def _ports(self, session_id: str, token: str) -> tuple[Ports, TraceAdapter]:
+        broker, builder = self._repo_for(session_id)
+        trace = TraceAdapter(self.config.state_dir / "traces" / f"{session_id}.jsonl")
+        return Ports(model=self._model, sandbox=self._sandbox_for(session_id, token),
+                     builder=builder, broker=broker, trace=trace), trace
+
+    # ---- 会话推进
+    def _drive(self, state: State, token: str, wake: Mapping[str, Any] | None) -> State:
+        ports, trace = self._ports(state.session_id, token)
+        runtime = GraphRuntime(ports)
+        try:
+            state = runtime.resume(state, wake) if wake is not None else runtime.run(state)
+            self._store.save(state.session_id, state.to_record())
+        finally:
+            try:
+                ports.sandbox.destroy()
+            finally:
+                trace.close()
+        self._sync_notifier(state)
+        return state
+
+    def _sync_notifier(self, state: State) -> None:
+        """挂起会话向 notifier 登记当前 PR 与 head；终局会话关闭登记。
+
+        登记发生在会话记录写回之后：登记失败只记日志，不改写已落盘的状态。
+        """
+        if "notifier_registration" not in state.context:
+            return
+        try:
+            if state.termination == CI_PENDING and state.proposal is not None:
+                registration = state.context["notifier_registration"]
+                status, body = post_json(self.config.notifier_url, "/v1/sessions", {
+                    "session_id": state.session_id, "repo_id": registration["repo_id"],
+                    "repo_full_name": registration["repo_full_name"],
+                    "pr_number": state.proposal.pr_number, "head_sha": state.proposal.head_sha,
+                    "ci_workflow_ids": registration["ci_workflow_ids"]})
+                failed = status != 200
+            elif state.termination != CI_PENDING:
+                status, body = post_json(self.config.notifier_url, "/v1/sessions/close",
+                                         {"session_id": state.session_id})
+                failed = status not in (200, 404)
+            else:
+                return
+        except (OSError, http.client.HTTPException) as exc:
+            _LOG.error("notifier control plane unreachable: %s", type(exc).__name__)
+            return
+        if failed:
+            _LOG.error("notifier session sync rejected: HTTP %s %s", status,
+                       body.get("error") if isinstance(body, dict) else "")
+
+    def _resume(self, session_id: str, wake: Mapping[str, Any]) -> State:
+        try:
+            record = self._store.load(session_id)
+        except SessionRecordMissing:
+            raise WakeEntryRejected(404, "unknown_session") from None
+        token = self.config.buildexecd_sessions.get(session_id)
+        if token is None:
+            raise WakeEntryRejected(404, "unknown_session")
+        return self._drive(State.from_record(record), token, wake)
+
+    def _claim_session(self) -> tuple[str, str]:
+        with self._claim:
+            for session_id in sorted(self.config.buildexecd_sessions):
+                if session_id in self._inflight or self._store.exists(session_id):
+                    continue
+                self._inflight.add(session_id)
+                return session_id, self.config.buildexecd_sessions[session_id]
+        raise SessionPoolExhausted()
+
+    def _task(self, body: Any) -> tuple[int, dict[str, Any]]:
+        problem = task_request_problem(body)
+        if problem:
+            raise WakeEntryRejected(400, problem)
+        try:
+            session_id, token = self._claim_session()
+        except SessionPoolExhausted:
+            return 503, {"error": "ERR_SESSION_POOL_EXHAUSTED"}
+        state = State(session_id=session_id, repo=body["repo"], base_sha=body["base_sha"],
+                      expected_head_sha=body["expected_head_sha"], title=body["title"],
+                      context={"notifier_registration": {
+                          "repo_id": body["repo_id"], "repo_full_name": body["repo_full_name"],
+                          "ci_workflow_ids": list(body["ci_workflow_ids"])}})
+        threading.Thread(target=self._run_task, args=(state, token),
+                         name=f"agent-task-{session_id}", daemon=True).start()
+        return 202, {"session_id": session_id, "status": "accepted"}
+
+    def _run_task(self, state: State, token: str) -> None:
+        try:
+            self._drive(state, token, None)
+        except Exception as exc:
+            _LOG.error("task %s failed: %s", state.session_id, type(exc).__name__)
+        finally:
+            with self._claim:
+                self._inflight.discard(state.session_id)
+
+    # ---- HTTP 入口
+    def __call__(self, environ, start_response):
+        path = environ.get("PATH_INFO", "")
+        try:
+            if path == self._resume_entry.path:
+                return self._resume_entry(environ, start_response)
+            if path == TASKS_PATH:
+                status, payload = self._handle_task(environ)
+            else:
+                raise WakeEntryRejected(404, "unexpected_path")
+        except WakeEntryRejected as rejected:
+            status, payload = rejected.status, {"error": rejected.problem}
+        except Exception as exc:
+            _LOG.error("runtime host failed: %s", type(exc).__name__)
+            status, payload = 500, {"error": "internal_error"}
+        return _respond(start_response, status, payload)
+
+    def _handle_task(self, environ) -> tuple[int, dict[str, Any]]:
+        if environ.get("REQUEST_METHOD") != "POST":
+            raise WakeEntryRejected(405, "method_not_allowed")
+        authenticate(environ.get("HTTP_AUTHORIZATION"), self.config.api_key)
+        return self._task(read_json_body(environ, MAX_BODY_BYTES))
+
+    def close(self) -> None:
+        self._model.close()
+
+    def serve(self) -> None:
+        """阻塞服务直至 ``SIGTERM`` / ``SIGINT``；只监听配置里的回环地址。"""
+        host, _, port = self.config.listen.rpartition(":")
+        server = make_server(host.strip("[]"), int(port), self,
+                             server_class=_ThreadingWSGIServer, handler_class=_Handler)
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(signum, lambda *_: threading.Thread(
+                target=server.shutdown, daemon=True).start())
+        _LOG.info("agent runtime listening on %s", self.config.listen)
+        try:
+            server.serve_forever(poll_interval=0.5)
+        finally:
+            server.server_close()
+            self.close()
+
+
+def task_request_problem(body: Any) -> str:
+    """返回任务请求体为何不符合契约；恰为其形状时返回空串。"""
+    if not isinstance(body, dict):
+        return "body is not a JSON object"
+    if frozenset(body) != _TASK_KEYS:
+        return "unexpected top-level keys"
+    for name in ("repo", "title", "repo_full_name"):
+        if not isinstance(body[name], str) or not body[name]:
+            return f"{name} must be a non-empty string"
+    for name in ("base_sha", "expected_head_sha"):
+        if not isinstance(body[name], str) or not _SHA40.fullmatch(body[name]):
+            return f"{name} must be 40 hex chars"
+    if not isinstance(body["repo_id"], int) or isinstance(body["repo_id"], bool) or body["repo_id"] <= 0:
+        return "repo_id must be a positive integer"
+    ids = body["ci_workflow_ids"]
+    if (not isinstance(ids, list) or not ids
+            or any(not isinstance(i, int) or isinstance(i, bool) or i <= 0 for i in ids)
+            or len(set(ids)) != len(ids)):
+        return "ci_workflow_ids must be distinct positive integers"
+    return ""
+
+
+def _respond(start_response, status: int, payload: dict[str, Any]) -> list[bytes]:
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    reason = http.client.responses.get(status, "")
+    start_response(f"{status} {reason}".rstrip(), [
+        ("Content-Type", "application/json"),
+        ("Content-Length", str(len(body))),
+        ("Cache-Control", "no-store"),
+    ])
+    return [body]
+
+
+class _ThreadingWSGIServer(socketserver.ThreadingMixIn, WSGIServer):
+    daemon_threads = True
+
+
+class _Handler(WSGIRequestHandler):
+    """WSGI 请求处理：不记访问日志，不对客户端地址做反向解析。"""
+
+    def address_string(self) -> str:
+        return self.client_address[0]
+
+    def log_message(self, *args: Any) -> None:
+        pass
+
+
+def main() -> int:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
+    try:
+        config = RuntimeConfig.from_env()
+        store = session_store_from_env()
+        model = model_client_from_env(environ=model_environ())
+        host = RuntimeHost(config, store, model)
+    except (RuntimeConfigError, SessionStoreError, ModelBindingError) as exc:
+        print(f"student-agent-runtime: {exc}", file=sys.stderr)
+        return 2
+    host.serve()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

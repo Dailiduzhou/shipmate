@@ -40,6 +40,7 @@
 | `ERR_WAKE_DELIVERY_FAILED` | Notifier | `5`（CLI） | `P2_WARN` 必达 | [`ERR_WAKE_DELIVERY_FAILED.md`](./ERR_WAKE_DELIVERY_FAILED.md) |
 | `ERR_SESSION_CLOSED` | Notifier | — | `P2_WARN` | [`ERR_SESSION_CLOSED.md`](./ERR_SESSION_CLOSED.md) |
 | `ERR_SESSION_HEAD_REWIND` | Notifier | — | `P2_WARN` | [`ERR_SESSION_HEAD_REWIND.md`](./ERR_SESSION_HEAD_REWIND.md) |
+| `ERR_SESSION_POOL_EXHAUSTED` | Agent 运行时 | — | `P2_WARN` | [`ERR_SESSION_POOL_EXHAUSTED.md`](./ERR_SESSION_POOL_EXHAUSTED.md) |
 | `INITIAL_DEPLOY_FAILED` | Deployer | `5` | `P1_HIGH` 必达 | [`INITIAL_DEPLOY_FAILED.md`](./INITIAL_DEPLOY_FAILED.md) |
 | `ManualRequired` | Deployer | `6` | `P0_CRITICAL` 必达 | [`ManualRequired.md`](./ManualRequired.md) |
 | `PRE_CUTOVER_BLOCKED` | Notifier | — | `P1_HIGH` 必达 | [`PRE_CUTOVER_BLOCKED.md`](./PRE_CUTOVER_BLOCKED.md) |

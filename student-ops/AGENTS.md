@@ -117,7 +117,16 @@ networks:
     name: student-app-db
 ```
 
-### 3. `templates/Caddyfile.tmpl` 与秘密目录权限
+### 3. Agent 运行时模板
+
+| 模板 | 消费方 | 说明 |
+| --- | --- | --- |
+| `templates/student-agent-runtime.service.tmpl` | `scripts/bootstrap.sh` 渲染后安装为 `/etc/systemd/system/student-agent-runtime.service` | 以容器运行 Agent 运行时镜像：`--user 10001:10001`、`--read-only`、`/tmp` 为 `noexec,nosuid,nodev` tmpfs、`cap_drop: [ALL]`、`no-new-privileges`、`init`、`--network host`（只监听回环地址）；镜像引用取自 `/etc/student-app/agent-runtime-image` 的 `SHIPMATE_AGENT_IMAGE` |
+| `templates/agent-runtime.env.tmpl` | bootstrap 首次安装为 `/etc/student-app/agent-runtime.env`（`0400 root:root`），经 `docker --env-file` 注入 | 自托管取值：`SHIPMATE_MODEL_BACKEND=direct`、`SHIPMATE_SESSION_STORE=sqlite`、`SHIPMATE_AGENT_SERVICES=unix`；模型端点由管理员填写 |
+| `templates/agent-services.caddy` | 云托管部署位：管理员替换 `__AGENT_SERVICES_HOST__` 与 `__SOCKET_DIR__` 后安装为 `/etc/caddy/agent-services.caddy` 并 `import` 进 `/etc/caddy/Caddyfile` | 宿主 Agent 服务入口：TLS 1.3 + 客户端证书校验（`client-ca.pem`），`/v1/sandboxes*` 转到 buildexecd、`/v1/sessions*` 转到 notifier 控制面的 unix 套接字 |
+- 运行时所需文件：`/etc/student-app/agent-runtime/{bx-sessions.json,broker-ca.pem,broker-sessions.json}`、`/etc/student-app/secrets/{agent_runtime_api_key,agent_model_api_key}`（各 `0400 10001:10001`）与状态目录 `/var/lib/student-agent-runtime`（`0700 10001:10001`），由 `bootstrap.sh` 产出占位或由管理员预置。
+
+### 4. `templates/Caddyfile.tmpl` 与秘密目录权限
 - **内部探针硬封禁**：生成的 `Caddyfile` 在 `reverse_proxy 127.0.0.1:${ACTIVE_PORT}` 之前必须包含 `@internal path /internal /internal/*` 与 `respond @internal 403`，阻断公网访问经 Docker 网桥触发 `/internal/smoke`；同时支持宿主 `/etc/student-app/profile.conf` 中的 `tls_mode`（`http|internal|auto`）与 `cors_mode`（`open|allowlist`）档位。
 - **非 root 秘密挂载约定**：宿主机 `/etc/student-app/secrets` 目录固定为 `0700 root:root`，其内 `db_app_password` 与 `db_migrator_password` 为 `0400 10001:10001`、`db_backup_password` 为 `0400 root:root`。
 

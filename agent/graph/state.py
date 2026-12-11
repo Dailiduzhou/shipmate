@@ -56,6 +56,20 @@ class BudgetConfig:
                 raise ValueError(f"{name} must be a positive integer, got {value!r}")
 
 
+# to_record 的固定键集：from_record 缺键或出现未知键即拒绝。
+RECORD_SCALARS = (
+    "phase", "termination", "done", "session_id", "repo", "base_sha", "expected_head_sha",
+    "snapshot_id", "rounds_used", "builds_used", "tokens_used", "elapsed_s",
+    "trace_emitted", "escalation_detail", "human_todo_md",
+)
+RECORD_LISTS = ("visited_phases", "build_results", "ci_results", "protected_paths", "wakes")
+RECORD_KEYS = frozenset(RECORD_SCALARS + RECORD_LISTS + ("proposal", "context", "trace"))
+
+
+class StateRecordError(ValueError):
+    """会话记录不符合 to_record 的固定形状；状态不被部分重建。"""
+
+
 @dataclass
 class State:
     """编排 Checkpoint 状态：节点相位 + 只读预算账本 + 脱敏上下文/Trace。"""
@@ -116,6 +130,12 @@ class State:
             }
         return {
             "phase": self.phase,
+            "session_id": self.session_id,
+            "repo": self.repo,
+            "base_sha": self.base_sha,
+            "expected_head_sha": self.expected_head_sha,
+            "snapshot_id": self.snapshot_id,
+            "trace_emitted": self.trace_emitted,
             "termination": self.termination,
             "done": self.done,
             "rounds_used": self.rounds_used,
@@ -134,10 +154,54 @@ class State:
             "human_todo_md": self.human_todo_md,
         }
 
+    @classmethod
+    def from_record(cls, record: object) -> "State":
+        """由 ``to_record`` 的记录重建 State；缺键、未知键或类型不符即抛错。"""
+        if not isinstance(record, dict):
+            raise StateRecordError("session record is not a JSON object")
+        keys = frozenset(record)
+        missing, unknown = sorted(RECORD_KEYS - keys), sorted(keys - RECORD_KEYS)
+        if missing or unknown:
+            raise StateRecordError(
+                f"session record keys mismatch (missing={missing}, unknown={unknown})")
+        values = {name: record[name] for name in RECORD_SCALARS}
+        types = {
+            "phase": str, "session_id": str, "repo": str, "base_sha": str,
+            "expected_head_sha": str, "snapshot_id": str, "trace_emitted": int,
+            "rounds_used": int, "builds_used": int, "tokens_used": int, "elapsed_s": float,
+            "done": bool,
+        }
+        nullable = {"termination": str, "escalation_detail": str, "human_todo_md": str}
+        for name, kind in types.items():
+            value = values[name]
+            if not isinstance(value, kind) or (kind is int and isinstance(value, bool)):
+                raise StateRecordError(f"session record field {name} has the wrong type")
+        for name, kind in nullable.items():
+            if values[name] is not None and not isinstance(values[name], kind):
+                raise StateRecordError(f"session record field {name} has the wrong type")
+        for name in RECORD_LISTS:
+            if not isinstance(record[name], list):
+                raise StateRecordError(f"session record field {name} has the wrong type")
+        if not isinstance(record["context"], dict) or not isinstance(record["trace"], list):
+            raise StateRecordError("session record field context/trace has the wrong type")
+        proposal = record["proposal"]
+        if proposal is not None:
+            if (not isinstance(proposal, dict)
+                    or frozenset(proposal) != {"pr_number", "head_sha"}
+                    or not isinstance(proposal["pr_number"], int)
+                    or isinstance(proposal["pr_number"], bool)
+                    or not isinstance(proposal["head_sha"], str)):
+                raise StateRecordError("session record field proposal has the wrong shape")
+            proposal = ProposalSubmitResult(pr_number=proposal["pr_number"],
+                                            head_sha=proposal["head_sha"], summary="")
+        return cls(proposal=proposal, context=dict(record["context"]),
+                   trace=list(record["trace"]), **values,
+                   **{name: list(record[name]) for name in RECORD_LISTS})
+
 
 __all__ = [
     "SUCCESS", "BUDGET_EXHAUSTED", "PROTECTED_PATH", "PLATFORM_UNAVAILABLE",
     "WORKFLOW_PERMISSION", "ANALYSIS_FAILED", "PROPOSAL_ABORTED", "TOOL_VIOLATION",
     "CI_PENDING", "CI_INVALID", "TERMINATION_REASONS", "PROTECTED_PREFIXES",
-    "BudgetConfig", "State",
+    "RECORD_KEYS", "BudgetConfig", "State", "StateRecordError",
 ]

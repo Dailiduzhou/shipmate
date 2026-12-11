@@ -23,7 +23,7 @@
    - SDK 实测事实（2026-12-06）：PyPI 包名 `ksadk`，当前版本 `0.8.9`，`Apache-2.0`，开源仓库 [kingsoftcloud/ksadk-python](https://github.com/kingsoftcloud/ksadk-python)，`Requires-Python >= 3.12`（Python 3.15 下依赖解析失败，绑定层运行环境取 3.12–3.14）。模型绑定只依赖其公开边界 `ksadk.model_gateway`。
    - AgentEngine 公网入口鉴权为 `Authorization: Bearer <运行时 API Key>`（`ak-…` / `sk-…`），与 `cmd/notifier` 的 `WakeClient` 携带方式一致。
    - **唤醒线格式在运行入口转换（已定，notifier 不动）**：平台文档 §6.2 的通用 interrupt 恢复是 `POST /v1/responses` 且 `input: [{"type": "ksadk_resume", "interrupt_id": …, "value": …}]`；实测 `ksadk 0.8.9` 的该接口 `input` 必填、未知顶层字段被忽略，运行时也不提供项目级 HTTP 路由钩子，所以 `cmd/notifier` 的 `WakeRequest` 无法被原生端点接受。由 `adapters/resume_entry.py` 的 `ResumeEntry` 在入口把两种词法归一成 `ksadk_resume` 项，再取其 `value` 交给 `GraphRuntime.resume`。
-   - 入口在真实部署里由哪个进程承载（自定义容器或在原生运行时之前），待真实环境验证。
+   - 入口由 `adapters/runtime_host.py` 的常驻进程承载：自托管以 `student-agent-runtime.service` 运行运行时镜像，云托管为 AgentEngine Container 部署，两者同一镜像、同一编排代码。后端由三个变量选择：`SHIPMATE_MODEL_BACKEND=direct|ksadk`、`SHIPMATE_SESSION_STORE=sqlite|postgres`、`SHIPMATE_AGENT_SERVICES=unix|https`；取值不在枚举内或所选后端需要的文件与变量缺失，进程拒绝启动并退出 `2`，不回退到另一个后端。进程只监听回环地址。
    - KCI 模板固化前必须清空临时工作区、令牌与日志残留。
 
 ---
@@ -54,19 +54,24 @@
 
 - **`adapters/shell_adapter.py`（`ShellAdapter` → `SandboxProvider`）**：只经 unix 域套接字调用 `cmd/buildexecd` 的 `/v1/sandboxes*`（含 `file` 路由），令牌是受信调度器预置在 `-sessions` 文件里本会话的 Bearer（`from_sessions_file` 取用）。实例按需创建，`destroy` 后再次操作会创建全新实例供被唤醒的会话续跑；`create` 返回的 `session_id` 与绑定不一致时立即销毁误建实例。命令只以固定 argv 下发，`list_files` 走固定 `find` argv；路径校验镜像 `sandbox.ValidateRelPath`，越界与超限内容在发请求之前以 `ToolSchemaError` / `SandboxFileTooLarge` 拒绝；守护端拒绝一律抛 `SandboxRejected`（带 `status` / `code`），`read_file` 仅对 `404` 返回 `None`，跨会话 `403` 抛错。
 - **`adapters/model_adapter.py`（`KsadkModelAdapter` → `ModelClient`）**：绑定 `ksadk.model_gateway`（`ModelGatewayClient` / `ResolvedModel` / `NetworkPolicy` / `CredentialResolver`）。`from_env` 只在此时导入 `ksadk`，按官方 `.env` 契约读取 `OPENAI_API_KEY` / `OPENAI_BASE_URL` / `OPENAI_MODEL_NAME` 与可选 `KSADK_MODEL_WIRE_API`，任一缺失即拒绝；API Key 只写入网关的会话级凭据表，不写进程环境。一回合恰好一个工具调用或最终文本，多调用与非法 JSON 参数抛 `ModelProtocolError`；发往模型的上下文在出口再打码一次凭据形态与已登记 Canary；网关失败只报稳定错误码（`ModelGatewayUnavailable`），不带上游响应正文。
+- **`adapters/model_adapter.py`（`DirectModelAdapter` → `ModelClient`）**：标准库 HTTP 直连 OpenAI 兼容端点（`chat` | `responses` 线协议），与 `KsadkModelAdapter` 同一单回合契约与出口脱敏；API Key 只出现在 `Authorization` 头，明文 `http` 只允许回环主机，重定向一律不跟随。`model_client_from_env()` 按 `SHIPMATE_MODEL_BACKEND` 返回两种适配器之一。
+- **`adapters/session_store.py`（`SessionStore`）**：按 `session_id` 读写 `State.to_record()` 的记录。`sqlite` 写状态目录下的 `agent_sessions.sqlite3`（`0600`）；`postgres` 经标准库实现的 PostgreSQL v3 线协议（TLS、MD5 / SCRAM-SHA-256、扩展查询）读写 `agent_sessions` 表，表结构见 `session_schema.sql`，DSN 必须显式给出 `sslmode`（`disable` | `verify-ca` | `verify-full`）。存储不可读写或记录损坏均抛错。
+- **`adapters/shell_adapter.py`（`ShellAdapter.from_url()`）**：`unix://<socket>` 走 buildexecd 的 unix 域套接字，`https://<host>` 以 mTLS（TLS 1.3）连接宿主 Agent 服务入口，路由与请求形状相同；其他 scheme 一律拒绝。
+- **`adapters/broker_tools_adapter.py`（`BrokerToolsAdapter` → `BrokerClient`，`BrokerBuildExecutor` → `BuildExecutor`）**：经 `BrokerMCPAdapter` 的 mTLS MCP 通道调用四动作；`sandbox.build` 由 Broker 转交 buildexecd 并结算预算。Broker 是单会话进程，运行时按 `SHIPMATE_BROKER_SESSIONS` 清单为每个会话取 `{origin, token, cert_file, key_file}`。Broker 拒绝以 `BrokerActionError(status, code)` 上抛，`ERR_POLICY_PROTECTED_PATH` 转为 `PolicyProtectedPath`。
+- **`adapters/runtime_host.py`（`RuntimeHost`，常驻进程）**：`POST /v1/responses` 交给 `ResumeEntry`，绑定实现为「读会话记录 → `State.from_record` → `GraphRuntime.resume` → 写回」；`POST /v1/tasks` 取一条未用的会话令牌后在后台线程调用 `GraphRuntime.run`，令牌池耗尽返回 `503` `ERR_SESSION_POOL_EXHAUSTED`。会话在 `ci_pending` 挂起时向 notifier 的 `POST /v1/sessions` 登记当前 PR 与 `head_sha`，终局后 `POST /v1/sessions/close`。会话存储不可读写或记录损坏时入口返回 `500`。
 - **`adapters/trace_adapter.py`（`TraceAdapter` → `TraceSink`）**：事件经 Canary 感知的 `Redactor` 打码后以规范 JSON 追加写入 Trace 文件并 `fsync`，文件 `0600`，不含时间戳与随机标识（同输入逐字节一致），写盘失败即抛错。
 - **`adapters/resume_entry.py`（`ResumeEntry`，运行入口）**：WSGI 应用（仅标准库），`POST /v1/responses` 收恢复请求。notifier 词法的 `WakeRequest` 经 `ksadk_resume_item` 转成平台的 `ksadk_resume` 项，平台词法的 `input: [{"type": "ksadk_resume", …, "value": …}]` 取同一项，两种入站词法在此汇合；再经 `wake_from_resume`（图中断点拿到恢复值时用的同一个函数）校验后交给绑定层提供的 `resume(session_id, wake)`。入口是入站信任边界：运行时 API Key 必填并以 `Authorization: Bearer` 校验（`401`）、请求体 ≤ 1 MiB（`413`）、契约不符 `400`、语义拒绝（旧 head、非挂起会话等）`409`、同会话请求串行；重复 `delivery_id` 幂等返回 `200`，避免对端重试到死信。响应按平台 `/v1/responses` 形态：续跑后再次挂起是 `incomplete`，其余终态是 `completed`。
 - **`GraphRuntime.resume(state, wake)`**：仅 `ci_pending` 挂起的会话可被唤醒。准入按序校验：`session_id` 相同、`resume == "ksadk_resume"`、`branch == "ci_self_heal"`（CI 事件只能触发该分支，永不映射为人工审批）、`reason == "ci_failure"`、`delivery_id` 未在唤醒账本 `State.wakes` 中出现、`event.head_sha` / `pr_number` 等于会话最新一次提交；任一不符抛 `WakeRejected(reason)` 且状态不变。准入后从 `ci_read` 续跑，挂起等待期不计入墙钟预算，TraceSink 只补推新事件（`State.trace_emitted`）。
 - **`sanitize.register_canaries(*samples)`**：登记 Canary 样本，对模型上下文、Trace 与 human-todo 同时生效；绑定层装配时与 `TraceAdapter(canary_samples=…)` 一并调用。
 - 预算账本每节点执行前后各校验一次（`GraphRuntime._budget_reason`）：墙钟 / Token / 自修轮数 / 构建次数任一超限即 Fail-Closed 终止；
 - 失败终态统一走 `_finalize`：销毁沙箱、渲染 `human-todo.md`、把每个脱敏事件推送 `TraceSink`（与 `State.trace` 逐条一致）；
-- `State.to_record()` 是持久化 Checkpoint 载荷，**不含 diff 正文与认证材料**（diff 只写入沙箱 `proposal.diff`）。
+- `State.to_record()` 是持久化 Checkpoint 载荷，**不含 diff 正文与认证材料**（diff 只写入沙箱 `proposal.diff`）；`State.from_record()` 由同一记录重建状态，记录的键集固定为 `RECORD_KEYS`，缺键或未知键即报错。
 
 离线测试（随 `make self-check`）：
 
 ```bash
-python3 -B -m unittest discover -s agent/adapters -p 'test_*.py'   # 67 例：绑定契约、越界拒绝、零令牌泄露、运行入口词法转换、静态门禁
-python3 -B -m unittest discover -s agent/graph -p 'test_*.py'       # 26 例：正常推进、四类预算耗尽、受保护路径、Workflow 权限止损、唤醒准入与续跑、确定性、零认证材料、端口假件与 Protocol 签名一致
+python3 -B -m unittest discover -s agent/adapters -p 'test_*.py'   # 111 例：绑定契约、两种模型后端、两种会话存储、两种沙箱通道、Broker 四动作映射、运行入口与常驻进程、静态门禁
+python3 -B -m unittest discover -s agent/graph -p 'test_*.py'       # 29 例：正常推进、四类预算耗尽、受保护路径、Workflow 权限止损、唤醒准入与续跑、会话记录重建、确定性、零认证材料、端口假件与 Protocol 签名一致
 python3 -B -m unittest discover -s agent/tests -p 'test_*.py'        # 13 例：Skill 注册表
 ```
 

@@ -1,0 +1,354 @@
+"""agent.adapters.runtime_host 单元测试：任务入口、跨进程续跑、幂等唤醒与配置门禁。
+
+入口经标准库 WSGI 服务器跑在回环端口上，由真实 HTTP 客户端驱动；会话记录落在真实的
+sqlite 文件上，「进程重启」用同一状态目录上的新 ``RuntimeHost`` 表示。沙箱与仓库四动作用
+确定性假件，notifier 控制面是 unix 套接字上的脚本化应答器。
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import sqlite3
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from agent.adapters.resume_entry import DEFAULT_PATH
+from agent.adapters.runtime_host import RuntimeConfig, RuntimeConfigError, RuntimeHost, main
+from agent.adapters.session_store import SQLITE_FILENAME, SqliteSessionStore
+from agent.adapters.tests.test_shell_adapter import _ScriptedDaemon
+from agent.adapters.tests.test_resume_entry import _Host
+from agent.adapters.ports import BuildOutcome, CiStatus
+from agent.graph.tests.test_graph import BASE_SHA, HEAD_SHA, FakeBuilder, FakeModel, FakeSandbox, shell_turn
+from agent.graph.tests.test_resume import (
+    FAILURE,
+    NEW_HEAD_SHA as PR_HEAD_SHA,
+    PENDING,
+    SECOND_HEAD_SHA,
+    SUCCESS_CI,
+    ScriptedBroker,
+)
+
+API_KEY = "ak-" + "k" * 40
+BEARER = "Bearer " + API_KEY
+TOKEN = "buildexecd-token-{:016d}"
+TASK = {
+    "repo": "student-app", "base_sha": BASE_SHA, "expected_head_sha": HEAD_SHA,
+    "title": "containerize demo", "repo_id": 42, "repo_full_name": "org/app",
+    "ci_workflow_ids": [7],
+}
+
+
+def wake(delivery_id="d-1", head_sha=PR_HEAD_SHA, session_id="sess-1"):
+    return {"session_id": session_id, "resume": "ksadk_resume", "branch": "ci_self_heal",
+            "reason": "ci_failure",
+            "event": {"delivery_id": delivery_id, "run_id": 511, "workflow_id": 7,
+                      "workflow_path": ".github/workflows/ci.yaml", "head_sha": head_sha,
+                      "pr_number": 7, "repo_id": 42, "repo_full_name": "org/app",
+                      "conclusion": "failure"}}
+
+
+class Bindings:
+    """一次进程生命周期内的端口假件：模型、沙箱与按脚本应答的 Broker。"""
+
+    def __init__(self, *ci_statuses, heads=(PR_HEAD_SHA,), turns=4):
+        self.broker = ScriptedBroker(list(heads))
+        self.broker.script(*ci_statuses)
+        self.builder = FakeBuilder([BuildOutcome(ok=True, summary="build ok") for _ in range(8)])
+        self.sandbox = FakeSandbox()
+        self.model = FakeModel([shell_turn(usage=100) for _ in range(turns)])
+
+    def repo_for(self, session_id):
+        return self.broker, self.builder
+
+    def sandbox_for(self, session_id, token):
+        self.tokens = getattr(self, "tokens", []) + [token]
+        return self.sandbox
+
+
+class RuntimeHostTest(unittest.TestCase):
+    def setUp(self):
+        self.work = tempfile.TemporaryDirectory()
+        self.addCleanup(self.work.cleanup)
+        self.state_dir = Path(self.work.name)
+        self.notifier = _ScriptedDaemon()
+        self.addCleanup(self.notifier.close)
+        self.notifier.reply_json(("POST", "/v1/sessions"), 200, {"status": "registered"})
+        self.notifier.reply_json(("POST", "/v1/sessions/close"), 200, {"status": "closed"})
+        self.server = _Host(None)
+        self.addCleanup(self.server.close)
+
+    def host(self, bindings: Bindings, *, sessions=("sess-1", "sess-2")) -> RuntimeHost:
+        config = RuntimeConfig(
+            listen="127.0.0.1:0", state_dir=self.state_dir, api_key=API_KEY, mode="unix",
+            buildexecd_url="unix:///run/shipmate/buildexecd.sock",
+            notifier_url=f"unix://{self.notifier.socket_path}", agent_tls=None,
+            buildexecd_sessions={name: TOKEN.format(i) for i, name in enumerate(sessions)},
+            broker_ca=Path("ca.pem"),
+            broker_sessions={name: ("https://broker.example.invalid", Path("cert.pem"),
+                                    Path("key.pem"), "b" * 43) for name in sessions})
+        host = RuntimeHost(config, SqliteSessionStore(self.state_dir / SQLITE_FILENAME),
+                           bindings.model, sandbox_for=bindings.sandbox_for,
+                           repo_for=bindings.repo_for)
+        self.server._server.set_app(host)
+        return host
+
+    def store(self) -> SqliteSessionStore:
+        return SqliteSessionStore(self.state_dir / SQLITE_FILENAME)
+
+    def wait_for(self, predicate, timeout_s=5.0):
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            time.sleep(0.02)
+        self.fail("background task did not reach the expected state")
+
+    def post(self, body, path="/v1/tasks", bearer=BEARER, method="POST"):
+        return self.server.post(body, path=path, token=bearer, method=method)
+
+    def notifier_posts(self):
+        return [(request["path"], json.loads(request["body"]))
+                for request in self.notifier.requests]
+
+    def start_task(self, bindings=None, *, sessions=("sess-1", "sess-2")) -> str:
+        bindings = bindings or Bindings(PENDING)
+        self.host(bindings, sessions=sessions)
+        status, payload = self.post(TASK)
+        self.assertEqual((status, payload["status"]), (202, "accepted"))
+        self.wait_for(lambda: self.store().exists("sess-1")
+                      and self.store().load("sess-1").get("termination") == "ci_pending")
+        return payload["session_id"]
+
+    def test_a_task_runs_to_a_suspended_session_and_registers_with_the_notifier(self):
+        bindings = Bindings(PENDING)
+
+        session_id = self.start_task(bindings)
+
+        self.assertEqual(session_id, "sess-1")
+        self.assertEqual(bindings.tokens, [TOKEN.format(0)])
+        record = self.store().load("sess-1")
+        self.assertEqual(record["proposal"], {"pr_number": 7, "head_sha": PR_HEAD_SHA})
+        self.assertEqual(self.notifier_posts(), [("/v1/sessions", {
+            "session_id": "sess-1", "repo_id": 42, "repo_full_name": "org/app",
+            "pr_number": 7, "head_sha": PR_HEAD_SHA, "ci_workflow_ids": [7]})])
+        trace = self.state_dir / "traces" / "sess-1.jsonl"
+        self.assertEqual(len(trace.read_text(encoding="utf-8").splitlines()), len(record["trace"]))
+        self.assertEqual(oct(trace.stat().st_mode & 0o777), "0o600")
+
+    def test_a_restarted_process_resumes_the_session_with_its_earlier_context(self):
+        self.start_task(Bindings(PENDING))
+        resumed = Bindings(FAILURE, SUCCESS_CI)
+
+        self.server._server.set_app(self.host(resumed))   # 绑定换成重启后的进程
+
+        status, payload = self.post(wake(), path=DEFAULT_PATH)
+        self.assertEqual((status, payload["status"], payload["metadata"]["termination"]),
+                         (200, "completed", "success"))
+        record = self.store().load("sess-1")
+        self.assertEqual((record["rounds_used"], record["builds_used"], record["wakes"]),
+                         (1, 2, ["d-1"]))
+        self.assertIn("pr-checks failed", record["context"]["ci_diagnostics"][0])
+        self.assertEqual(self.notifier_posts()[1:], [("/v1/sessions/close", {"session_id": "sess-1"})])
+        trace = self.state_dir / "traces" / "sess-1.jsonl"
+        self.assertEqual(len(trace.read_text(encoding="utf-8").splitlines()), len(record["trace"]),
+                         "events emitted before the restart are not emitted again")
+
+    def test_a_replayed_delivery_is_idempotent_and_leaves_the_record_untouched(self):
+        self.start_task(Bindings(PENDING))
+        self.server._server.set_app(self.host(Bindings(
+            FAILURE, CiStatus(state="pending", head_sha=SECOND_HEAD_SHA),
+            heads=(PR_HEAD_SHA, SECOND_HEAD_SHA, SECOND_HEAD_SHA), turns=8)))
+
+        status, _ = self.post(wake(), path=DEFAULT_PATH)
+        self.assertEqual(status, 200)
+        before = self.store().load("sess-1")
+        self.assertEqual(before["termination"], "ci_pending")
+        host = self.server._server.get_app()
+        calls_before = len(host._model.calls)
+
+        status, payload = self.post(wake(), path=DEFAULT_PATH)
+
+        self.assertEqual((status, payload["metadata"]["wake"]), (200, "duplicate_delivery"))
+        self.assertEqual(self.store().load("sess-1"), before)
+        self.assertEqual(len(host._model.calls), calls_before, "the replay never reaches the model")
+
+    def test_an_unreadable_record_is_a_500(self):
+        self.start_task(Bindings(PENDING))
+        connection = sqlite3.connect(self.state_dir / SQLITE_FILENAME)
+        connection.execute("UPDATE agent_sessions SET record = '{not json' WHERE session_id = 'sess-1'")
+        connection.commit()
+        connection.close()
+        self.server._server.set_app(self.host(Bindings(SUCCESS_CI)))
+
+        status, payload = self.post(wake(), path=DEFAULT_PATH)
+
+        self.assertEqual((status, payload), (500, {"error": "internal_error"}))
+
+    def test_an_exhausted_token_pool_is_a_503(self):
+        self.start_task(Bindings(PENDING), sessions=("sess-1",))
+
+        status, payload = self.post(TASK)
+
+        self.assertEqual((status, payload), (503, {"error": "ERR_SESSION_POOL_EXHAUSTED"}))
+
+    def test_the_entries_reject_unauthenticated_malformed_and_unknown_requests(self):
+        self.host(Bindings(PENDING))
+        cases = [
+            (dict(body=TASK, bearer=None), 401, "unauthorized"),
+            (dict(body=TASK, bearer="Bearer " + "x" * 40), 401, "unauthorized"),
+            (dict(body={**TASK, "repo_id": 0}), 400, "repo_id must be a positive integer"),
+            (dict(body={**TASK, "extra": 1}), 400, "unexpected top-level keys"),
+            (dict(body={k: v for k, v in TASK.items() if k != "title"}), 400, "unexpected top-level keys"),
+            (dict(body={**TASK, "base_sha": "abc"}), 400, "base_sha must be 40 hex chars"),
+            (dict(body={**TASK, "ci_workflow_ids": [7, 7]}), 400,
+             "ci_workflow_ids must be distinct positive integers"),
+            (dict(body=b"{not json"), 400, "malformed JSON"),
+            (dict(body=TASK, method="GET"), 405, "method_not_allowed"),
+            (dict(body=wake(), path=DEFAULT_PATH), 404, "unknown_session"),
+            (dict(body=wake(session_id="sess-9"), path=DEFAULT_PATH), 404, "unknown_session"),
+            (dict(body={}, path="/v1/other"), 404, "unexpected_path"),
+        ]
+        for request, status, problem in cases:
+            with self.subTest(request=request):
+                reply_status, payload = self.post(**request)
+                self.assertEqual(reply_status, status)
+                if problem is not None:
+                    self.assertEqual(payload, {"error": problem})
+        self.assertFalse(self.store().exists("sess-9"))
+
+    def test_task_failures_release_the_claimed_token(self):
+        class Broken(Bindings):
+            def repo_for(self, session_id):
+                raise OSError("broker unreachable")
+
+        self.host(Broken())
+        self.post(TASK)
+        self.wait_for(lambda: not self.server._server.get_app()._inflight)
+        self.assertFalse(self.store().exists("sess-1"))
+
+        status, _ = self.post(TASK)
+
+        self.assertEqual(status, 202, "a session whose record was never written can be claimed again")
+
+
+class RuntimeConfigTest(unittest.TestCase):
+    def setUp(self):
+        self.work = tempfile.TemporaryDirectory()
+        self.addCleanup(self.work.cleanup)
+        root = Path(self.work.name)
+        for name in ("runtime.key", "model.key", "ca.pem", "cert.pem", "key.pem"):
+            (root / name).write_text("value-" + name, encoding="utf-8")
+        (root / "bx.json").write_text(json.dumps({"sess-1": "token-000000000001"}), encoding="utf-8")
+        binding = {"origin": "https://127.0.0.1:8443", "token": "b" * 43,
+                   "cert_file": str(root / "cert.pem"), "key_file": str(root / "key.pem")}
+        (root / "broker.json").write_text(json.dumps({"sess-1": binding}), encoding="utf-8")
+        self.binding = binding
+        self.base = {
+            "SHIPMATE_LISTEN": "127.0.0.1:9100",
+            "SHIPMATE_STATE_DIR": str(root / "state"),
+            "SHIPMATE_RUNTIME_API_KEY_FILE": str(root / "runtime.key"),
+            "SHIPMATE_BUILDEXECD_SESSIONS": str(root / "bx.json"),
+            "SHIPMATE_BROKER_CA_FILE": str(root / "ca.pem"),
+            "SHIPMATE_BROKER_SESSIONS": str(root / "broker.json"),
+            "SHIPMATE_AGENT_SERVICES": "unix",
+            "SHIPMATE_BUILDEXECD_URL": "unix:///run/shipmate/buildexecd.sock",
+            "SHIPMATE_NOTIFIER_URL": "http://127.0.0.1:18090",
+        }
+
+    def test_each_backend_is_selected_by_its_own_variable(self):
+        config = RuntimeConfig.from_env(self.base)
+        self.assertEqual((config.mode, config.agent_tls), ("unix", None))
+        self.assertEqual(config.buildexecd_sessions, {"sess-1": "token-000000000001"})
+        self.assertEqual(config.broker_sessions,
+                         {"sess-1": ("https://127.0.0.1:8443",
+                                     Path(self.work.name) / "cert.pem",
+                                     Path(self.work.name) / "key.pem", "b" * 43)})
+
+        https = {**self.base, "SHIPMATE_AGENT_SERVICES": "https",
+                 "SHIPMATE_BUILDEXECD_URL": "https://agent-services.example.invalid",
+                 "SHIPMATE_NOTIFIER_URL": "https://agent-services.example.invalid",
+                 "SHIPMATE_AGENT_CA_FILE": self.base["SHIPMATE_BROKER_CA_FILE"],
+                 "SHIPMATE_AGENT_CERT_FILE": str(Path(self.work.name) / "cert.pem"),
+                 "SHIPMATE_AGENT_KEY_FILE": str(Path(self.work.name) / "key.pem")}
+        config = RuntimeConfig.from_env(https)
+        self.assertEqual(config.mode, "https")
+        self.assertEqual(config.agent_tls[0].name, "ca.pem")
+
+    def test_unknown_values_missing_files_and_mismatched_channels_refuse_to_start(self):
+        cases = [
+            ({**self.base, "SHIPMATE_AGENT_SERVICES": "tcp"}, "SHIPMATE_AGENT_SERVICES"),
+            ({k: v for k, v in self.base.items() if k != "SHIPMATE_AGENT_SERVICES"},
+             "SHIPMATE_AGENT_SERVICES"),
+            ({k: v for k, v in self.base.items() if k != "SHIPMATE_BUILDEXECD_URL"},
+             "SHIPMATE_BUILDEXECD_URL"),
+            ({**self.base, "SHIPMATE_AGENT_SERVICES": "unix",
+              "SHIPMATE_BUILDEXECD_URL": "https://agent.example.invalid",
+              "SHIPMATE_NOTIFIER_URL": "unix:///run/shipmate/notifier.sock"}, "unix://"),
+            ({**self.base, "SHIPMATE_AGENT_SERVICES": "https",
+              "SHIPMATE_BUILDEXECD_URL": "https://agent.example.invalid",
+              "SHIPMATE_NOTIFIER_URL": "unix:///run/shipmate/notifier.sock"}, "is required"),
+            ({**self.base, "SHIPMATE_AGENT_SERVICES": "https",
+              "SHIPMATE_BUILDEXECD_URL": "https://agent.example.invalid",
+              "SHIPMATE_NOTIFIER_URL": "https://agent.example.invalid"}, "is required"),
+            ({**self.base, "SHIPMATE_AGENT_SERVICES": "https",
+              "SHIPMATE_BUILDEXECD_URL": "https://agent.example.invalid",
+              "SHIPMATE_NOTIFIER_URL": "https://agent.example.invalid",
+              "SHIPMATE_AGENT_CA_FILE": "/absent/ca.pem",
+              "SHIPMATE_AGENT_CERT_FILE": str(Path(self.work.name) / "cert.pem"),
+              "SHIPMATE_AGENT_KEY_FILE": str(Path(self.work.name) / "key.pem")}, "/absent/ca.pem"),
+            ({**self.base, "SHIPMATE_AGENT_CA_FILE": self.base["SHIPMATE_BROKER_CA_FILE"]},
+             "SHIPMATE_AGENT_CA_FILE"),
+            ({**self.base, "SHIPMATE_NOTIFIER_URL": "http://18090"}, "SHIPMATE_NOTIFIER_URL"),
+            ({**self.base, "SHIPMATE_LISTEN": "0.0.0.0:9100"}, "SHIPMATE_LISTEN"),
+            ({**self.base, "SHIPMATE_LISTEN": "9100"}, "SHIPMATE_LISTEN"),
+            ({k: v for k, v in self.base.items() if k != "SHIPMATE_RUNTIME_API_KEY_FILE"},
+             "SHIPMATE_RUNTIME_API_KEY_FILE"),
+            ({**self.base, "SHIPMATE_BROKER_CA_FILE": "/absent/ca.pem"}, "/absent/ca.pem"),
+            ({**self.base, "SHIPMATE_BUILDEXECD_SESSIONS": "/absent/bx.json"}, "/absent/bx.json"),
+        ]
+        for environ, problem in cases:
+            with self.subTest(problem=problem), self.assertRaises(RuntimeConfigError) as caught:
+                RuntimeConfig.from_env(environ)
+            self.assertIn(problem, str(caught.exception))
+
+    def test_a_token_file_must_map_session_ids_to_tokens(self):
+        bad = Path(self.work.name) / "bad.json"
+        for content in ("[]", "{}", '{"sess": 1}', '{"../x": "t"}', "not json"):
+            bad.write_text(content, encoding="utf-8")
+            with self.subTest(content=content), self.assertRaises(RuntimeConfigError):
+                RuntimeConfig.from_env({**self.base, "SHIPMATE_BUILDEXECD_SESSIONS": str(bad)})
+
+    def test_broker_bindings_are_per_session_and_fully_specified(self):
+        bad = Path(self.work.name) / "broker.json"
+        cases = [
+            ([]),
+            ({"sess-1": "b" * 43}),
+            ({"sess-1": {**self.binding, "origin": "http://127.0.0.1:8443"}}),
+            ({"sess-1": {**self.binding, "origin": "https://127.0.0.1:8443/mcp"}}),
+            ({"sess-1": {**self.binding, "token": "short"}}),
+            ({"sess-1": {**self.binding, "extra": 1}}),
+            ({"sess-1": {k: v for k, v in self.binding.items() if k != "token"}}),
+            ({"sess-1": {**self.binding, "cert_file": "/absent/cert.pem"}}),
+            ({"../x": self.binding}),
+        ]
+        for table in cases:
+            bad.write_text(json.dumps(table), encoding="utf-8")
+            with self.subTest(table=table), self.assertRaises(RuntimeConfigError):
+                RuntimeConfig.from_env({**self.base, "SHIPMATE_BROKER_SESSIONS": str(bad)})
+
+    def test_main_exits_2_when_the_configuration_is_refused(self):
+        stderr = io.StringIO()
+        with mock.patch.object(os, "environ", {"SHIPMATE_AGENT_SERVICES": "tcp"}), \
+                contextlib.redirect_stderr(stderr):
+            self.assertEqual(main(), 2)
+        self.assertIn("SHIPMATE_LISTEN is required", stderr.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

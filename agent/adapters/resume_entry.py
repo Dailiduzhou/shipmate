@@ -151,6 +151,31 @@ def _response(status: str, session_id: str, text: str, *, termination: str | Non
     }
 
 
+def authenticate(authorization: str | None, token: str) -> None:
+    """入站信任边界：``Authorization: Bearer <运行时 API Key>`` 恒时校验，不符即 401。"""
+    presented = (authorization or "").encode("utf-8")
+    expected = ("Bearer " + token).encode("utf-8")
+    if not hmac.compare_digest(presented, expected):
+        raise WakeEntryRejected(401, "unauthorized")
+
+
+def read_json_body(environ, max_body_bytes: int) -> Any:
+    """读取并解析有上限的 JSON 请求体；超限 413，截断或非 JSON 400。"""
+    try:
+        length = int(environ.get("CONTENT_LENGTH") or 0)
+    except ValueError:
+        raise WakeEntryRejected(400, "invalid Content-Length") from None
+    if length > max_body_bytes:
+        raise WakeEntryRejected(413, "body_too_large")
+    raw = environ["wsgi.input"].read(length) if length > 0 else b""
+    if len(raw) < length:
+        raise WakeEntryRejected(400, "truncated body")
+    try:
+        return json.loads(raw)
+    except ValueError:
+        raise WakeEntryRejected(400, "malformed JSON") from None
+
+
 class ResumeEntry:
     """WSGI 应用：``POST <path>`` 收恢复请求，归一后经 ``resume(session_id, wake)`` 驱动运行时。
 
@@ -196,8 +221,8 @@ class ResumeEntry:
             raise WakeEntryRejected(405, "method_not_allowed")
         if environ.get("PATH_INFO", "") != self.path:
             raise WakeEntryRejected(404, "unexpected_path")
-        self._authenticate(environ.get("HTTP_AUTHORIZATION"))
-        item, vocabulary = _normalize(self._read(environ))
+        authenticate(environ.get("HTTP_AUTHORIZATION"), self._token)
+        item, vocabulary = _normalize(read_json_body(environ, self._max_body_bytes))
         wake = wake_from_resume(item["value"])
         status, payload, reason = self._dispatch(wake)
         with self._guard:
@@ -225,27 +250,6 @@ class ResumeEntry:
                                termination=termination, wake="applied"),
                 termination)
 
-    def _authenticate(self, authorization: str | None) -> None:
-        presented = (authorization or "").encode("utf-8")
-        expected = ("Bearer " + self._token).encode("utf-8")
-        if not hmac.compare_digest(presented, expected):
-            raise WakeEntryRejected(401, "unauthorized")
-
-    def _read(self, environ) -> Any:
-        try:
-            length = int(environ.get("CONTENT_LENGTH") or 0)
-        except ValueError:
-            raise WakeEntryRejected(400, "invalid Content-Length") from None
-        if length > self._max_body_bytes:
-            raise WakeEntryRejected(413, "body_too_large")
-        raw = environ["wsgi.input"].read(length) if length > 0 else b""
-        if len(raw) < length:
-            raise WakeEntryRejected(400, "truncated body")
-        try:
-            return json.loads(raw)
-        except ValueError:
-            raise WakeEntryRejected(400, "malformed JSON") from None
-
     @contextmanager
     def _serial(self, session_id: str) -> Iterator[None]:
         """同会话串行：同一 session_id 的恢复请求不并发进入运行时。"""
@@ -264,5 +268,6 @@ class ResumeEntry:
 
 __all__ = [
     "DEFAULT_PATH", "KSADK_RESUME", "MAX_BODY_BYTES", "ResumeEntry", "WakeEntryRejected",
-    "ksadk_resume_item", "wake_from_resume", "wake_request_problem",
+    "authenticate", "ksadk_resume_item", "read_json_body", "wake_from_resume",
+    "wake_request_problem",
 ]

@@ -101,6 +101,7 @@ shipmate/                                  # 工作区根（对应控制面主�
 | **Notifier** | `drain-deployer` 退出 `2/4/5` | 分别为参数错误、通道配置错误和部署 outbox 处理失败 | 不推进未投递且未入重试队列告警的游标；由 `student-alerts.timer` 再次投递 |
 | **Notifier** | `ERR_SESSION_CLOSED` | Webhook 命中的会话已关闭/超预算 | 丢弃该事件，记录结构化日志，不唤醒 |
 | **Notifier** | `ERR_SESSION_HEAD_REWIND` | 事件 `head_sha` 早于会话当前基线（回退/重放） | 丢弃并记录，不唤醒 |
+| **Agent 运行时** | `ERR_SESSION_POOL_EXHAUSTED` | `POST /v1/tasks` 时 buildexecd 令牌池中没有未用的会话令牌 | HTTP `503`，不受理任务、不创建沙箱 |
 | **Deployer** | `ERR_CANDIDATE_REJECTED` (`8`) | 切流前候选未就绪（healthy/`/readyz`/`/version`/`/internal/smoke` 任一失败） | 中止并销毁候选槽位，活跃旧槽位零中断 |
 | **Deployer** | `ERR_CANDIDATE_ROLLED_BACK` (`7`) | 切流后观察窗口判定候选故障，已自动切回 `N-1` | 恢复 `Caddyfile.prev`、销毁失败候选、写 `failed_release_ids` 并告警 |
 | **Deployer** | `ERR_PREFLIGHT_FAILED` (`9`) | 非活跃槽位端口占用、磁盘/Inode 余量不足 | 切流前止损，不触碰在线容器 |

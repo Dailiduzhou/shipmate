@@ -6,9 +6,13 @@
 from __future__ import annotations
 
 import asyncio
+import collections
+import http.server
 import json
 import os
 import sys
+import threading
+import time
 import types
 import unittest
 from dataclasses import dataclass, field
@@ -19,7 +23,9 @@ from agent.adapters.model_adapter import (
     ModelBindingUnavailable,
     ModelGatewayUnavailable,
     ModelProtocolError,
+    DirectModelAdapter,
     KsadkModelAdapter,
+    model_client_from_env,
     model_endpoint,
 )
 from agent.adapters.ports import ModelMessage, ModelTurn, ToolCall
@@ -346,6 +352,251 @@ class ModelEndpointTest(unittest.TestCase):
                      "http:///v1"):
             with self.subTest(base=base), self.assertRaises(ModelBindingUnavailable):
                 model_endpoint(base, "chat")
+
+
+class _ModelServer:
+    """回环上的 OpenAI 兼容端点替身：记录每个请求，按脚本依序应答。"""
+
+    def __init__(self):
+        self.requests: list[dict] = []
+        self.replies: collections.deque = collections.deque()
+        server = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                server.requests.append({"path": self.path, "authorization": self.headers.get("Authorization"),
+                                        "body": self.rfile.read(length)})
+                if server.replies:
+                    status, body, headers = server.replies.popleft()
+                else:
+                    status, body, headers = 200, b'{"usage":{"total_tokens":0}}', {}
+                if isinstance(body, (dict, list)):
+                    body = json.dumps(body).encode()
+                self.send_response(status)
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.05},
+                         daemon=True).start()
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self._server.server_port}/v1"
+
+    def reply(self, body, status=200, **headers):
+        self.replies.append((status, body, headers))
+
+    def sent(self) -> dict:
+        return json.loads(self.requests[-1]["body"])
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+
+def _chat(*turns: _Response) -> dict:
+    """把契约假件的 ``_Response`` 编成 chat/completions 应答。"""
+    turn = turns[0]
+    calls = [{"id": call.id, "type": "function",
+              "function": {"name": call.name, "arguments": call.arguments}}
+             for call in turn.tool_calls]
+    return {"choices": [{"finish_reason": turn.finish_reason, "message": {
+        "role": "assistant", "content": turn.content, "tool_calls": calls}}],
+        "usage": {"total_tokens": turn.usage.total_tokens}}
+
+
+class DirectModelAdapterTest(unittest.TestCase):
+    def setUp(self):
+        self.server = _ModelServer()
+        self.addCleanup(self.server.close)
+        self.key = ENV["OPENAI_API_KEY"]
+        self.environ = {**ENV, "OPENAI_BASE_URL": self.server.base_url}
+
+    def adapter(self, **options) -> DirectModelAdapter:
+        adapter = DirectModelAdapter.from_env(environ=self.environ, **options)
+        self.addCleanup(adapter.close)
+        return adapter
+
+    def test_one_turn_is_exactly_one_tool_call_or_final_text(self):
+        self.server.reply(_chat(_Response(tool_calls=(_Call("call_1", "shell", '{"unified_diff":"+x"}'),),
+                                        usage=_Usage(120))))
+        self.server.reply(_chat(_Response(content="done", usage=_Usage(31))))
+        adapter = self.adapter()
+
+        turn = adapter.complete([ModelMessage("system", "s"), ModelMessage("user", "u")], TOOLS)
+        self.assertEqual(turn, ModelTurn(
+            tool_call=ToolCall(name="shell", arguments={"unified_diff": "+x"}), usage_tokens=120))
+        self.assertEqual(adapter.complete([ModelMessage("user", "u")], []),
+                         ModelTurn(text="done", usage_tokens=31))
+
+        sent = json.loads(self.server.requests[0]["body"])
+        self.assertEqual(sent["model"], "glm-5.1")
+        self.assertEqual(sent["messages"], [{"role": "system", "content": "s"},
+                                            {"role": "user", "content": "u"}])
+        self.assertEqual((sent["tools"], sent["parallel_tool_calls"]), (TOOLS, False))
+        self.assertNotIn("max_tokens", sent)
+        self.assertEqual(self.server.requests[0]["path"], "/v1/chat/completions")
+        self.assertEqual(self.server.requests[0]["authorization"], "Bearer " + self.key)
+
+    def test_tool_role_message_carries_its_name_and_the_token_limit_is_sent(self):
+        self.server.reply(_chat(_Response(content="ok")))
+        self.adapter(max_output_tokens=2048).complete(
+            [ModelMessage("tool", "result", tool_name="shell")], [])
+
+        sent = self.server.sent()
+        self.assertEqual(sent["messages"], [{"role": "tool", "content": "result", "name": "shell"}])
+        self.assertEqual(sent["max_tokens"], 2048)
+
+    def test_responses_wire_api_is_normalized_to_the_same_turn(self):
+        self.environ = {**self.environ, "KSADK_MODEL_WIRE_API": "responses"}
+        self.server.reply({"output": [{"type": "function_call", "call_id": "call_9",
+                                       "name": "shell", "arguments": '{"unified_diff":"+x"}'}],
+                           "usage": {"input_tokens": 7, "output_tokens": 5}})
+        self.server.reply({"output": [{"type": "message", "content": [
+            {"type": "output_text", "text": "done"}]}], "usage": {"total_tokens": 3}})
+
+        self.assertEqual(self.adapter().complete([ModelMessage("user", "u")], TOOLS),
+                         ModelTurn(tool_call=ToolCall(name="shell",
+                                                      arguments={"unified_diff": "+x"}), usage_tokens=12))
+        self.assertEqual(self.adapter().complete([ModelMessage("user", "u")], []).text, "done")
+        self.assertEqual(self.server.requests[0]["path"], "/v1/responses")
+
+    def test_malformed_turns_are_protocol_errors(self):
+        bad = [
+            _chat(_Response(tool_calls=(_Call("c", "shell", "not json"),))),
+            _chat(_Response(tool_calls=(_Call("c", "shell", "[1, 2]"),))),
+            _chat(_Response(tool_calls=(_Call("c", "", "{}"),))),
+            _chat(_Response(tool_calls=(_Call("c", "shell", "{}"), _Call("d", "shell", "{}")))),
+            _chat(_Response(content=42)),
+            {"choices": [{"message": {"role": "assistant", "content": "x"}}],
+             "usage": {"total_tokens": -3}},
+            {"choices": []},
+            {"choices": [{"message": {"role": "assistant", "content": "x"}}]},
+            b"not json",
+        ]
+        for body in bad:
+            self.server.reply(body)
+        adapter = self.adapter()
+
+        for _ in bad:
+            with self.assertRaises(ModelProtocolError):
+                adapter.complete([ModelMessage("user", "u")], TOOLS)
+
+    def test_outgoing_context_is_redacted_at_the_egress(self):
+        secret, canary = "ghp_0123456789abcdefghijklmn", "CANARY-9f3a2b1c"
+        self.server.reply(_chat(_Response(content="ok")))
+
+        self.adapter(canary_samples=(canary,)).complete(
+            [ModelMessage("user", f"value {secret} canary {canary}")], [])
+
+        wire = self.server.requests[0]["body"].decode("utf-8")
+        self.assertNotIn(secret, wire)
+        self.assertNotIn(canary, wire)
+        self.assertIn("<redacted:github-token>", wire)
+
+    def test_failures_carry_a_stable_code_and_never_the_key_or_upstream_text(self):
+        self.server.reply({"error": "echoed the key " + self.key}, status=500)
+        self.server.reply({}, status=302, Location=f"{self.server.base_url}/leak")
+        adapter = DirectModelAdapter(self.server.base_url, self.key, "glm-5.1", timeout_s=0.2)
+        self.assertIn("HTTP 500", str(self._failure(adapter)))
+        self.assertIn("HTTP 302", str(self._failure(adapter)))
+        self.assertEqual([request["path"] for request in self.server.requests],
+                         ["/v1/chat/completions"] * 2, "a redirect is never followed")
+
+    def _failure(self, adapter) -> ModelGatewayUnavailable:
+        with self.assertRaises(ModelGatewayUnavailable) as caught:
+            adapter.complete([ModelMessage("user", "u")], TOOLS)
+        text = str(caught.exception)
+        self.assertTrue(text.startswith("model gateway call failed: "), text)
+        self.assertNotIn(self.key, text)
+        self.assertNotIn("echoed", text)
+        self.assertIsNone(caught.exception.__cause__)
+        return caught.exception
+
+    def test_a_slow_endpoint_is_bounded_by_the_turn_timeout(self):
+        class Delayed(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                time.sleep(1)
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def log_message(self, *args):
+                pass
+
+        slow = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Delayed)
+        threading.Thread(target=slow.serve_forever, kwargs={"poll_interval": 0.05},
+                         daemon=True).start()
+        self.addCleanup(slow.server_close)
+        self.addCleanup(slow.shutdown)
+        adapter = DirectModelAdapter(f"http://127.0.0.1:{slow.server_port}/v1", self.key,
+                                     "glm-5.1", timeout_s=0.2)
+
+        with self.assertRaises(ModelGatewayUnavailable) as caught:
+            adapter.complete([ModelMessage("user", "u")], [])
+
+        self.assertIn("TimeoutError", str(caught.exception))
+
+    def test_binding_refuses_unsafe_endpoints_and_names_missing_variables(self):
+        for base in ("http://models.example.invalid/v1", "https://u:p@models.example.invalid/v1",
+                     "ftp://models.example.invalid/v1"):
+            with self.subTest(base=base), self.assertRaises(ModelBindingUnavailable):
+                DirectModelAdapter.from_env(environ={**self.environ, "OPENAI_BASE_URL": base})
+        for name in ENV:
+            environ = {key: value for key, value in self.environ.items() if key != name}
+            with self.subTest(missing=name), self.assertRaises(ModelBindingUnavailable) as caught:
+                DirectModelAdapter.from_env(environ=environ)
+            self.assertIn(name, str(caught.exception))
+        with self.assertRaises(ModelBindingUnavailable) as caught:
+            DirectModelAdapter.from_env(environ={**self.environ, "KSADK_MODEL_WIRE_API": "grpc"})
+        self.assertIn("KSADK_MODEL_WIRE_API", str(caught.exception))
+        for options in ({"timeout_s": 0}, {"max_output_tokens": -1}, {"wire_api": "grpc"}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                DirectModelAdapter(self.server.base_url, self.key, "m", **options)
+        with self.assertRaises(ValueError):
+            DirectModelAdapter(self.server.base_url, "", "m")
+
+
+class ModelBackendSelectorTest(unittest.TestCase):
+    def setUp(self):
+        _RecordingGateway.instances.clear()
+        patcher = mock.patch.dict(sys.modules, _stub_model_gateway())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.server = _ModelServer()
+        self.addCleanup(self.server.close)
+
+    def test_each_backend_selects_exactly_one_adapter(self):
+        environ = {**ENV, "OPENAI_BASE_URL": self.server.base_url,
+                   "SHIPMATE_MODEL_BACKEND": "direct"}
+        direct = model_client_from_env(environ=environ, timeout_s=5)
+        self.addCleanup(direct.close)
+        self.assertIsInstance(direct, DirectModelAdapter)
+
+        environ = {**ENV, "SHIPMATE_MODEL_BACKEND": "ksadk"}
+        ksadk = model_client_from_env(environ=environ, timeout_s=5)
+        self.addCleanup(ksadk.close)
+        self.assertIsInstance(ksadk, KsadkModelAdapter)
+        self.assertEqual(len(_RecordingGateway.instances), 1, "direct never loads the ksadk gateway")
+
+    def test_an_unknown_or_missing_backend_is_refused(self):
+        for value in ("", " Direct ", "auto", "openai"):
+            with self.subTest(value=value), self.assertRaises(ModelBindingUnavailable) as caught:
+                model_client_from_env(environ={**ENV, "SHIPMATE_MODEL_BACKEND": value})
+            self.assertIn("SHIPMATE_MODEL_BACKEND", str(caught.exception))
 
 
 if __name__ == "__main__":

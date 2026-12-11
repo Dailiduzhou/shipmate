@@ -25,6 +25,7 @@ from agent.graph import (
     GraphRuntime,
     Ports,
     State,
+    StateRecordError,
     WakeRejected,
     register_canaries,
 )
@@ -322,6 +323,65 @@ class ResumeTest(unittest.TestCase):
             for message in messages:
                 self.assertNotIn(canary, message.content)
         self.assertEqual(len(rig.model.calls), 2)
+
+
+class StateRecordTest(unittest.TestCase):
+    """State.to_record → 落盘 → State.from_record：会话可由记录重建并保有上下文。"""
+
+    def suspended(self, rig: Rig) -> State:
+        return rig.runtime.run(rig.state)
+
+    def test_a_record_rebuilds_the_state_and_the_session_resumes(self):
+        rig = Rig()
+        rig.broker.script(CiStatus(state="failure", head_sha=HEAD_SHA,
+                                   diagnostics="pr-checks failed: first round"), PENDING)
+        before = self.suspended(rig)
+        record = json.loads(json.dumps(before.to_record(), ensure_ascii=False))
+        self.assertEqual(record["session_id"], "sess-1")
+        self.assertEqual((record["repo"], record["base_sha"], record["expected_head_sha"]),
+                         ("student-app", BASE_SHA, HEAD_SHA))
+        self.assertEqual(record["trace_emitted"], len(before.trace))
+
+        restored = State.from_record(record)          # 进程重启后由存储里的记录重建
+
+        self.assertEqual(restored.to_record(), before.to_record())
+        self.assertIn("pr-checks failed: first round", restored.context["ci_diagnostics"][0])
+        self.assertEqual((restored.rounds_used, restored.builds_used, restored.tokens_used),
+                         (1, 2, 200))
+
+        rig.broker.script(FAILURE, SUCCESS_CI)
+        final = rig.runtime.resume(restored, wake_for())
+
+        self.assertEqual(final.termination, SUCCESS)
+        self.assertEqual((final.rounds_used, final.builds_used), (2, 3))
+        self.assertEqual(len(rig.traces), len(final.trace), "no trace event is emitted twice")
+        self.assertEqual(rig.traces, final.trace)
+
+    def test_records_with_missing_unknown_or_mistyped_keys_are_refused(self):
+        record = json.loads(json.dumps(State(session_id="sess-1").to_record()))
+        good = State.from_record(record)
+        self.assertEqual(good.to_record(), record)
+
+        for name in record:
+            damaged = {key: value for key, value in record.items() if key != name}
+            with self.subTest(missing=name), self.assertRaises(StateRecordError):
+                State.from_record(damaged)
+        damaged = {**record, "api_key": "sk-leak"}
+        with self.assertRaises(StateRecordError):
+            State.from_record(damaged)
+        for name, value in (("done", "yes"), ("rounds_used", True), ("trace_emitted", 1.5),
+                           ("wakes", "d-1"), ("context", []), ("proposal", {"pr_number": 1})):
+            with self.subTest(field=name), self.assertRaises(StateRecordError):
+                State.from_record({**record, name: value})
+        for damaged in (None, [], "record"):
+            with self.subTest(damaged=damaged), self.assertRaises(StateRecordError):
+                State.from_record(damaged)
+
+    def test_a_record_with_a_proposal_rebuilds_the_managed_pr(self):
+        rig = Rig()
+        state = rig.suspend()
+        restored = State.from_record(json.loads(json.dumps(state.to_record())))
+        self.assertEqual((restored.proposal.pr_number, restored.proposal.head_sha), (7, NEW_HEAD_SHA))
 
 
 if __name__ == "__main__":

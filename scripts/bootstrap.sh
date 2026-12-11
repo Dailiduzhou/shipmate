@@ -19,7 +19,8 @@
 #               db_backup_password / db_postgres_admin（0400 root：root）
 #   5 数据库自举 内部网络 student-app-db（零端口发布）+ PostgreSQL 16 容器 + 幂等三权分立
 #               账号 app_rw / app_migrator / app_backup（口令经 stdin 注入，绝不入 argv）
-#   6 守护注册   student-deployer.timer（30–60s）与 student-backup.timer（每日定时）
+#   6 守护注册   student-deployer.timer（30–60s）、student-backup.timer（每日定时）与
+#               student-agent-runtime.service（Agent 运行时容器；镜像就绪后启用）
 #   7 防火墙核验 ufw/iptables/DOCKER-USER 审计 + 监听端口扫描：
 #               公网仅允许 80/443/受限管理 SSH；数据库与 :18080/:18081 严禁公网可达
 #
@@ -34,6 +35,10 @@
 #   DOCKER_MIRRORS 大陆候选镜像源（空格分隔，实测可达才合并）
 #   ETC_DIR / OPT_DIR / STATE_DIR / BACKUP_ROOT / SCRIPTS_INSTALL_DIR / SECRETS_DIR
 #   DB_NETWORK / DB_CONTAINER / DB_VOLUME / DB_NAME
+#   SHIPMATE_AGENT_IMAGE 运行时镜像引用（image@sha256:…；给出后启用 student-agent-runtime.service）
+#   SHIPMATE_AGENT_SOCKET_DIR /run/shipmate   buildexecd 与 notifier 控制面的 unix 套接字目录
+#   SHIPMATE_AGENT_STATE_DIR /var/lib/student-agent-runtime   AGENT_DIR /etc/student-app/agent-runtime
+#   SHIPMATE_AGENT_TOKENS 20                          预置到 buildexecd -sessions 文件的会话令牌条数
 
 set -euo pipefail
 
@@ -67,6 +72,11 @@ DB_NETWORK=${DB_NETWORK:-student-app-db}
 DB_CONTAINER=${DB_CONTAINER:-student-app-postgres}
 DB_VOLUME=${DB_VOLUME:-student-app-dbdata}
 DB_NAME=${DB_NAME:-student_app}
+AGENT_IMAGE=${SHIPMATE_AGENT_IMAGE:-}
+AGENT_SOCKET_DIR=${SHIPMATE_AGENT_SOCKET_DIR:-/run/shipmate}
+AGENT_STATE_DIR=${SHIPMATE_AGENT_STATE_DIR:-/var/lib/student-agent-runtime}
+AGENT_DIR=${AGENT_DIR:-$ETC_DIR/agent-runtime}
+AGENT_TOKENS=${SHIPMATE_AGENT_TOKENS:-20}
 PG_IMAGE_DEFAULT='docker.io/library/postgres:16@sha256:07abc3f43c9395b0bdbbab36bc25ddb0e8d83cd4fcafb5fb7d6abe14ff156dd8'
 PG_IMAGE=${PG_IMAGE:-$PG_IMAGE_DEFAULT}
 # 出网代理（宿主无法直连 GitHub 时设置；写入 deployer 环境，自动附加 NO_PROXY）
@@ -713,6 +723,8 @@ JSON
   ensure_secret db_backup_password    "root:root"  0400
   ensure_secret db_postgres_admin     "root:root"  0400
 
+  ensure_agent_runtime_inputs
+
   local tmpl_src="$SELF_DIR/../student-ops/templates" f found=0
   if [[ -d $tmpl_src ]]; then
     for f in "$tmpl_src"/*; do
@@ -737,6 +749,99 @@ JSON
   done
 }
 
+
+# ---------------------------------------------------------------------------
+# Agent 运行时输入（自托管部署位，幂等）：令牌池、状态目录、密钥与环境文件
+# ---------------------------------------------------------------------------
+ensure_agent_runtime_inputs() {
+  ensure_dir "$AGENT_DIR" 0755
+  if [[ ! -d $AGENT_STATE_DIR ]] || [[ $(stat -c '%u:%g:%a' "$AGENT_STATE_DIR" 2>/dev/null) != "10001:10001:700" ]]; then
+    if [[ $DRY_RUN == 1 ]]; then
+      plan "install -d -o 10001 -g 10001 -m 0700 $AGENT_STATE_DIR"
+    else
+      install -d -o 10001 -g 10001 -m 0700 "$AGENT_STATE_DIR" || sm_fatal 1 "Agent 运行时状态目录准备失败：$AGENT_STATE_DIR"
+      mark_change "Agent 运行时状态目录属主/权限收敛 $AGENT_STATE_DIR"
+    fi
+  fi
+
+  # 运行时 API Key：与 notifier 的 agent_engine.auth_token 同一把，入口以 Bearer 校验。
+  ensure_secret agent_runtime_api_key "10001:10001" 0400
+
+  # 模型密钥由管理员提供：这里只建立 0400 占位文件，不生成任何值。
+  local model_key=$SECRETS_DIR/agent_model_api_key
+  if [[ ! -f $model_key ]]; then
+    if [[ $DRY_RUN == 1 ]]; then
+      plan "创建空占位 $model_key (0400 10001:10001)，待管理员填入模型 API Key"
+    else
+      (umask 077; : > "$model_key")
+      chmod 0400 "$model_key"; chown 10001:10001 "$model_key"
+      mark_change "创建模型密钥占位文件 $model_key"
+    fi
+  else
+    chmod 0400 "$model_key"; chown 10001:10001 "$model_key"
+  fi
+  [[ -s $model_key ]] || sm_warn "agent_model_api_key 为空：管理员填入模型 API Key 前，Agent 运行时拒绝启动（退出 2）"
+
+  ensure_agent_token_pool
+
+  # 环境文件只在不存在的首次安装；之后由管理员维护（模型端点等）。
+  if [[ ! -f $ETC_DIR/agent-runtime.env ]]; then
+    if [[ $DRY_RUN == 1 ]]; then
+      plan "install $ETC_DIR/agent-runtime.env (0400 root:root)"
+    else
+      write_file_if_changed "$ETC_DIR/agent-runtime.env" 0400 "$SELF_DIR/../student-ops/templates/agent-runtime.env.tmpl"
+      sm_warn "agent-runtime.env 的 OPENAI_BASE_URL / OPENAI_MODEL_NAME 需管理员填写"
+    fi
+  fi
+
+  local image_file=$ETC_DIR/agent-runtime-image
+  if [[ ! -f $image_file ]]; then
+    if [[ $DRY_RUN == 1 ]]; then
+      plan "写入 ${image_file}（SHIPMATE_AGENT_IMAGE=${AGENT_IMAGE:-<未设置>}）"
+    else
+      printf 'SHIPMATE_AGENT_IMAGE=%s\n' "$AGENT_IMAGE" > "$image_file"
+      chmod 0600 "$image_file"
+      mark_change "写入 $image_file"
+    fi
+  fi
+
+  local broker_ca=$AGENT_DIR/broker-ca.pem broker_sessions=$AGENT_DIR/broker-sessions.json
+  [[ -s $broker_ca && -s $broker_sessions ]] || sm_warn \
+    "Broker 绑定输入缺失：需预置 $broker_ca 与 ${broker_sessions}（每个会话一条 {origin, token, cert_file, key_file}），否则运行时退出 2"
+  [[ -n $AGENT_IMAGE || ( -f $image_file && -s $image_file && $(grep -c '^SHIPMATE_AGENT_IMAGE=..*' "$image_file") -ge 1 ) ]] \
+    || sm_warn "未设置 SHIPMATE_AGENT_IMAGE：student-agent-runtime.service 暂不启用，镜像就绪后重跑 bootstrap"
+}
+
+ensure_agent_token_pool() { # 预置 buildexecd -sessions 令牌池；已存在即保持，绝不轮换
+  local file=$AGENT_DIR/bx-sessions.json
+  if [[ -s $file ]]; then
+    chmod 0400 "$file"; chown 10001:10001 "$file"
+    printf 'AGENT: keep   %-28s 已存在，保持不变\n' "bx-sessions.json"
+    return 0
+  fi
+  if [[ $DRY_RUN == 1 ]]; then
+    plan "生成 $AGENT_TOKENS 条 buildexecd 会话令牌 → $file (0400 10001:10001)"
+    return 0
+  fi
+  python3 - "$file" "$AGENT_TOKENS" <<'PY' || sm_fatal 1 "buildexecd 会话令牌池生成失败"
+import json, os, secrets, sys
+path, count = sys.argv[1], int(sys.argv[2])
+if count <= 0:
+    sys.exit(1)
+table = {f"agent-{index:02d}": secrets.token_hex(32) for index in range(1, count + 1)}
+tmp = path + ".tmp"
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as handle:
+    json.dump(table, handle)
+    handle.write("
+")
+    handle.flush()
+    os.fsync(handle.fileno())
+os.replace(tmp, path)
+PY
+  chmod 0400 "$file"; chown 10001:10001 "$file"
+  mark_change "生成 buildexecd 会话令牌池 ${file}（$AGENT_TOKENS 条）"
+}
 
 # no_proxy_external_suffix 从 profile.conf 的 external_url 提取主机名，拼成
 # NO_PROXY 追加项。Deployer 的外部探活（/readyz）走 external_url，若该主机
@@ -1083,9 +1188,57 @@ EOF
   fi
   rm -rf "$tmpd"
 
-  [[ -x $DEPLOYER_BIN ]] || sm_warn "Deployer 二进制缺失：${DEPLOYER_BIN}（管理员安装后无须重跑 bootstrap）"
+  install_agent_runtime_unit
+
   [[ -x $NOTIFIER_BIN ]] || sm_warn "notifier 二进制缺失：${NOTIFIER_BIN}（部署告警保留在 outbox）"
   [[ -f $ETC_DIR/notifier.json || -f $ETC_DIR/notifier.env ]] || sm_warn "独立告警待配置：${ETC_DIR}/notifier.json"
+}
+
+# Agent 运行时单元：模板来自 student-ops/templates，路径由本机固定值渲染；镜像引用就绪才启用。
+install_agent_runtime_unit() {
+  local unit=student-agent-runtime.service units_d=/etc/systemd/system
+  local tmpl=$SELF_DIR/../student-ops/templates/$unit.tmpl
+  local rendered image_file=$ETC_DIR/agent-runtime-image
+  if [[ ! -f $tmpl ]]; then
+    printf 'UNIT: note  %-18s 模板缺失：%s\n' "agent-runtime" "$tmpl"
+    return 0
+  fi
+  rendered=$(mktemp)
+  sed -e "s|@ENV_FILE@|$ETC_DIR/agent-runtime.env|g" \
+      -e "s|@IMAGE_FILE@|$image_file|g" \
+      -e "s|@STATE_DIR@|$AGENT_STATE_DIR|g" \
+      -e "s|@SOCKET_DIR@|$AGENT_SOCKET_DIR|g" \
+      -e "s|@AGENT_DIR@|$AGENT_DIR|g" \
+      -e "s|@SECRETS_DIR@|$SECRETS_DIR|g" "$tmpl" > "$rendered"
+
+  local has_image=0
+  [[ -f $image_file ]] && grep -q '^SHIPMATE_AGENT_IMAGE=..*' "$image_file" && has_image=1
+  if [[ $DRY_RUN == 1 ]]; then
+    [[ -f $units_d/$unit ]] && cmp -s "$rendered" "$units_d/$unit" || plan "install $units_d/$unit"
+    if [[ $has_image == 1 ]]; then plan "systemctl enable --now $unit"
+    else printf 'UNIT: note  %-18s 镜像引用未就绪（%s），单元安装后不启用\n' "agent-runtime" "$image_file"; fi
+    rm -f "$rendered"
+    return 0
+  fi
+  local changed=0
+  if [[ ! -f $units_d/$unit ]] || ! cmp -s "$rendered" "$units_d/$unit"; then
+    install -m 0644 "$rendered" "$units_d/$unit"
+    mark_change "安装 systemd 单元 $unit"
+    changed=1
+  fi
+  rm -f "$rendered"
+  if [[ $has_image == 0 ]]; then
+    printf 'UNIT: note  %-18s 镜像引用未就绪（%s），单元已安装、未启用\n' "agent-runtime" "$image_file"
+    return 0
+  fi
+  [[ $changed == 0 ]] || { systemctl daemon-reload; mark_change "systemctl daemon-reload"; }
+  if systemctl is-enabled --quiet "$unit" && systemctl is-active --quiet "$unit"; then
+    : # 已启用且在运行，零变更
+  else
+    systemctl enable --now "$unit" || sm_fatal 1 "student-agent-runtime.service 启用失败（journalctl -u ${unit}）"
+    mark_change "启用 student-agent-runtime.service"
+  fi
+  printf 'UNIT: ok    %-18s %s\n' "agent-runtime" "自托管 Agent 运行时在运行（127.0.0.1:9100）"
 }
 
 # ---------------------------------------------------------------------------

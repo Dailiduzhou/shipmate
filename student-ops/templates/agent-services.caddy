@@ -1,0 +1,32 @@
+# agent-services.caddy — 宿主 Agent 服务入口站点（云托管部署位使用）
+#
+# 云托管运行时（AgentEngine Container）经 mTLS 回连本入口：/v1/sandboxes* 转到 buildexecd，
+# /v1/sessions* 转到 notifier 控制面。由管理员以 import 并入 /etc/caddy/Caddyfile；站点地址
+# 与证书路径按下述变量替换后安装为 /etc/caddy/agent-services.caddy：
+#   __AGENT_SERVICES_HOST__  对外域名（与运行时 SHIPMATE_BUILDEXECD_URL / SHIPMATE_NOTIFIER_URL 同主机）
+#   __SOCKET_DIR__           buildexecd 与 notifier 的 unix 套接字目录
+# 证书与客户端 CA 固定在 /etc/student-app/agent-services/tls/（服务端证书、服务端私钥、client-ca.pem）。
+# 客户端证书必须由 client-ca.pem 签发；未出示或不受信的连接在 TLS 握手阶段被拒绝。
+
+__AGENT_SERVICES_HOST__ {
+	tls /etc/student-app/agent-services/tls/server-cert.pem /etc/student-app/agent-services/tls/server-key.pem {
+		client_auth {
+			mode require_and_verify
+			trust_pool file {
+				pem_file /etc/student-app/agent-services/tls/client-ca.pem
+			}
+		}
+	}
+
+	@sandboxes path /v1/sandboxes /v1/sandboxes/*
+	handle @sandboxes {
+		reverse_proxy unix//@SOCKET_DIR@/buildexecd.sock
+	}
+
+	@sessions path /v1/sessions /v1/sessions/*
+	handle @sessions {
+		reverse_proxy unix//@SOCKET_DIR@/notifier.sock
+	}
+
+	respond 404
+}

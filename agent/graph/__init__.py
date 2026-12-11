@@ -22,10 +22,12 @@ from .state import (
     WORKFLOW_PERMISSION,
     BudgetConfig,
     State,
+    StateRecordError,
 )
 
 __all__ = [
-    "GraphRuntime", "Ports", "BudgetConfig", "State", "NODES", "FIXED_TOOLS",
+    "GraphRuntime", "Ports", "BudgetConfig", "State", "StateRecordError", "NODES",
+    "FIXED_TOOLS",
     "WAKE_BRANCH_CI_SELF_HEAL", "WakeRejected",
     "escalate", "render_human_todo", "write_human_todo",
     "register_canaries", "sanitize", "scan_hits",

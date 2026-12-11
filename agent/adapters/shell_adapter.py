@@ -15,6 +15,10 @@
 
 实例按需物化：首次操作时创建；``destroy`` 之后再次操作会创建全新实例，供被唤醒的
 会话在挂起期已销毁的沙箱上续跑。
+
+通道由 ``from_url`` 选择：``unix://<socket>`` 走 buildexecd 的 unix 域套接字（自托管），
+``https://<host>`` 以 mTLS 连接宿主 Agent 服务入口（云托管）。令牌在两种通道下都只放在
+``Authorization`` 头。
 """
 
 from __future__ import annotations
@@ -25,10 +29,11 @@ import os
 import posixpath
 import re
 import socket
+import ssl
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from agent.adapters.ports import ExecResult, ToolSchemaError
 
@@ -95,6 +100,11 @@ class ShellAdapter:
                  timeout_s: float = 30.0) -> None:
         if not isinstance(socket_path, (str, os.PathLike)) or not os.fspath(socket_path):
             raise ValueError("buildexecd unix socket path is required")
+        self._socket_path = os.fspath(socket_path)
+        self._bind(token, session_id, template, max_file_bytes, timeout_s)
+
+    def _bind(self, token: str, session_id: str, template: str, max_file_bytes: int,
+              timeout_s: float) -> None:
         if not isinstance(token, str) or not _TOKEN_RE.fullmatch(token):
             raise ValueError("invalid buildexecd session token format")
         if not isinstance(session_id, str) or not session_id:
@@ -105,13 +115,34 @@ class ShellAdapter:
             raise ValueError("max_file_bytes must be a positive integer")
         if not isinstance(timeout_s, (int, float)) or timeout_s <= 0:
             raise ValueError("timeout_s must be positive")
-        self._socket_path = os.fspath(socket_path)
         self._token = token
         self._session_id = session_id
         self._template = template
         self._max_file_bytes = max_file_bytes
         self._timeout_s = float(timeout_s)
         self.sandbox_id: str | None = None
+
+    @classmethod
+    def from_url(cls, url: str, token: str, session_id: str, *, ca_file: str | Path | None = None,
+                 cert_file: str | Path | None = None, key_file: str | Path | None = None,
+                 **options: Any) -> "ShellAdapter":
+        """按通道地址装配：``unix://`` 走本机套接字，``https://`` 走 mTLS。"""
+        if not isinstance(url, str) or "://" not in url:
+            raise ValueError("agent services URL is required")
+        scheme, _, rest = url.partition("://")
+        if scheme == "unix":
+            if not rest.startswith("/"):
+                raise ValueError("unix:// agent services URL must hold an absolute socket path")
+            if ca_file is not None or cert_file is not None or key_file is not None:
+                raise ValueError("unix:// agent services URL takes no TLS files")
+            return cls(rest, token, session_id, **options)
+        if scheme == "https":
+            if ca_file is None or cert_file is None or key_file is None:
+                raise ValueError("https:// agent services URL requires ca_file, cert_file and key_file")
+            origin = _https_origin(url)
+            return _HttpsShellAdapter(origin, agent_tls_context(ca_file, cert_file, key_file),
+                                      token, session_id, **options)
+        raise ValueError("agent services URL must be unix:// or https://")
 
     @classmethod
     def from_sessions_file(cls, socket_path: str | os.PathLike,
@@ -249,10 +280,13 @@ class ShellAdapter:
     def _file_path(self, clean: str) -> str:
         return self._path("file?" + urlencode({"path": clean}))
 
+    def _connection(self, timeout_s: float) -> http.client.HTTPConnection:
+        return UnixHTTPConnection(self._socket_path, timeout_s)
+
     def _request(self, method: str, path: str, *, body: bytes = b"",
                  content_type: str = "application/json", max_reply: int = _MAX_JSON_REPLY,
                  timeout_s: float | None = None) -> "_Reply":
-        conn = _UnixHTTPConnection(self._socket_path, self._timeout_s if timeout_s is None else timeout_s)
+        conn = self._connection(self._timeout_s if timeout_s is None else timeout_s)
         try:
             conn.request(method, path, body=body, headers={
                 "Authorization": "Bearer " + self._token,
@@ -300,8 +334,8 @@ class _Reply:
     truncated: bool
 
 
-class _UnixHTTPConnection(http.client.HTTPConnection):
-    """只拨号 unix 域套接字的 HTTP 连接（buildexecd 不监听任何 TCP 端口）。"""
+class UnixHTTPConnection(http.client.HTTPConnection):
+    """只拨号 unix 域套接字的 HTTP 连接（buildexecd 与 notifier 控制面不监听 TCP 公网）。"""
 
     def __init__(self, socket_path: str, timeout_s: float):
         super().__init__("buildexecd", timeout=timeout_s)
@@ -318,7 +352,47 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
         self.sock = sock
 
 
+def _https_origin(url: str) -> tuple[str, int]:
+    parsed = urlsplit(url)
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+            or parsed.password is not None or parsed.query or parsed.fragment
+            or parsed.path not in ("", "/")):
+        raise ValueError("https:// agent services URL must be an origin without path, "
+                         "userinfo, query or fragment")
+    return parsed.hostname, parsed.port if parsed.port is not None else 443
+
+
+def agent_tls_context(ca_file: str | Path, cert_file: str | Path,
+                     key_file: str | Path) -> ssl.SSLContext:
+    """宿主 Agent 服务入口的 mTLS 上下文：TLS 1.3、校验服务端证书、出示客户端证书。"""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.load_verify_locations(cafile=str(ca_file))
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    context.load_cert_chain(str(cert_file), str(key_file))
+    return context
+
+
+class _HttpsShellAdapter(ShellAdapter):
+    """经宿主 Agent 服务入口（mTLS）访问同一组 ``/v1/sandboxes*`` 路由。"""
+
+    def __init__(self, origin: tuple[str, int], tls: ssl.SSLContext, token: str,
+                 session_id: str, **options: Any):
+        self._host, self._port = origin
+        self._tls = tls
+        defaults = {"template": "default", "max_file_bytes": DEFAULT_MAX_FILE_BYTES,
+                    "timeout_s": 30.0}
+        unknown = sorted(set(options) - set(defaults))
+        if unknown:
+            raise TypeError(f"unexpected options: {', '.join(unknown)}")
+        self._bind(token, session_id, **{**defaults, **options})
+
+    def _connection(self, timeout_s: float) -> http.client.HTTPConnection:
+        return http.client.HTTPSConnection(self._host, self._port, context=self._tls,
+                                           timeout=timeout_s)
+
+
 __all__ = [
     "DEFAULT_MAX_FILE_BYTES", "MaxPathBytes", "SandboxError", "SandboxRejected",
-    "SandboxUnavailable", "SandboxFileTooLarge", "ShellAdapter", "validate_rel_path",
+    "SandboxUnavailable", "SandboxFileTooLarge", "ShellAdapter", "UnixHTTPConnection",
+    "agent_tls_context", "validate_rel_path",
 ]

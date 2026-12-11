@@ -12,12 +12,15 @@ import http.server
 import json
 import os
 import socketserver
+import ssl
 import tempfile
 import threading
 import unittest
 from collections import deque
+from unittest import mock
 from pathlib import Path
 
+from agent.adapters import shell_adapter
 from agent.adapters.ports import ToolSchemaError
 from agent.adapters.shell_adapter import (
     SandboxError,
@@ -25,6 +28,8 @@ from agent.adapters.shell_adapter import (
     SandboxRejected,
     SandboxUnavailable,
     ShellAdapter,
+    UnixHTTPConnection,
+    agent_tls_context,
 )
 
 TOKEN_A = "a" * 43
@@ -398,6 +403,60 @@ class ShellAdapterTest(unittest.TestCase):
         self.assertEqual(bound.create(), "sbx-1")
         direct = ShellAdapter(Path(self.daemon.socket_path), TOKEN_A, SESSION)
         self.assertEqual(direct.create(), "sbx-2")
+
+
+class ShellChannelTest(unittest.TestCase):
+    """``ShellAdapter.from_url``：unix 走本机套接字，https 走 mTLS，其余一律拒绝。"""
+
+    def setUp(self):
+        self.daemon = _ScriptedDaemon()
+        self.addCleanup(self.daemon.close)
+        self.daemon.reply_json(CREATE, 201, {"sandbox_id": "sbx-1", "session_id": SESSION})
+        self.daemon.reply_json(FILE, 200, {"sandbox_id": "sbx-1"})
+
+    def test_a_unix_url_takes_the_local_socket_path(self):
+        adapter = ShellAdapter.from_url(f"unix://{self.daemon.socket_path}", TOKEN_A, SESSION)
+
+        adapter.write_file("proposal.diff", "diff")
+
+        self.assertEqual(self.daemon.calls, [CREATE, FILE])
+        self.assertEqual(self.daemon.requests[0]["authorization"], "Bearer " + TOKEN_A)
+
+    def test_an_https_url_carries_the_same_contract_over_mtls(self):
+        with mock.patch.object(shell_adapter, "agent_tls_context", return_value=object()) as tls:
+            adapter = ShellAdapter.from_url("https://agent-services.example.invalid:8443", TOKEN_A,
+                                            SESSION, ca_file="ca.pem", cert_file="cert.pem",
+                                            key_file="key.pem")
+        tls.assert_called_once_with("ca.pem", "cert.pem", "key.pem")
+        self.assertEqual((adapter._host, adapter._port), ("agent-services.example.invalid", 8443))
+        # 握手由 ssl 上下文负责；这里把连接换成本机套接字替身，验证路由与请求形状不变。
+        adapter._connection = lambda timeout_s: UnixHTTPConnection(self.daemon.socket_path, timeout_s)
+
+        adapter.write_file("proposal.diff", "diff")
+
+        self.assertEqual(self.daemon.calls, [CREATE, FILE])
+        self.assertEqual(self.daemon.requests[0]["authorization"], "Bearer " + TOKEN_A)
+
+    def test_unsafe_urls_and_tls_files_are_refused(self):
+        cases = [
+            ({"url": "http://127.0.0.1:8080"}, "must be unix:// or https://"),
+            ({"url": "unix://run/relative.sock"}, "absolute socket path"),
+            ({"url": f"unix://{self.daemon.socket_path}", "ca_file": "ca.pem"}, "takes no TLS files"),
+            ({"url": "https://agent.example.invalid"}, "requires ca_file"),
+            ({"url": "https://u:p@agent.example.invalid", "ca_file": "c", "cert_file": "c",
+              "key_file": "k"}, "origin without path"),
+            ({"url": "https://agent.example.invalid/v1", "ca_file": "c", "cert_file": "c",
+              "key_file": "k"}, "origin without path"),
+            ({"url": ""}, "agent services URL is required"),
+        ]
+        for options, problem in cases:
+            with self.subTest(options=options), self.assertRaises(ValueError) as caught:
+                ShellAdapter.from_url(options.pop("url"), TOKEN_A, SESSION, **options)
+            self.assertIn(problem, str(caught.exception))
+
+    def test_the_tls_context_requires_real_files(self):
+        with self.assertRaises((ssl.SSLError, OSError)):
+            agent_tls_context("missing-ca.pem", "missing-cert.pem", "missing-key.pem")
 
 
 if __name__ == "__main__":

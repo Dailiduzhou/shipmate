@@ -12,6 +12,9 @@
 | --- | --- | --- |
 | `compose.slot.yaml` | Deployer 拉起蓝/绿槽位（`docker compose -f compose.slot.yaml up -d`） | `APP_IMAGE`（含 `@sha256:` 摘要）、`SLOT_PORT`（`18080` 或 `18081`）、`CONFIG_REVISION`（host-policy 允许且 `/etc/student-app/config/` 下已存在） |
 | `compose.migrate.yaml` | Deployer 仅 `migration_mode == "expand"` 时 `docker compose run --rm migrator` 一次性执行并即毁 | `APP_IMAGE`、`MIGRATION_TARGET_VERSION`、`MIGRATIONS_SHA256`、`RELEASE_ID`、`CONFIG_REVISION` |
+| `student-agent-runtime.service.tmpl` | `scripts/bootstrap.sh` 渲染后安装为 `/etc/systemd/system/student-agent-runtime.service`（Agent 运行时容器，镜像引用未就绪时只安装不启用） | `@ENV_FILE@`、`@IMAGE_FILE@`、`@STATE_DIR@`、`@SOCKET_DIR@`、`@AGENT_DIR@`、`@SECRETS_DIR@`（bootstrap 以本机固定路径渲染） |
+| `agent-runtime.env.tmpl` | bootstrap 首次安装为 `/etc/student-app/agent-runtime.env`，经 `docker --env-file` 注入运行时 | 无（自托管取值固定；`OPENAI_BASE_URL` / `OPENAI_MODEL_NAME` 由管理员填写） |
+| `agent-services.caddy` | 云托管部署位：管理员替换占位符后 `import` 进 `/etc/caddy/Caddyfile` | `__AGENT_SERVICES_HOST__`、`__SOCKET_DIR__` |
 | `Caddyfile.tmpl` | Deployer `Switching` 阶段由 `internal/caddyctl` 渲染（Go text/template，数据契约见文件头） | `TLSMode`、`CorsMode`、`ActivePort`、`AllowedOriginPattern`（仅 `allowlist` 档，由渲染器生成）、`ServerName`（仅 `auto` 档） |
 
 ## 二、宿主前置事实（由 `bootstrap.sh` 产出，模板直接依赖）
