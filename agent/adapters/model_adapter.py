@@ -341,6 +341,8 @@ class DirectModelAdapter:
         }
         if self._max_output_tokens is not None:
             body["max_tokens"] = self._max_output_tokens
+        if tools and self._wire_api == "chat":
+            body["parallel_tool_calls"] = False
         if tools:
             # chat/completions 的工具是 {"type": "function", "function": {...}}；
             # responses 的工具保持编排图给出的扁平形状。

@@ -446,7 +446,7 @@ class DirectModelAdapterTest(unittest.TestCase):
                                             {"role": "user", "content": "u"}])
         self.assertEqual(sent["tools"], [{"type": "function", "function": {
             "name": "shell", "parameters": {"type": "object"}}}])
-        self.assertNotIn("parallel_tool_calls", sent)
+        self.assertIs(sent["parallel_tool_calls"], False)
         self.assertNotIn("max_tokens", sent)
         self.assertEqual(self.server.requests[0]["path"], "/v1/chat/completions")
         self.assertEqual(self.server.requests[0]["authorization"], "Bearer " + self.key)
@@ -475,6 +475,7 @@ class DirectModelAdapterTest(unittest.TestCase):
         self.assertEqual(self.server.requests[0]["path"], "/v1/responses")
         self.assertEqual(json.loads(self.server.requests[0]["body"])["tools"], TOOLS,
                          "the responses wire format keeps the flat tool shape")
+        self.assertNotIn("parallel_tool_calls", json.loads(self.server.requests[0]["body"]))
 
     def test_malformed_turns_are_protocol_errors(self):
         bad = [

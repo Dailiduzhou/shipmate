@@ -131,6 +131,8 @@ def node_propose(state: State, ports, config: BudgetConfig) -> State:
     messages = [
         ModelMessage("system",
                      "你是同舟容器化交付 Agent。仅调用固定工具 shell / broker_call；"
+                     "一回合只发起一个工具调用：需要新增或修改多个文件时，把全部改动合并为"
+                     "一个 unified_diff，放在同一次 shell 调用的 unified_diff 参数里；"
                      f"只读 Skill 规程：{skills}"),
         ModelMessage("user", _context_text(state)),
     ]
