@@ -39,7 +39,7 @@ from agent.graph import (
     write_human_todo,
 )
 from agent.graph.human_todo import render_human_todo
-from agent.graph.nodes import READ_PATHS
+from agent.graph.nodes import MAX_PROPOSE_STEPS, MAX_READ_FILE_CHARS, READ_PATHS
 
 DIFF = (
     "diff --git a/Dockerfile b/Dockerfile\n"
@@ -173,7 +173,16 @@ REPO_FILES = {
 
 
 def shell_turn(usage=120):
-    return ModelTurn(tool_call=ToolCall(name="shell", arguments={"unified_diff": DIFF}),
+    return ModelTurn(tool_calls=(ToolCall(name="shell", arguments={"unified_diff": DIFF}),),
+                     usage_tokens=usage)
+
+
+def read_turn(*paths, usage=30):
+    """一步模型输出：只发起 broker_call 的 repo.read，等待文件内容回传。"""
+    arguments = {"action": "repo.read"}
+    if paths:
+        arguments["paths"] = list(paths)
+    return ModelTurn(tool_calls=(ToolCall(name="broker_call", arguments=arguments),),
                      usage_tokens=usage)
 
 
@@ -348,7 +357,7 @@ class FailurePassthroughTest(unittest.TestCase):
         self.assertEqual(ports.broker.submit_calls, [])
 
     def test_unknown_tool_is_rejected(self):
-        turn = ModelTurn(tool_call=ToolCall(name="write_file", arguments={}), usage_tokens=10)
+        turn = ModelTurn(tool_calls=(ToolCall(name="write_file", arguments={}),), usage_tokens=10)
         state, ports, _, _ = scenario([turn], [])
         self.assertEqual(state.termination, TOOL_VIOLATION)
         self.assertEqual(ports.builder.calls, [])
@@ -467,6 +476,84 @@ class PortConformanceTest(unittest.TestCase):
         self.assertEqual(sandbox.exec_command(["find", ".", "-type", "f"], 5, 64),
                          ExecResult(exit_code=0, stdout="", truncated=False))
         self.assertEqual(sandbox.executed, [["find", ".", "-type", "f"]])
+
+
+class ProposeToolLoopTest(unittest.TestCase):
+    """implement_changes 的工具循环：模型可先读文件，再提交补丁。"""
+
+    def test_the_model_reads_files_before_writing_the_patch(self):
+        files = {"go.mod": b"module example.com/demo\n", "main.go": b"package main\n"}
+        state, ports, sandbox, _ = scenario(
+            [read_turn("main.go", "absent.txt"), read_turn(), shell_turn(usage=100)],
+            [BuildOutcome(ok=True, summary="ok")], files=files)
+
+        self.assertEqual(state.termination, SUCCESS)
+        self.assertEqual(state.tokens_used, 30 + 30 + 100)
+        self.assertEqual(sandbox.files["proposal.diff"], DIFF)
+        self.assertEqual(state.context["repo_files"], ["go.mod", "main.go"])
+        self.assertIn("可读取的仓库文件", ports.model.calls[0][1].content)
+        self.assertEqual([[message.role for message in call] for call in ports.model.calls],
+                         [["system", "user"], ["system", "user", "assistant", "user"],
+                          ["system", "user", "assistant", "user", "assistant", "user"]])
+        first_result = ports.model.calls[1][3].content
+        self.assertIn("# 可读取的仓库文件", ports.model.calls[1][1].content)
+        self.assertIn("--- main.go\npackage main", first_result)
+        self.assertIn("--- absent.txt\n（基准树中不存在该文件）", first_result)
+        self.assertNotIn("module example.com/demo", first_result,
+                         "only the requested paths are returned in that step")
+        self.assertIn("module example.com/demo", ports.model.calls[2][5].content,
+                      "a read without paths returns the files found by the analysis")
+
+    def test_several_shell_patches_in_one_turn_are_merged_into_one_diff(self):
+        extra = "--- /dev/null\n+++ b/.dockerignore\n+*.log\n"
+        turn = ModelTurn(tool_calls=(
+            ToolCall(name="broker_call", arguments={"action": "repo.read"}),
+            ToolCall(name="shell", arguments={"unified_diff": DIFF}),
+            ToolCall(name="shell", arguments={"unified_diff": extra})), usage_tokens=20)
+        state, _, sandbox, _ = scenario([turn], [BuildOutcome(ok=True, summary="ok")])
+
+        self.assertEqual(state.termination, SUCCESS)
+        self.assertEqual(sandbox.files["proposal.diff"], DIFF + "\n" + extra)
+        self.assertEqual(state.tokens_used, 20)
+
+    def test_actions_outside_repo_read_are_a_tool_violation(self):
+        for arguments in ({"action": "proposal.submit"}, {"action": "sandbox.build"}, {}):
+            turn = ModelTurn(tool_calls=(ToolCall(name="broker_call", arguments=arguments),))
+            state, ports, _, _ = scenario([turn], [])
+            with self.subTest(arguments=arguments):
+                self.assertEqual(state.termination, TOOL_VIOLATION)
+                self.assertIn("不可用的动作", state.escalation_detail)
+                self.assertEqual(ports.broker.submit_calls, [])
+
+    def test_unsafe_paths_are_rejected_before_any_read(self):
+        for paths in (("/etc/passwd",), ("../secret",), ("a/../../b",)):
+            state, ports, _, _ = scenario([read_turn(*paths)], [])
+            with self.subTest(paths=paths):
+                self.assertEqual(state.termination, TOOL_VIOLATION)
+                self.assertEqual(ports.broker.read_calls, len(READ_PATHS),
+                                 "only the analyze node reached the broker")
+
+    def test_the_loop_is_bounded_by_model_steps_and_tokens(self):
+        state, ports, _, _ = scenario([read_turn() for _ in range(MAX_PROPOSE_STEPS)], [])
+        self.assertEqual(state.termination, BUDGET_EXHAUSTED)
+        self.assertIn(f"模型调用次数超过上限 {MAX_PROPOSE_STEPS}", state.escalation_detail)
+        self.assertEqual(len(ports.model.calls), MAX_PROPOSE_STEPS)
+
+        state, ports, _, _ = scenario([read_turn(usage=60), read_turn(usage=60)], [],
+                                      config=BudgetConfig(max_tokens=100))
+        self.assertEqual(state.termination, BUDGET_EXHAUSTED)
+        self.assertEqual((state.tokens_used, len(ports.model.calls)), (120, 2))
+        self.assertIn("模型 Token：`120 / 100`", state.human_todo_md)
+
+    def test_file_contents_returned_to_the_model_are_bounded(self):
+        big = {"go.mod": ("module x\n" * 4000).encode()}
+        state, ports, _, _ = scenario([read_turn("go.mod"), shell_turn()],
+                                      [BuildOutcome(ok=True, summary="ok")], files=big)
+
+        self.assertEqual(state.termination, SUCCESS)
+        returned = ports.model.calls[1][3].content
+        self.assertLessEqual(len(returned), MAX_READ_FILE_CHARS + 200)
+        self.assertIn("内容已截断", returned)
 
 
 class RepoReadCandidatesTest(unittest.TestCase):

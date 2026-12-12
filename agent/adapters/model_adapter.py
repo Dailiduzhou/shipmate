@@ -91,20 +91,21 @@ def _usage_tokens(usage: Any) -> int:
 def _turn(response: Any) -> ModelTurn:
     calls = list(getattr(response, "tool_calls", None) or [])
     tokens = _usage_tokens(getattr(response, "usage", None))
-    if len(calls) > 1:
-        raise ModelProtocolError("model returned multiple tool calls in one turn")
     if calls:
-        name = getattr(calls[0], "name", None)
-        raw = getattr(calls[0], "arguments", None)
-        if not isinstance(name, str) or not name:
-            raise ModelProtocolError("tool call has no name")
-        try:
-            arguments = json.loads(raw) if raw else {}
-        except (TypeError, ValueError):
-            raise ModelProtocolError("model emitted invalid JSON tool arguments") from None
-        if not isinstance(arguments, dict):
-            raise ModelProtocolError("model emitted non-object tool arguments")
-        return ModelTurn(tool_call=ToolCall(name=name, arguments=arguments), usage_tokens=tokens)
+        decoded = []
+        for call in calls:
+            name = getattr(call, "name", None)
+            raw = getattr(call, "arguments", None)
+            if not isinstance(name, str) or not name:
+                raise ModelProtocolError("tool call has no name")
+            try:
+                arguments = json.loads(raw) if raw else {}
+            except (TypeError, ValueError):
+                raise ModelProtocolError("model emitted invalid JSON tool arguments") from None
+            if not isinstance(arguments, dict):
+                raise ModelProtocolError("model emitted non-object tool arguments")
+            decoded.append(ToolCall(name=name, arguments=arguments))
+        return ModelTurn(tool_calls=tuple(decoded), usage_tokens=tokens)
     text = getattr(response, "content", None)
     if text is not None and not isinstance(text, str):
         raise ModelProtocolError("model content must be text")

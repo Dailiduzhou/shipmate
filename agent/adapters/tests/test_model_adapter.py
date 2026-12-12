@@ -95,7 +95,7 @@ class ModelTurnTest(unittest.TestCase):
             [ModelMessage("system", "s"), ModelMessage("user", "u")], TOOLS)
 
         self.assertEqual(turn, ModelTurn(
-            tool_call=ToolCall(name="shell", arguments={"unified_diff": "+x"}),
+            tool_calls=(ToolCall(name="shell", arguments={"unified_diff": "+x"}),),
             usage_tokens=120))
         model, kwargs = self.gateway.calls[0]
         self.assertIs(model, "glm-5.1")
@@ -137,12 +137,21 @@ class ModelTurnTest(unittest.TestCase):
             {"role": "assistant", "content": "earlier"},
         ])
 
+    def test_several_tool_calls_in_one_turn_are_all_returned_in_order(self):
+        self.gateway.responses = [_Response(tool_calls=(
+            _Call("c", "shell", '{"unified_diff":"+x"}'), _Call("d", "shell", '{"unified_diff":"+y"}')))]
+
+        turn = self.adapter.complete([ModelMessage("user", "u")], TOOLS)
+
+        self.assertEqual([call.arguments for call in turn.tool_calls],
+                         [{"unified_diff": "+x"}, {"unified_diff": "+y"}])
+        self.assertIsNone(turn.text)
+
     def test_malformed_turns_are_protocol_errors(self):
         bad = [
             _Response(tool_calls=(_Call("c", "shell", "not json"),)),
             _Response(tool_calls=(_Call("c", "shell", "[1, 2]"),)),
             _Response(tool_calls=(_Call("c", "", "{}"),)),
-            _Response(tool_calls=(_Call("c", "shell", "{}"), _Call("d", "shell", "{}"))),
             _Response(usage=type("U", (), {"total_tokens": -3})()),
             _Response(content=42),
         ]
@@ -436,7 +445,7 @@ class DirectModelAdapterTest(unittest.TestCase):
 
         turn = adapter.complete([ModelMessage("system", "s"), ModelMessage("user", "u")], TOOLS)
         self.assertEqual(turn, ModelTurn(
-            tool_call=ToolCall(name="shell", arguments={"unified_diff": "+x"}), usage_tokens=120))
+            tool_calls=(ToolCall(name="shell", arguments={"unified_diff": "+x"}),), usage_tokens=120))
         self.assertEqual(adapter.complete([ModelMessage("user", "u")], []),
                          ModelTurn(text="done", usage_tokens=31))
 
@@ -469,8 +478,8 @@ class DirectModelAdapterTest(unittest.TestCase):
             {"type": "output_text", "text": "done"}]}], "usage": {"total_tokens": 3}})
 
         self.assertEqual(self.adapter().complete([ModelMessage("user", "u")], TOOLS),
-                         ModelTurn(tool_call=ToolCall(name="shell",
-                                                      arguments={"unified_diff": "+x"}), usage_tokens=12))
+                         ModelTurn(tool_calls=(ToolCall(
+                             name="shell", arguments={"unified_diff": "+x"}),), usage_tokens=12))
         self.assertEqual(self.adapter().complete([ModelMessage("user", "u")], []).text, "done")
         self.assertEqual(self.server.requests[0]["path"], "/v1/responses")
         self.assertEqual(json.loads(self.server.requests[0]["body"])["tools"], TOOLS,
@@ -482,7 +491,6 @@ class DirectModelAdapterTest(unittest.TestCase):
             _chat(_Response(tool_calls=(_Call("c", "shell", "not json"),))),
             _chat(_Response(tool_calls=(_Call("c", "shell", "[1, 2]"),))),
             _chat(_Response(tool_calls=(_Call("c", "", "{}"),))),
-            _chat(_Response(tool_calls=(_Call("c", "shell", "{}"), _Call("d", "shell", "{}")))),
             _chat(_Response(content=42)),
             {"choices": [{"message": {"role": "assistant", "content": "x"}}],
              "usage": {"total_tokens": -3}},

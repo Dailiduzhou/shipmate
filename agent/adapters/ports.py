@@ -81,10 +81,10 @@ class CiStatus:
 
 @dataclass(frozen=True)
 class ModelTurn:
-    """单轮模型输出：要么调用一个工具，要么产出最终文本。"""
+    """单轮模型输出：若干个工具调用，或一段最终文本；两者同时出现时以工具调用为准。"""
 
     text: str | None = None
-    tool_call: ToolCall | None = None
+    tool_calls: tuple[ToolCall, ...] = ()
     usage_tokens: int = 0
 
 
