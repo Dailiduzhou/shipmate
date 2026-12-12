@@ -1241,16 +1241,18 @@ install_agent_runtime_unit() {
 }
 
 # wait_agent_runtime_running：Type=simple 的进程启动后即视为 active，崩溃重启循环要过一会儿才显形，
-# 所以先等到 active，再观察 6s：期间必须保持 active 且没有发生过重启。
+# 所以先等到 active，再观察 12s（覆盖 5s 的重启间隔）：期间必须保持 active，且自动重启计数没有增加。
 wait_agent_runtime_running() {
-  local unit=student-agent-runtime.service i=0
+  local unit=student-agent-runtime.service i=0 before
+  before=$(systemctl show -p NRestarts --value "$unit")
   until systemctl is-active --quiet "$unit"; do
     i=$((i + 1))
     [[ $i -lt 15 ]] || sm_fatal 1 "student-agent-runtime.service 未能启动（journalctl -u $unit）"
     sleep 1
   done
-  sleep 6
-  if ! systemctl is-active --quiet "$unit" || [[ $(systemctl show -p NRestarts --value "$unit") != 0 ]]; then
+  sleep 12
+  if ! systemctl is-active --quiet "$unit" \
+      || [[ $(systemctl show -p NRestarts --value "$unit") != "$before" ]]; then
     sm_fatal 1 "student-agent-runtime.service 未能保持运行（journalctl -u $unit；常见原因：agent-runtime.env 或 /etc/student-app/agent-runtime 下的输入不完整）"
   fi
   printf 'UNIT: ok    %-18s %s\n' "agent-runtime" "自托管 Agent 运行时在运行（127.0.0.1:9100）"
