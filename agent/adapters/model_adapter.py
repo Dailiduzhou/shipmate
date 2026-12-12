@@ -270,9 +270,15 @@ class DirectModelAdapter:
 
     def __init__(self, endpoint: str, api_key: str, model: str, *, wire_api: str = "chat",
                  timeout_s: float = 120.0, max_output_tokens: int | None = None,
-                 canary_samples: tuple[str, ...] = ()) -> None:
+                 canary_samples: tuple[str, ...] = (),
+                 extra_body: Mapping[str, Any] | None = None) -> None:
         if not isinstance(api_key, str) or not api_key:
             raise ValueError("a model API key is required")
+        if extra_body is None:
+            extra_body = {}
+        if not isinstance(extra_body, Mapping) or set(extra_body) & {
+                "model", "messages", "tools", "max_tokens", "stream"}:
+            raise ValueError("extra_body must hold provider options only")
         if not isinstance(model, str) or not model:
             raise ValueError("a model name is required")
         if wire_api not in WIRE_APIS:
@@ -293,6 +299,7 @@ class DirectModelAdapter:
         self._timeout_s = float(timeout_s)
         self._max_output_tokens = max_output_tokens
         self._redactor = Redactor(canary_samples)
+        self._extra_body = dict(extra_body)
 
     @classmethod
     def from_env(cls, *, environ: Mapping[str, str] | None = None,
@@ -307,6 +314,15 @@ class DirectModelAdapter:
         if wire_api not in WIRE_APIS:
             raise ModelBindingUnavailable(
                 f"{_ENV_WIRE_API} must be one of: {', '.join(WIRE_APIS)}")
+        raw = values_env.get(_ENV_EXTRA_BODY, "").strip()
+        if raw:
+            try:
+                extra = json.loads(raw)
+            except ValueError:
+                extra = None
+            if not isinstance(extra, dict):
+                raise ModelBindingUnavailable(f"{_ENV_EXTRA_BODY} must be a JSON object")
+            options.setdefault("extra_body", extra)
         return cls(values[_ENV_BASE_URL], values[_ENV_API_KEY], values[_ENV_MODEL],
                    wire_api=wire_api, **options)
 
@@ -319,14 +335,19 @@ class DirectModelAdapter:
                 item["name"] = message.tool_name
             wire.append(item)
         body: dict[str, Any] = {
+            **self._extra_body,
             "model": self._model,
             "messages": self._redactor.scrub_value(wire),
-            "parallel_tool_calls": False,
         }
         if self._max_output_tokens is not None:
             body["max_tokens"] = self._max_output_tokens
         if tools:
-            body["tools"] = [dict(tool) for tool in tools]
+            # chat/completions 的工具是 {"type": "function", "function": {...}}；
+            # responses 的工具保持编排图给出的扁平形状。
+            body["tools"] = [
+                {"type": "function", "function": {k: v for k, v in tool.items() if k != "type"}}
+                if self._wire_api == "chat" else dict(tool)
+                for tool in tools]
         return body
 
     def complete(self, messages: Sequence[ModelMessage],
@@ -417,6 +438,7 @@ class DirectModelAdapter:
 
 MODEL_BACKENDS = ("direct", "ksadk")
 _ENV_MODEL_BACKEND = "SHIPMATE_MODEL_BACKEND"
+_ENV_EXTRA_BODY = "SHIPMATE_MODEL_EXTRA_BODY"
 
 
 def model_client_from_env(*, environ: Mapping[str, str] | None = None,

@@ -444,7 +444,9 @@ class DirectModelAdapterTest(unittest.TestCase):
         self.assertEqual(sent["model"], "glm-5.1")
         self.assertEqual(sent["messages"], [{"role": "system", "content": "s"},
                                             {"role": "user", "content": "u"}])
-        self.assertEqual((sent["tools"], sent["parallel_tool_calls"]), (TOOLS, False))
+        self.assertEqual(sent["tools"], [{"type": "function", "function": {
+            "name": "shell", "parameters": {"type": "object"}}}])
+        self.assertNotIn("parallel_tool_calls", sent)
         self.assertNotIn("max_tokens", sent)
         self.assertEqual(self.server.requests[0]["path"], "/v1/chat/completions")
         self.assertEqual(self.server.requests[0]["authorization"], "Bearer " + self.key)
@@ -471,6 +473,8 @@ class DirectModelAdapterTest(unittest.TestCase):
                                                       arguments={"unified_diff": "+x"}), usage_tokens=12))
         self.assertEqual(self.adapter().complete([ModelMessage("user", "u")], []).text, "done")
         self.assertEqual(self.server.requests[0]["path"], "/v1/responses")
+        self.assertEqual(json.loads(self.server.requests[0]["body"])["tools"], TOOLS,
+                         "the responses wire format keeps the flat tool shape")
 
     def test_malformed_turns_are_protocol_errors(self):
         bad = [
@@ -549,6 +553,27 @@ class DirectModelAdapterTest(unittest.TestCase):
             adapter.complete([ModelMessage("user", "u")], [])
 
         self.assertIn("TimeoutError", str(caught.exception))
+
+    def test_provider_options_are_merged_without_overriding_the_turn(self):
+        self.server.reply(_chat(_Response(content="ok")))
+
+        with self.assertRaises(ValueError):
+            DirectModelAdapter(self.server.base_url, self.key, "m",
+                               extra_body={"model": "other", "thinking": {"type": "disabled"}})
+        with self.assertRaises(ValueError):
+            DirectModelAdapter(self.server.base_url, self.key, "m", extra_body=["thinking"])
+        environ = {**self.environ, "SHIPMATE_MODEL_EXTRA_BODY": '{"thinking": {"type": "disabled"}}'}
+        adapter = DirectModelAdapter.from_env(environ=environ, timeout_s=5)
+        self.addCleanup(adapter.close)
+
+        adapter.complete([ModelMessage("user", "u")], [])
+
+        sent = self.server.sent()
+        self.assertEqual(sent["thinking"], {"type": "disabled"})
+        self.assertEqual((sent["model"], sent["messages"]), ("glm-5.1", [{"role": "user", "content": "u"}]))
+        with self.assertRaises(ModelBindingUnavailable) as caught:
+            DirectModelAdapter.from_env(environ={**self.environ, "SHIPMATE_MODEL_EXTRA_BODY": "[1]"})
+        self.assertIn("SHIPMATE_MODEL_EXTRA_BODY", str(caught.exception))
 
     def test_binding_refuses_unsafe_endpoints_and_names_missing_variables(self):
         for base in ("http://models.example.invalid/v1", "https://u:p@models.example.invalid/v1",
