@@ -50,7 +50,9 @@ PHASE_CI_READ = "ci_read"
 READ_PATHS = (
     "go.mod", "package.json", "requirements.txt", "pyproject.toml", "Pipfile", "setup.py",
     "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts",
-    "Cargo.toml", "main.go", "manage.py", "server.js", "app.py",
+    "Cargo.toml", "main.go", "manage.py", "server.js", "app.py", "index.js",
+    "cmd/server/main.go", "cmd/app/main.go", "cmd/api/main.go", "cmd/web/main.go",
+    "src/main.py", "src/app.py", "src/index.ts", "src/main.ts",
     "Dockerfile", ".dockerignore", ".env.example",
     "compose.yaml", "compose.yml", "compose.dev.yaml",
     "docker-compose.yml", "docker-compose.yaml",
@@ -58,12 +60,16 @@ READ_PATHS = (
 BUILD_PRESET = "go-http"       # 固定构建预设（服务端登记，拒绝模型参数覆盖）
 BUILD_TIMEOUT_S = 15 * 60
 # implement_changes 内「读文件 → 写补丁」的模型调用上限与单次读取的输出上限
-MAX_PROPOSE_STEPS = 8
+MAX_PROPOSE_STEPS = 10
 MAX_READ_PATHS = 16
 MAX_READ_FILE_CHARS = 16 * 1024
 MAX_READ_STEP_CHARS = 64 * 1024
 # 模型经 broker_call 可发起的动作；构建、提交与读 CI 由编排图自己推进，不开放给模型
 MODEL_BROKER_ACTIONS = ("repo.read",)
+
+
+class _ToolViolation(Exception):
+    """模型越出固定工具面或发起了不允许的动作：立即终止，不给重试机会。"""
 
 
 # 固定双工具面（与 agent/AGENTS.md §二.2 一致；模型上下文不可见任何认证头）
@@ -105,9 +111,23 @@ def _context_text(state: State) -> str:
         parts.extend(str(item) for item in diagnostics)
     readable = state.context.get("repo_files", [])
     if readable:
-        parts.append("# 可读取的仓库文件（用 broker_call 的 repo.read 按路径读取内容）")
+        parts.append("# 仓库中已确认存在的文件（用 broker_call 的 repo.read 按路径读取内容）")
         parts.extend(readable)
     return "\n".join(parts)
+
+
+def _skill_text(names) -> str:
+    """已登记技能的规程正文；未登记的名字只保留名称。"""
+    from agent.skillruntime.builtin import build_default_registry
+
+    registry = build_default_registry()
+    parts = []
+    for name in names:
+        try:
+            parts.append(registry.get(str(name)).content)
+        except (KeyError, ValueError):
+            parts.append(f"规程 {name}（正文未登记）")
+    return "\n\n".join(parts)
 
 
 def node_analyze(state: State, ports, config: BudgetConfig) -> State:
@@ -176,14 +196,18 @@ def node_propose(state: State, ports, config: BudgetConfig) -> State:
     每一步模型调用要么给出 shell 补丁（本节点到此为止），要么只发起 repo.read
     （执行后把文件内容回传给模型，继续下一步）。模型调用次数与 Token 都计入预算。
     """
-    skills = ", ".join(str(name) for name in state.context.get("skills", ())) or "无"
+    skills = _skill_text(state.context.get("skills", ()))
     messages = [
         ModelMessage("system",
                      "你是同舟容器化交付 Agent。仅调用固定工具 shell / broker_call。"
-                     "需要先了解文件内容时，先用 broker_call（action 为 repo.read）读取，"
-                     "读完再调用 shell：unified_diff 参数是相对基准版本的完整补丁，"
-                     "多个文件的改动合并写在同一个补丁里；提交补丁后不再有读取机会。"
-                     f"只读 Skill 规程：{skills}"),
+                     "仓库没有目录列举：只能读取「仓库中已确认存在的文件」里列出的路径，"
+                     "其他路径需要给出准确路径，不存在时会返回提示。"
+                     "需要了解文件内容时，用 broker_call（参数 {\"action\": \"repo.read\", "
+                     "\"paths\": [...]}）读取，一次调用列出所有要读的路径（最多 16 个）。"
+                     "读完再调用 shell，参数格式固定为 {\"unified_diff\": \"<补丁>\"}："
+                     "补丁是相对基准版本的完整 unified diff，多个文件的改动写在同一个补丁里；"
+                     "不要传其他参数，也不要用 shell 执行命令。提交补丁后不再有读取机会。"
+                     f"\n\n# Skill 规程（只读）\n{skills}"),
         ModelMessage("user", _context_text(state)),
     ]
     diffs, steps = [], 0
@@ -201,25 +225,34 @@ def node_propose(state: State, ports, config: BudgetConfig) -> State:
         if not calls:
             return escalate(state, PROPOSAL_ABORTED, detail="模型未产出可执行提案（text-only）")
         shell = [call for call in calls if call.name == "shell"]
-        if shell:
-            for call in shell:
-                diff = call.arguments.get("unified_diff")
-                if not isinstance(diff, str) or not diff.strip():
-                    return escalate(state, PROPOSAL_ABORTED, detail="shell 工具未返回 unified_diff")
-                diffs.append(diff)
+        if shell and all(isinstance(call.arguments.get("unified_diff"), str)
+                         and call.arguments["unified_diff"].strip() for call in shell):
+            diffs.extend(call.arguments["unified_diff"] for call in shell)
             break
+        results = []
         try:
-            results = []
             for call in calls:
-                if call.name != "broker_call" or call.arguments.get("action") not in MODEL_BROKER_ACTIONS:
+                if call.name == "shell":
+                    # 参数不符时把正确用法回传给模型，而不是直接终止会话。
                     raise ToolSchemaError(
+                        "shell 的参数格式固定为 {\"unified_diff\": \"<补丁>\"}，"
+                        "unified_diff 必须是非空的 unified diff 文本")
+                if call.name != "broker_call" or call.arguments.get("action") not in MODEL_BROKER_ACTIONS:
+                    raise _ToolViolation(
                         f"模型发起了固定工具面之外或不可用的动作：{call.name!r} "
                         f"{call.arguments.get('action')!r}")
-                results.append(_read_files_for_model(state, ports, call.arguments))
-        except ToolSchemaError as exc:
+                try:
+                    results.append(_read_files_for_model(state, ports, call.arguments))
+                except ToolSchemaError as exc:
+                    raise _ToolViolation(str(exc)) from None
+        except _ToolViolation as exc:
             return escalate(state, TOOL_VIOLATION, detail=str(exc))
-        messages.append(ModelMessage("assistant", "调用 broker_call 读取仓库文件"))
-        messages.append(ModelMessage("user", "# 工具返回（repo.read）\n" + "\n\n".join(results)))
+        except ToolSchemaError as exc:
+            if steps >= MAX_PROPOSE_STEPS:
+                return escalate(state, PROPOSAL_ABORTED, detail=str(exc))
+            results = [f"工具调用未被接受：{exc}"]
+        messages.append(ModelMessage("assistant", "调用工具"))
+        messages.append(ModelMessage("user", "# 工具返回\n" + "\n\n".join(results)))
     diff = diffs[0] if len(diffs) == 1 else "\n".join(diffs)
     state.proposed_diff = diff
     ports.sandbox.write_file("proposal.diff", diff)

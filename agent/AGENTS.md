@@ -61,7 +61,7 @@
 - **`adapters/runtime_host.py`（`RuntimeHost`，常驻进程）**：`POST /v1/responses` 交给 `ResumeEntry`，绑定实现为「读会话记录 → `State.from_record` → `GraphRuntime.resume` → 写回」；`POST /v1/tasks` 取一条未用的会话令牌后在后台线程调用 `GraphRuntime.run`，令牌池耗尽返回 `503` `ERR_SESSION_POOL_EXHAUSTED`。会话在 `ci_pending` 挂起时向 notifier 的 `POST /v1/sessions` 登记当前 PR 与 `head_sha`，终局后 `POST /v1/sessions/close`。会话存储不可读写或记录损坏时入口返回 `500`。
 - **`adapters/trace_adapter.py`（`TraceAdapter` → `TraceSink`）**：事件经 Canary 感知的 `Redactor` 打码后以规范 JSON 追加写入 Trace 文件并 `fsync`，文件 `0600`，不含时间戳与随机标识（同输入逐字节一致），写盘失败即抛错。
 - **`adapters/resume_entry.py`（`ResumeEntry`，运行入口）**：WSGI 应用（仅标准库），`POST /v1/responses` 收恢复请求。notifier 词法的 `WakeRequest` 经 `ksadk_resume_item` 转成平台的 `ksadk_resume` 项，平台词法的 `input: [{"type": "ksadk_resume", …, "value": …}]` 取同一项，两种入站词法在此汇合；再经 `wake_from_resume`（图中断点拿到恢复值时用的同一个函数）校验后交给绑定层提供的 `resume(session_id, wake)`。入口是入站信任边界：运行时 API Key 必填并以 `Authorization: Bearer` 校验（`401`）、请求体 ≤ 1 MiB（`413`）、契约不符 `400`、语义拒绝（旧 head、非挂起会话等）`409`、同会话请求串行；重复 `delivery_id` 幂等返回 `200`，避免对端重试到死信。响应按平台 `/v1/responses` 形态：续跑后再次挂起是 `incomplete`，其余终态是 `completed`。
-- **`implement_changes` 的工具循环（`nodes.node_propose`）**：模型可以先调用 `broker_call`（动作固定为 `repo.read`，`paths` 为仓库相对路径，省略时读取分析阶段已读到的文件）读取基准树文件，编排图把内容（单文件 ≤ 16 KiB、单步 ≤ 64 KiB，超出截断）回传给模型，再由模型调用 `shell` 提交 `unified_diff`；同一回合的多个 `shell` 补丁按顺序以换行连接成一个补丁。模型调用次数上限 `MAX_PROPOSE_STEPS=8`，每一步的 Token 计入预算，超限即 `BUDGET_EXHAUSTED`。模型发起 `repo.read` 之外的动作、使用固定工具面之外的工具或给出越界路径，一律 `TOOL_VIOLATION`。构建、提交提案与读取 CI 仍只由编排图推进。
+- **`implement_changes` 的工具循环（`nodes.node_propose`）**：模型可以先调用 `broker_call`（动作固定为 `repo.read`，`paths` 为仓库相对路径，省略时读取分析阶段已读到的文件）读取基准树文件，编排图把内容（单文件 ≤ 16 KiB、单步 ≤ 64 KiB，超出截断）回传给模型，再由模型调用 `shell` 提交 `unified_diff`；同一回合的多个 `shell` 补丁按顺序以换行连接成一个补丁。提示词携带已登记技能的规程正文，并说明仓库没有目录列举。模型调用次数上限 `MAX_PROPOSE_STEPS=10`，每一步的 Token 计入预算，超限即 `BUDGET_EXHAUSTED`。模型发起 `repo.read` 之外的动作、使用固定工具面之外的工具或给出越界路径，一律立即 `TOOL_VIOLATION`；`shell` 参数格式不符时把正确用法作为工具结果回传并继续，用尽步数后以 `PROPOSAL_ABORTED` 终止。构建、提交提案与读取 CI 仍只由编排图推进。
 - **`GraphRuntime.resume(state, wake)`**：仅 `ci_pending` 挂起的会话可被唤醒。准入按序校验：`session_id` 相同、`resume == "ksadk_resume"`、`branch == "ci_self_heal"`（CI 事件只能触发该分支，永不映射为人工审批）、`reason == "ci_failure"`、`delivery_id` 未在唤醒账本 `State.wakes` 中出现、`event.head_sha` / `pr_number` 等于会话最新一次提交；任一不符抛 `WakeRejected(reason)` 且状态不变。准入后从 `ci_read` 续跑，挂起等待期不计入墙钟预算，TraceSink 只补推新事件（`State.trace_emitted`）。
 - **`sanitize.register_canaries(*samples)`**：登记 Canary 样本，对模型上下文、Trace 与 human-todo 同时生效；绑定层装配时与 `TraceAdapter(canary_samples=…)` 一并调用。
 - 预算账本每节点执行前后各校验一次（`GraphRuntime._budget_reason`）：墙钟 / Token / 自修轮数 / 构建次数任一超限即 Fail-Closed 终止；
@@ -72,7 +72,7 @@
 
 ```bash
 python3 -B -m unittest discover -s agent/adapters -p 'test_*.py'   # 113 例：绑定契约、两种模型后端、两种会话存储、两种沙箱通道、Broker 四动作映射、运行入口与常驻进程、静态门禁
-python3 -B -m unittest discover -s agent/graph -p 'test_*.py'       # 38 例：正常推进、四类预算耗尽、受保护路径、Workflow 权限止损、唤醒准入与续跑、会话记录重建、repo.read 候选文件逐个读取、编写改动的工具循环、确定性、零认证材料、端口假件与 Protocol 签名一致
+python3 -B -m unittest discover -s agent/graph -p 'test_*.py'       # 40 例：正常推进、四类预算耗尽、受保护路径、Workflow 权限止损、唤醒准入与续跑、会话记录重建、repo.read 候选文件逐个读取、编写改动的工具循环、确定性、零认证材料、端口假件与 Protocol 签名一致
 python3 -B -m unittest discover -s agent/tests -p 'test_*.py'        # 13 例：Skill 注册表
 ```
 

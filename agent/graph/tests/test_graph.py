@@ -27,6 +27,7 @@ from agent.graph import (
     BUDGET_EXHAUSTED,
     CI_PENDING,
     PLATFORM_UNAVAILABLE,
+    PROPOSAL_ABORTED,
     PROTECTED_PATH,
     SUCCESS,
     TOOL_VIOLATION,
@@ -491,12 +492,12 @@ class ProposeToolLoopTest(unittest.TestCase):
         self.assertEqual(state.tokens_used, 30 + 30 + 100)
         self.assertEqual(sandbox.files["proposal.diff"], DIFF)
         self.assertEqual(state.context["repo_files"], ["go.mod", "main.go"])
-        self.assertIn("可读取的仓库文件", ports.model.calls[0][1].content)
+        self.assertIn("仓库中已确认存在的文件", ports.model.calls[0][1].content)
         self.assertEqual([[message.role for message in call] for call in ports.model.calls],
                          [["system", "user"], ["system", "user", "assistant", "user"],
                           ["system", "user", "assistant", "user", "assistant", "user"]])
         first_result = ports.model.calls[1][3].content
-        self.assertIn("# 可读取的仓库文件", ports.model.calls[1][1].content)
+        self.assertIn("# 仓库中已确认存在的文件", ports.model.calls[1][1].content)
         self.assertIn("--- main.go\npackage main", first_result)
         self.assertIn("--- absent.txt\n（基准树中不存在该文件）", first_result)
         self.assertNotIn("module example.com/demo", first_result,
@@ -544,6 +545,30 @@ class ProposeToolLoopTest(unittest.TestCase):
         self.assertEqual(state.termination, BUDGET_EXHAUSTED)
         self.assertEqual((state.tokens_used, len(ports.model.calls)), (120, 2))
         self.assertIn("模型 Token：`120 / 100`", state.human_todo_md)
+
+    def test_a_malformed_shell_call_gets_the_correct_usage_and_the_loop_continues(self):
+        state, ports, sandbox, _ = scenario(
+            [ModelTurn(tool_calls=(ToolCall(name="shell", arguments={"command": "ls"}),)),
+             shell_turn(usage=50)],
+            [BuildOutcome(ok=True, summary="ok")])
+
+        self.assertEqual(state.termination, SUCCESS)
+        self.assertEqual(sandbox.files["proposal.diff"], DIFF)
+        self.assertEqual(len(ports.model.calls), 2)
+        self.assertIn("unified_diff", ports.model.calls[1][3].content)
+
+        state, ports, _, _ = scenario(
+            [ModelTurn(tool_calls=(ToolCall(name="shell", arguments={"unified_diff": " "}),))
+             for _ in range(MAX_PROPOSE_STEPS)], [])
+        self.assertEqual(state.termination, PROPOSAL_ABORTED)
+        self.assertEqual(len(ports.model.calls), MAX_PROPOSE_STEPS)
+
+    def test_the_prompt_carries_registered_skill_text(self):
+        state, ports, _, _ = scenario([shell_turn()], [BuildOutcome(ok=True, summary="ok")])
+        system = ports.model.calls[0][0].content
+        self.assertIn("多阶段构建", system)
+        self.assertIn("unified_diff", system)
+        self.assertIn("没有目录列举", system)
 
     def test_file_contents_returned_to_the_model_are_bounded(self):
         big = {"go.mod": ("module x\n" * 4000).encode()}
