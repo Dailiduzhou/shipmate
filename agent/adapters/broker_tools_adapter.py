@@ -96,7 +96,7 @@ class BrokerToolsAdapter:
                                     summary=f"managed PR #{number} created")
 
     def ci_read(self) -> CiStatus:
-        result = self._call("ci.read", {"run_id": ""})
+        result = self._call("ci.read", {})      # 不带 run_id：读取最新一次运行
         status, conclusion = result.get("status"), result.get("conclusion")
         head = result.get("head_sha")
         if (not isinstance(status, str) or not isinstance(conclusion, str)

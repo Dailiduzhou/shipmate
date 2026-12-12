@@ -100,7 +100,8 @@ class BrokerToolsAdapterTest(unittest.TestCase):
         self.assertEqual(success, CiStatus(state="success", head_sha=PR_HEAD))
         self.assertEqual(failure, CiStatus(state="failure", head_sha=PR_HEAD, diagnostics=(
             "pr-checks / test: failure\n--- FAIL: TestX")))
-        self.assertEqual(self.mcp.calls[0]["arguments"], {"run_id": ""})
+        self.assertEqual(self.mcp.calls[0]["arguments"], {},
+                         "run_id is omitted so the Broker reads the latest run")
         with self.assertRaises(BrokerActionError) as caught:
             self.broker.ci_read()
         self.assertEqual((caught.exception.status, caught.exception.code),
