@@ -5,7 +5,9 @@
 #   @IMAGE_FILE@ 镜像引用文件（EnvironmentFile，键 SHIPMATE_AGENT_IMAGE=<image@sha256:…>）
 #   @STATE_DIR@  可写状态目录（会话记录与 Trace，0700 10001:10001）
 #   @SOCKET_DIR@ buildexecd 与 notifier 控制面的 unix 套接字目录
-#   @AGENT_DIR@  运行时输入目录（buildexecd 令牌池、Broker 绑定清单与 CA，只读挂载）
+#   @AGENT_DIR@  运行时输入目录（buildexecd 令牌池、Broker 绑定清单与 CA，只读挂载）。
+#                该目录在容器内按同一路径挂载：Broker 绑定清单里的证书路径是主机路径，
+#                两边一致才有效，所以这些文件必须放在本目录之下
 #   @SECRETS_DIR@ 模型密钥与运行时 API Key（各为 0400 10001:10001，逐文件只读挂载）
 #
 # 容器约束与全仓基线一致：非 root、只读根文件系统、/tmp 为 noexec tmpfs、cap_drop ALL、
@@ -32,10 +34,13 @@ ExecStart=/usr/bin/docker run --rm --name student-agent-runtime \
   --env-file @ENV_FILE@ \
   --volume @STATE_DIR@:/state \
   --volume @SOCKET_DIR@:/sockets \
-  --volume @AGENT_DIR@:/run/agent:ro \
+  --volume @AGENT_DIR@:@AGENT_DIR@:ro \
   --volume @SECRETS_DIR@/agent_runtime_api_key:/run/secrets/agent_runtime_api_key:ro \
   --volume @SECRETS_DIR@/agent_model_api_key:/run/secrets/agent_model_api_key:ro \
   ${SHIPMATE_AGENT_IMAGE}
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

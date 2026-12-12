@@ -807,7 +807,7 @@ ensure_agent_runtime_inputs() {
 
   local broker_ca=$AGENT_DIR/broker-ca.pem broker_sessions=$AGENT_DIR/broker-sessions.json
   [[ -s $broker_ca && -s $broker_sessions ]] || sm_warn \
-    "Broker 绑定输入缺失：需预置 $broker_ca 与 ${broker_sessions}（每个会话一条 {origin, token, cert_file, key_file}），否则运行时退出 2"
+    "Broker 绑定输入缺失：需预置 $broker_ca 与 ${broker_sessions}（每个会话一条 {origin, token, cert_file, key_file}，证书文件须放在 ${AGENT_DIR} 之下），否则运行时退出 2"
   [[ -n $AGENT_IMAGE || ( -f $image_file && -s $image_file && $(grep -c '^SHIPMATE_AGENT_IMAGE=..*' "$image_file") -ge 1 ) ]] \
     || sm_warn "未设置 SHIPMATE_AGENT_IMAGE：student-agent-runtime.service 暂不启用，镜像就绪后重跑 bootstrap"
 }
@@ -1193,11 +1193,12 @@ EOF
   [[ -f $ETC_DIR/notifier.json || -f $ETC_DIR/notifier.env ]] || sm_warn "独立告警待配置：${ETC_DIR}/notifier.json"
 }
 
-# Agent 运行时单元：模板来自 student-ops/templates，路径由本机固定值渲染；镜像引用就绪才启用。
+# Agent 运行时单元：模板来自 student-ops/templates，路径由本机固定值渲染；镜像引用就绪才启用，
+# 并且只有在服务保持运行后才算完成。
 install_agent_runtime_unit() {
   local unit=student-agent-runtime.service units_d=/etc/systemd/system
   local tmpl=$SELF_DIR/../student-ops/templates/$unit.tmpl
-  local rendered image_file=$ETC_DIR/agent-runtime-image
+  local rendered image_file=$ETC_DIR/agent-runtime-image has_image=0 changed=0
   if [[ ! -f $tmpl ]]; then
     printf 'UNIT: note  %-18s 模板缺失：%s\n' "agent-runtime" "$tmpl"
     return 0
@@ -1210,16 +1211,14 @@ install_agent_runtime_unit() {
       -e "s|@AGENT_DIR@|$AGENT_DIR|g" \
       -e "s|@SECRETS_DIR@|$SECRETS_DIR|g" "$tmpl" > "$rendered"
 
-  local has_image=0
   [[ -f $image_file ]] && grep -q '^SHIPMATE_AGENT_IMAGE=..*' "$image_file" && has_image=1
   if [[ $DRY_RUN == 1 ]]; then
     [[ -f $units_d/$unit ]] && cmp -s "$rendered" "$units_d/$unit" || plan "install $units_d/$unit"
-    if [[ $has_image == 1 ]]; then plan "systemctl enable --now $unit"
+    if [[ $has_image == 1 ]]; then plan "systemctl enable --now $unit（并确认保持运行）"
     else printf 'UNIT: note  %-18s 镜像引用未就绪（%s），单元安装后不启用\n' "agent-runtime" "$image_file"; fi
     rm -f "$rendered"
     return 0
   fi
-  local changed=0
   if [[ ! -f $units_d/$unit ]] || ! cmp -s "$rendered" "$units_d/$unit"; then
     install -m 0644 "$rendered" "$units_d/$unit"
     mark_change "安装 systemd 单元 $unit"
@@ -1230,12 +1229,29 @@ install_agent_runtime_unit() {
     printf 'UNIT: note  %-18s 镜像引用未就绪（%s），单元已安装、未启用\n' "agent-runtime" "$image_file"
     return 0
   fi
-  [[ $changed == 0 ]] || { systemctl daemon-reload; mark_change "systemctl daemon-reload"; }
-  if systemctl is-enabled --quiet "$unit" && systemctl is-active --quiet "$unit"; then
+  if [[ $changed == 0 ]] && systemctl is-enabled --quiet "$unit" && systemctl is-active --quiet "$unit"; then
     : # 已启用且在运行，零变更
   else
-    systemctl enable --now "$unit" || sm_fatal 1 "student-agent-runtime.service 启用失败（journalctl -u ${unit}）"
+    [[ $changed == 0 ]] || { systemctl daemon-reload; mark_change "systemctl daemon-reload"; }
+    systemctl enable --now "$unit" || sm_fatal 1 "student-agent-runtime.service 启用失败（journalctl -u $unit）"
+    [[ $changed == 0 ]] || systemctl restart "$unit"
     mark_change "启用 student-agent-runtime.service"
+  fi
+  wait_agent_runtime_running
+}
+
+# wait_agent_runtime_running：Type=simple 的进程启动后即视为 active，崩溃重启循环要过一会儿才显形，
+# 所以先等到 active，再观察 6s：期间必须保持 active 且没有发生过重启。
+wait_agent_runtime_running() {
+  local unit=student-agent-runtime.service i=0
+  until systemctl is-active --quiet "$unit"; do
+    i=$((i + 1))
+    [[ $i -lt 15 ]] || sm_fatal 1 "student-agent-runtime.service 未能启动（journalctl -u $unit）"
+    sleep 1
+  done
+  sleep 6
+  if ! systemctl is-active --quiet "$unit" || [[ $(systemctl show -p NRestarts --value "$unit") != 0 ]]; then
+    sm_fatal 1 "student-agent-runtime.service 未能保持运行（journalctl -u $unit；常见原因：agent-runtime.env 或 /etc/student-app/agent-runtime 下的输入不完整）"
   fi
   printf 'UNIT: ok    %-18s %s\n' "agent-runtime" "自托管 Agent 运行时在运行（127.0.0.1:9100）"
 }
