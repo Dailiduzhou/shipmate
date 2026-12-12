@@ -805,9 +805,11 @@ ensure_agent_runtime_inputs() {
     fi
   fi
 
-  local broker_ca=$AGENT_DIR/broker-ca.pem broker_sessions=$AGENT_DIR/broker-sessions.json
-  [[ -s $broker_ca && -s $broker_sessions ]] || sm_warn \
-    "Broker 绑定输入缺失：需预置 $broker_ca 与 ${broker_sessions}（每个会话一条 {origin, token, cert_file, key_file}，证书文件须放在 ${AGENT_DIR} 之下），否则运行时退出 2"
+  local broker_inputs="broker-ca.pem broker-client-cert.pem broker-client-key.pem broker-admin-token"
+  local missing="" name
+  for name in $broker_inputs; do [[ -s $AGENT_DIR/$name ]] || missing="$missing $name"; done
+  [[ -z $missing ]] || sm_warn \
+    "Broker 接入输入缺失：${missing# }（须放在 $AGENT_DIR 下，broker-admin-token 为 0400 10001:10001），否则运行时退出 2"
   [[ -n $AGENT_IMAGE || ( -f $image_file && -s $image_file && $(grep -c '^SHIPMATE_AGENT_IMAGE=..*' "$image_file") -ge 1 ) ]] \
     || sm_warn "未设置 SHIPMATE_AGENT_IMAGE：student-agent-runtime.service 暂不启用，镜像就绪后重跑 bootstrap"
 }

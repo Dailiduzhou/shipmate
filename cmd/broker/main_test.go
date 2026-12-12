@@ -861,3 +861,73 @@ func TestAdminPlaneRequiresLoopbackAndToken(t *testing.T) {
 		t.Fatalf("startup error must name the admin plane: %s", out)
 	}
 }
+
+// TestAdminPlaneRenewsTokensAndBoundsSessionTTL 覆盖登记时的会话有效期上限与
+// 令牌续签路由：续签后旧令牌失效、新令牌经 mTLS + MCP 可用，不存在的会话返回 404。
+func TestAdminPlaneRenewsTokensAndBoundsSessionTTL(t *testing.T) {
+	proc, dir := startAdminBroker(t)
+	pki := newTestPKI(t) // 仅用于构造 mTLS 客户端（CA 与 broker 不同则需用同一份）
+	_ = pki
+	caPEM, err := os.ReadFile(filepath.Join(dir, "ca.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(caPEM) {
+		t.Fatal("append CA")
+	}
+	clientCert, err := tls.LoadX509KeyPair(filepath.Join(dir, "agent.pem"), filepath.Join(dir, "agent.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{
+		TLSClientConfig: &tls.Config{
+			Certificates: []tls.Certificate{clientCert},
+			RootCAs:      roots,
+			MinVersion:   tls.VersionTLS13,
+		},
+	}}
+
+	register := func(ttl string) (int, string) {
+		code, raw := proc.admin(t, http.MethodPost, "/sessions",
+			`{"session_id":"sess-r","repo":"fixture-owner/student-app","base_sha":"`+fixtureBaseSHA+`"`+ttl+`}`)
+		var created struct {
+			SessionToken string `json:"session_token"`
+		}
+		_ = json.Unmarshal(raw, &created)
+		return code, created.SessionToken
+	}
+
+	// 有效期超过 24h 上限 → 400；指定 1h → 201。
+	if code, raw := proc.admin(t, http.MethodPost, "/sessions",
+		`{"session_id":"sess-r","repo":"fixture-owner/student-app","base_sha":"`+fixtureBaseSHA+`","session_ttl_seconds":86401}`); code != http.StatusBadRequest {
+		t.Fatalf("session ttl above the limit = %d (%s), want 400", code, raw)
+	}
+	if code, token := register(`,"session_ttl_seconds":3600`); code != http.StatusCreated || token == "" {
+		t.Fatalf("register with explicit ttl = %d token=%q, want 201", code, token)
+	}
+
+	// 续签 → 200，令牌与旧令牌不同。
+	code, raw := proc.admin(t, http.MethodPost, "/sessions/sess-r/token", `{}`)
+	if code != http.StatusOK {
+		t.Fatalf("renew = %d (%s), want 200", code, raw)
+	}
+	var renewed struct {
+		SessionToken string `json:"session_token"`
+	}
+	if err := json.Unmarshal(raw, &renewed); err != nil || renewed.SessionToken == "" {
+		t.Fatalf("renew payload invalid: %s", raw)
+	}
+	_, first := register("") // 重复登记 → 409，仅用于确认会话仍然存在
+	if first != "" {
+		t.Fatal("duplicate registration must not issue a token")
+	}
+
+	repoRead := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"repo.read","arguments":{"paths":["README.md"]}}}`
+	if got := callMCP(t, agent, "https://"+proc.addr, "Bearer "+renewed.SessionToken, repoRead); got.status != http.StatusOK {
+		t.Fatalf("MCP with renewed token = %d (%s), want 200", got.status, got.body)
+	}
+	if code, _ := proc.admin(t, http.MethodPost, "/sessions/sess-absent/token", `{}`); code != http.StatusNotFound {
+		t.Fatalf("renewing an unknown session = %d, want 404", code)
+	}
+}

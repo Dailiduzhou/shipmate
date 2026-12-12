@@ -33,7 +33,11 @@ from typing import Any, Callable, Mapping
 from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
 from agent.adapters.broker_mcp_adapter import BrokerMCPAdapter
-from agent.adapters.broker_tools_adapter import BrokerBuildExecutor, BrokerToolsAdapter
+from agent.adapters.broker_tools_adapter import (
+    BrokerAdmin,
+    BrokerBuildExecutor,
+    BrokerToolsAdapter,
+)
 from agent.adapters.model_adapter import ModelBindingError, ModelClient, model_client_from_env
 from agent.adapters.ports import BuildExecutor, BrokerClient, SandboxProvider
 from agent.adapters.resume_entry import (
@@ -66,8 +70,13 @@ _ENV_AGENT_CA = "SHIPMATE_AGENT_CA_FILE"
 _ENV_AGENT_CERT = "SHIPMATE_AGENT_CERT_FILE"
 _ENV_AGENT_KEY = "SHIPMATE_AGENT_KEY_FILE"
 _ENV_BUILDEXECD_SESSIONS = "SHIPMATE_BUILDEXECD_SESSIONS"
+_ENV_BROKER_ORIGIN = "SHIPMATE_BROKER_ORIGIN"
 _ENV_BROKER_CA = "SHIPMATE_BROKER_CA_FILE"
-_ENV_BROKER_SESSIONS = "SHIPMATE_BROKER_SESSIONS"
+_ENV_BROKER_CLIENT_CERT = "SHIPMATE_BROKER_CLIENT_CERT"
+_ENV_BROKER_CLIENT_KEY = "SHIPMATE_BROKER_CLIENT_KEY"
+_ENV_BROKER_ADMIN_URL = "SHIPMATE_BROKER_ADMIN_URL"
+_ENV_BROKER_ADMIN_TOKEN = "SHIPMATE_BROKER_ADMIN_TOKEN_FILE"
+_ENV_BROKER_SNAPSHOT_DIR = "SHIPMATE_BROKER_SNAPSHOT_DIR"
 _ENV_RUNTIME_KEY = "SHIPMATE_RUNTIME_API_KEY_FILE"
 _ENV_MODEL_KEY = "SHIPMATE_MODEL_API_KEY_FILE"
 _ENV_MODEL_API_KEY = "OPENAI_API_KEY"
@@ -75,8 +84,6 @@ _ENV_MODEL_API_KEY = "OPENAI_API_KEY"
 _LOOPBACK = frozenset({"127.0.0.1", "localhost", "::1"})
 _SHA40 = re.compile(r"[0-9a-f]{40}\Z")
 _SESSION_ID = re.compile(r"[A-Za-z0-9._-]{1,128}\Z")
-_BROKER_TOKEN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
-_BROKER_BINDING_KEYS = frozenset({"origin", "token", "cert_file", "key_file"})
 _LISTEN_RE = re.compile(r"(127\.0\.0\.1|localhost|\[::1\]):([0-9]{1,5})\Z")
 _TASK_KEYS = frozenset({"repo", "base_sha", "expected_head_sha", "title", "repo_id",
                         "repo_full_name", "ci_workflow_ids"})
@@ -119,35 +126,6 @@ def _load_tokens(path: Path) -> dict[str, str]:
     return table
 
 
-def _load_broker_sessions(path: Path) -> dict[str, tuple[str, Path, Path, str]]:
-    """读取 ``{session_id: {origin, token, cert_file, key_file}}``。
-
-    Broker 是单会话进程（一个 ``BROKER_SESSION_ID``、一张客户端证书、一把 ``session_token``），
-    所以每个会话各有一条绑定；清单由启动 Broker 实例的调度方预置。
-    """
-    try:
-        table = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        raise RuntimeConfigError(f"cannot read Broker session file {path}") from None
-    bindings: dict[str, tuple[str, Path, Path, str]] = {}
-    for session_id, entry in table.items() if isinstance(table, dict) else ():
-        origin = urlsplit(entry["origin"]) if isinstance(entry, dict) else None
-        if (not isinstance(session_id, str) or not _SESSION_ID.fullmatch(session_id)
-                or not isinstance(entry, dict) or frozenset(entry) != _BROKER_BINDING_KEYS
-                or origin is None or origin.scheme != "https" or not origin.hostname
-                or origin.path not in ("", "/") or origin.query or origin.fragment
-                or origin.username is not None or origin.password is not None
-                or not isinstance(entry["token"], str) or not _BROKER_TOKEN.fullmatch(entry["token"])
-                or not Path(entry["cert_file"]).is_file() or not Path(entry["key_file"]).is_file()):
-            raise RuntimeConfigError(
-                f"Broker session file {path} has an invalid binding for {session_id!r}")
-        bindings[session_id] = (f"https://{origin.netloc}", Path(entry["cert_file"]),
-                                Path(entry["key_file"]), entry["token"])
-    if not bindings:
-        raise RuntimeConfigError(f"Broker session file {path} is empty")
-    return bindings
-
-
 def _channel(environ: Mapping[str, str], name: str, mode: str, *,
              allow_loopback_http: bool = False) -> str:
     """校验通道地址的 scheme 与所选后端一致；返回该地址。"""
@@ -179,8 +157,11 @@ class RuntimeConfig:
     notifier_url: str
     agent_tls: tuple[Path, Path, Path] | None
     buildexecd_sessions: dict[str, str]
-    broker_ca: Path
-    broker_sessions: dict[str, tuple[str, Path, Path, str]]
+    broker_origin: str
+    broker_tls: tuple[Path, Path, Path]
+    broker_admin_url: str
+    broker_admin_token: str
+    broker_snapshot_dir: str
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> "RuntimeConfig":
@@ -209,9 +190,22 @@ class RuntimeConfig:
             raise RuntimeConfigError(
                 f"{_ENV_AGENT_CA}, {_ENV_AGENT_CERT} and {_ENV_AGENT_KEY} are only used "
                 f"when {_ENV_MODE}=https")
-        broker_ca = Path(_required(env, _ENV_BROKER_CA))
-        if not broker_ca.is_file():
-            raise RuntimeConfigError(f"missing Broker TLS file {broker_ca}")
+        origin = urlsplit(_required(env, _ENV_BROKER_ORIGIN))
+        if (origin.scheme != "https" or not origin.hostname or origin.username is not None
+                or origin.password is not None or origin.query or origin.fragment
+                or origin.path not in ("", "/")):
+            raise RuntimeConfigError(f"{_ENV_BROKER_ORIGIN} must be an https origin")
+        broker_tls = tuple(Path(_required(env, name)) for name in
+                           (_ENV_BROKER_CA, _ENV_BROKER_CLIENT_CERT, _ENV_BROKER_CLIENT_KEY))
+        for path in broker_tls:
+            if not path.is_file():
+                raise RuntimeConfigError(f"missing Broker TLS file {path}")
+        admin_token = _read_key_file(Path(_required(env, _ENV_BROKER_ADMIN_TOKEN)))
+        if len(admin_token) < 16:
+            raise RuntimeConfigError(f"{_ENV_BROKER_ADMIN_TOKEN} must hold at least 16 characters")
+        snapshot_dir = _required(env, _ENV_BROKER_SNAPSHOT_DIR)
+        if not snapshot_dir.startswith("/"):
+            raise RuntimeConfigError(f"{_ENV_BROKER_SNAPSHOT_DIR} must be an absolute host path")
         return cls(
             listen=listen, state_dir=state_dir, mode=mode,
             api_key=_read_key_file(Path(_required(env, _ENV_RUNTIME_KEY))),
@@ -219,8 +213,11 @@ class RuntimeConfig:
             notifier_url=_channel(env, _ENV_NOTIFIER_URL, mode, allow_loopback_http=True),
             agent_tls=agent_tls,
             buildexecd_sessions=_load_tokens(Path(_required(env, _ENV_BUILDEXECD_SESSIONS))),
-            broker_ca=broker_ca,
-            broker_sessions=_load_broker_sessions(Path(_required(env, _ENV_BROKER_SESSIONS))),
+            broker_origin=f"https://{origin.netloc}",
+            broker_tls=broker_tls,
+            broker_admin_url=_required(env, _ENV_BROKER_ADMIN_URL),
+            broker_admin_token=admin_token,
+            broker_snapshot_dir=snapshot_dir,
         )
 
 
@@ -263,7 +260,7 @@ def post_json(url: str, path: str, payload: Mapping[str, Any], *,
 
 
 SandboxFactory = Callable[[str, str], SandboxProvider]
-RepoFactory = Callable[[str], tuple[BrokerClient, BuildExecutor]]
+RepoFactory = Callable[[State], tuple[BrokerClient, BuildExecutor]]
 
 
 class RuntimeHost:
@@ -287,24 +284,43 @@ class RuntimeHost:
         return ShellAdapter.from_url(self.config.buildexecd_url, token, session_id,
                                      ca_file=ca, cert_file=cert, key_file=key)
 
-    def _default_repo(self, session_id: str) -> tuple[BrokerClient, BuildExecutor]:
-        binding = self.config.broker_sessions.get(session_id)
-        if binding is None:
-            raise RuntimeConfigError(f"no Broker binding for session {session_id}")
-        origin, cert, key, token = binding
-        mcp = BrokerMCPAdapter(origin, self.config.broker_ca, cert, key, token)
-        broker = BrokerToolsAdapter(mcp, session_id=session_id)
-        return broker, BrokerBuildExecutor(broker)
+    def _default_repo(self, state: State) -> tuple[BrokerClient, BuildExecutor]:
+        """登记会话并装配 Broker 四动作与构建端口。
 
-    def _ports(self, session_id: str, token: str) -> tuple[Ports, TraceAdapter]:
-        broker, builder = self._repo_for(session_id)
-        trace = TraceAdapter(self.config.state_dir / "traces" / f"{session_id}.jsonl")
-        return Ports(model=self._model, sandbox=self._sandbox_for(session_id, token),
+        令牌是短期的：首次调用前登记会话，之后令牌失效时续签；构建前登记快照归属。
+        """
+        registration = state.context["notifier_registration"]
+        admin = BrokerAdmin(self.config.broker_admin_url, self.config.broker_admin_token,
+                            snapshot_dir=self.config.broker_snapshot_dir)
+        ca, cert, key = self.config.broker_tls
+
+        def client(token: str) -> BrokerMCPAdapter:
+            return BrokerMCPAdapter(self.config.broker_origin, ca, cert, key, token)
+
+        registered = False
+
+        def fresh() -> BrokerMCPAdapter:
+            nonlocal registered
+            if registered:
+                return client(admin.renew_token(state.session_id))
+            registered = True
+            return client(admin.register(state.session_id, registration["repo_full_name"],
+                                         state.base_sha))
+
+        broker = BrokerToolsAdapter(fresh(), session_id=state.session_id, refresh=fresh)
+        return broker, BrokerBuildExecutor(
+            broker, register_snapshot=lambda snapshot_id: admin.register_snapshot(
+                state.session_id, snapshot_id))
+
+    def _ports(self, state: State, token: str) -> tuple[Ports, TraceAdapter]:
+        broker, builder = self._repo_for(state)
+        trace = TraceAdapter(self.config.state_dir / "traces" / f"{state.session_id}.jsonl")
+        return Ports(model=self._model, sandbox=self._sandbox_for(state.session_id, token),
                      builder=builder, broker=broker, trace=trace), trace
 
     # ---- 会话推进
     def _drive(self, state: State, token: str, wake: Mapping[str, Any] | None) -> State:
-        ports, trace = self._ports(state.session_id, token)
+        ports, trace = self._ports(state, token)
         runtime = GraphRuntime(ports)
         try:
             state = runtime.resume(state, wake) if wake is not None else runtime.run(state)

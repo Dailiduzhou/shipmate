@@ -63,7 +63,7 @@ class Bindings:
         self.sandbox = FakeSandbox()
         self.model = FakeModel([shell_turn(usage=100) for _ in range(turns)])
 
-    def repo_for(self, session_id):
+    def repo_for(self, state):
         return self.broker, self.builder
 
     def sandbox_for(self, session_id, token):
@@ -89,9 +89,10 @@ class RuntimeHostTest(unittest.TestCase):
             buildexecd_url="unix:///run/shipmate/buildexecd.sock",
             notifier_url=f"unix://{self.notifier.socket_path}", agent_tls=None,
             buildexecd_sessions={name: TOKEN.format(i) for i, name in enumerate(sessions)},
-            broker_ca=Path("ca.pem"),
-            broker_sessions={name: ("https://broker.example.invalid", Path("cert.pem"),
-                                    Path("key.pem"), "b" * 43) for name in sessions})
+            broker_origin="https://broker.example.invalid",
+            broker_tls=(Path("ca.pem"), Path("cert.pem"), Path("key.pem")),
+            broker_admin_url="http://127.0.0.1:9101/admin",
+            broker_admin_token="a" * 32, broker_snapshot_dir="/opt/buildexecd/state/snapshots")
         host = RuntimeHost(config, SqliteSessionStore(self.state_dir / SQLITE_FILENAME),
                            bindings.model, sandbox_for=bindings.sandbox_for,
                            repo_for=bindings.repo_for)
@@ -224,7 +225,7 @@ class RuntimeHostTest(unittest.TestCase):
 
     def test_task_failures_release_the_claimed_token(self):
         class Broken(Bindings):
-            def repo_for(self, session_id):
+            def repo_for(self, state):
                 raise OSError("broker unreachable")
 
         self.host(Broken())
@@ -245,17 +246,19 @@ class RuntimeConfigTest(unittest.TestCase):
         for name in ("runtime.key", "model.key", "ca.pem", "cert.pem", "key.pem"):
             (root / name).write_text("value-" + name, encoding="utf-8")
         (root / "bx.json").write_text(json.dumps({"sess-1": "token-000000000001"}), encoding="utf-8")
-        binding = {"origin": "https://127.0.0.1:8443", "token": "b" * 43,
-                   "cert_file": str(root / "cert.pem"), "key_file": str(root / "key.pem")}
-        (root / "broker.json").write_text(json.dumps({"sess-1": binding}), encoding="utf-8")
-        self.binding = binding
+        (root / "admin.token").write_text("admin-token-0123456789abcdef", encoding="utf-8")
         self.base = {
             "SHIPMATE_LISTEN": "127.0.0.1:9100",
             "SHIPMATE_STATE_DIR": str(root / "state"),
             "SHIPMATE_RUNTIME_API_KEY_FILE": str(root / "runtime.key"),
             "SHIPMATE_BUILDEXECD_SESSIONS": str(root / "bx.json"),
+            "SHIPMATE_BROKER_ORIGIN": "https://127.0.0.1:8443",
             "SHIPMATE_BROKER_CA_FILE": str(root / "ca.pem"),
-            "SHIPMATE_BROKER_SESSIONS": str(root / "broker.json"),
+            "SHIPMATE_BROKER_CLIENT_CERT": str(root / "cert.pem"),
+            "SHIPMATE_BROKER_CLIENT_KEY": str(root / "key.pem"),
+            "SHIPMATE_BROKER_ADMIN_URL": "http://127.0.0.1:9101/admin",
+            "SHIPMATE_BROKER_ADMIN_TOKEN_FILE": str(root / "admin.token"),
+            "SHIPMATE_BROKER_SNAPSHOT_DIR": "/opt/buildexecd/state/snapshots",
             "SHIPMATE_AGENT_SERVICES": "unix",
             "SHIPMATE_BUILDEXECD_URL": "unix:///run/shipmate/buildexecd.sock",
             "SHIPMATE_NOTIFIER_URL": "http://127.0.0.1:18090",
@@ -265,10 +268,9 @@ class RuntimeConfigTest(unittest.TestCase):
         config = RuntimeConfig.from_env(self.base)
         self.assertEqual((config.mode, config.agent_tls), ("unix", None))
         self.assertEqual(config.buildexecd_sessions, {"sess-1": "token-000000000001"})
-        self.assertEqual(config.broker_sessions,
-                         {"sess-1": ("https://127.0.0.1:8443",
-                                     Path(self.work.name) / "cert.pem",
-                                     Path(self.work.name) / "key.pem", "b" * 43)})
+        self.assertEqual(config.broker_origin, "https://127.0.0.1:8443")
+        self.assertEqual((config.broker_admin_url, config.broker_snapshot_dir),
+                         ("http://127.0.0.1:9101/admin", "/opt/buildexecd/state/snapshots"))
 
         https = {**self.base, "SHIPMATE_AGENT_SERVICES": "https",
                  "SHIPMATE_BUILDEXECD_URL": "https://agent-services.example.invalid",
@@ -324,30 +326,22 @@ class RuntimeConfigTest(unittest.TestCase):
             with self.subTest(content=content), self.assertRaises(RuntimeConfigError):
                 RuntimeConfig.from_env({**self.base, "SHIPMATE_BUILDEXECD_SESSIONS": str(bad)})
 
-    def test_broker_bindings_are_per_session_and_fully_specified(self):
-        bad = Path(self.work.name) / "broker.json"
-        cases = [
-            ([]),
-            ({"sess-1": "b" * 43}),
-            ({"sess-1": {**self.binding, "origin": "http://127.0.0.1:8443"}}),
-            ({"sess-1": {**self.binding, "origin": "https://127.0.0.1:8443/mcp"}}),
-            ({"sess-1": {**self.binding, "token": "short"}}),
-            ({"sess-1": {**self.binding, "extra": 1}}),
-            ({"sess-1": {k: v for k, v in self.binding.items() if k != "token"}}),
-            ({"sess-1": {**self.binding, "cert_file": "/absent/cert.pem"}}),
-            ({"../x": self.binding}),
-        ]
-        for table in cases:
-            bad.write_text(json.dumps(table), encoding="utf-8")
-            with self.subTest(table=table), self.assertRaises(RuntimeConfigError):
-                RuntimeConfig.from_env({**self.base, "SHIPMATE_BROKER_SESSIONS": str(bad)})
-
     def test_main_exits_2_when_the_configuration_is_refused(self):
-        stderr = io.StringIO()
-        with mock.patch.object(os, "environ", {"SHIPMATE_AGENT_SERVICES": "tcp"}), \
-                contextlib.redirect_stderr(stderr):
-            self.assertEqual(main(), 2)
-        self.assertIn("SHIPMATE_LISTEN is required", stderr.getvalue())
+        short = Path(self.work.name) / "short.token"
+        short.write_text("short", encoding="utf-8")
+        for name, value, problem in (
+                ("SHIPMATE_AGENT_SERVICES", "tcp", "SHIPMATE_AGENT_SERVICES must be one of"),
+                ("SHIPMATE_BROKER_ADMIN_TOKEN_FILE", None, "SHIPMATE_BROKER_ADMIN_TOKEN_FILE"),
+                ("SHIPMATE_BROKER_ADMIN_TOKEN_FILE", str(short), "at least 16 characters")):
+            environ = {k: v for k, v in self.base.items() if k != name}
+            if value is not None:
+                environ[name] = value
+            stderr = io.StringIO()
+            with mock.patch.object(os, "environ", environ), \
+                    contextlib.redirect_stderr(stderr):
+                self.assertEqual(main(), 2)
+            with self.subTest(variable=name, value=value):
+                self.assertIn(problem, stderr.getvalue())
 
 
 if __name__ == "__main__":

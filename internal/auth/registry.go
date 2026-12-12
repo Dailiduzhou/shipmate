@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"net/http"
 	"regexp"
 	"strings"
 	"sync"
@@ -176,6 +177,34 @@ func (r *Registry) Register(spec SessionSpec) (*Session, string, error) {
 		st.session.Snapshots[s] = true
 	}
 	r.sessions[spec.SessionID] = st
+	view := st.session.clone()
+	return &view, token, nil
+}
+
+// RenewToken 为未吊销、未过期的会话签发新的短期 session_token（旧令牌随即失效）。
+// 会话本身保持不变：已登记的快照与受管提案继续有效，供 CI 等待后的续跑使用。
+func (r *Registry) RenewToken(sessionID string) (*Session, string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := r.now()
+	st, ok := r.sessions[sessionID]
+	if !ok || st.revoked || !now.Before(st.sessionExpiry) {
+		return nil, "", &AuthError{ErrCode: ErrCodeAuthInvalid, Status: http.StatusNotFound,
+			Detail: "session 不存在、已吊销或已过期"}
+	}
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return nil, "", &AuthError{ErrCode: ErrCodeAuthInvalid, Status: 500,
+			Detail: "session_token 随机源失败"}
+	}
+	token := base64.RawURLEncoding.EncodeToString(raw)
+	sum := sha256.Sum256([]byte(token))
+	st.tokenHash = hex.EncodeToString(sum[:])
+	tokenTTL := r.def.TokenTTL
+	if tokenTTL <= 0 || tokenTTL > st.sessionExpiry.Sub(now) {
+		tokenTTL = st.sessionExpiry.Sub(now)
+	}
+	st.tokenExpiry = now.Add(tokenTTL)
 	view := st.session.clone()
 	return &view, token, nil
 }

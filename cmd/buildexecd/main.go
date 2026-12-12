@@ -38,6 +38,7 @@ const (
 
 type config struct {
 	socketPath             string
+	socketGroup            int
 	stateDir               string
 	auditDir               string
 	sessionsFile           string
@@ -118,6 +119,7 @@ func loadConfig(args []string) (config, error) {
 	fs.SetOutput(io.Discard)
 	fs.Usage = func() {}
 	fs.StringVar(&cfg.socketPath, "socket", "/run/shipmate/buildexecd.sock", "unix socket path")
+	fs.IntVar(&cfg.socketGroup, "socket-group", 0, "gid granted access to the unix socket (0660); 0 keeps 0600")
 	fs.StringVar(&cfg.stateDir, "state", "/var/lib/shipmate-buildexecd", "state dir (snapshots/jobs)")
 	fs.StringVar(&cfg.auditDir, "audit", "/var/lib/shipmate-buildexecd/audit", "audit chain dir")
 	fs.StringVar(&cfg.sessionsFile, "sessions", "", "JSON file {session_id: token} provisioned by the scheduler")
@@ -298,6 +300,24 @@ func newServer(cfg config, log *slog.Logger) (*server, error) {
 }
 
 // loadSessions 读取受信调度器预置的 {session_id: token} 映射。
+// applySocketAccess 设置套接字访问权限：默认仅 buildexecd 自身（0600）；给出大于 0 的属组时为 0660，
+// 使以该组运行的其他受信进程（Agent 运行时容器）也能连接。
+func applySocketAccess(path string, gid int) error {
+	mode := os.FileMode(0o600)
+	if gid > 0 {
+		mode = os.FileMode(0o660)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		return fmt.Errorf("chmod socket: %w", err)
+	}
+	if gid > 0 {
+		if err := os.Chown(path, -1, gid); err != nil {
+			return fmt.Errorf("chown socket group: %w", err)
+		}
+	}
+	return nil
+}
+
 func loadSessions(path string) (map[string]string, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -333,9 +353,9 @@ func (s *server) Serve(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("listen unix: %w", err)
 	}
-	if err := os.Chmod(s.cfg.socketPath, 0o600); err != nil {
+	if err := applySocketAccess(s.cfg.socketPath, s.cfg.socketGroup); err != nil {
 		ln.Close()
-		return fmt.Errorf("chmod socket: %w", err)
+		return err
 	}
 	stopEgress, err := s.startEgress(ctx)
 	if err != nil {

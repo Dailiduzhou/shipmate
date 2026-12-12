@@ -92,8 +92,9 @@ F02 验收要求受信调度方能在运行时登记会话、冻结登记快照�
 
 | 方法与路径 | 语义 | 判据 |
 | --- | --- | --- |
-| `POST {path}/sessions` | `{session_id, repo, base_sha, client_identity?}` → 签发短期 `session_token` | 严格解码（未知字段 400）；repo 不符 400；`client_identity` 必须等于受信适配器证书身份；重复 session 4xx；审计不可用 503 |
+| `POST {path}/sessions` | `{session_id, repo, base_sha, client_identity?, session_ttl_seconds?}` → 签发短期 `session_token` | 严格解码（未知字段 400）；repo 不符 400；`client_identity` 必须等于受信适配器证书身份；`session_ttl_seconds` 可选，范围 0–86400（覆盖 CI 等待与多轮自修），超出即 400；重复 session 4xx；审计不可用 503 |
 | `POST {path}/sessions/{id}/revoke` | 吊销会话与其 token | 未知/已过期会话 404；吊销后 MCP 立即 403 |
+| `POST {path}/sessions/{id}/token` | — → 新 `session_token` | 为未吊销、未过期的会话续签短期令牌；旧令牌随即失效，已登记的快照与受管提案保持不变；会话不存在或已过期 404 |
 | `POST {path}/sessions/{id}/snapshots` | `{workspace_archive_path}` → `{snapshot_id}` | 路径必须绝对、普通文件、非符号链接、≤64 MiB；**`snapshot_id = sha256(归档字节)`**，与 `buildexecd` 快照库同一内容寻址 |
 
 管理面的每个动作都先写 `intent` 审计再执行，再写 `result`；账本不可用即 503（不产生副作用）。

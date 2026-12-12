@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/Dailiduzhou/shipmate/internal/audit"
 	"github.com/Dailiduzhou/shipmate/internal/auth"
@@ -23,6 +24,7 @@ import (
 const (
 	adminActionRegister = "admin.session.register"
 	adminActionRevoke   = "admin.session.revoke"
+	adminActionRenew    = "admin.session.renew_token"
 	adminActionSnapshot = "admin.snapshot.register"
 
 	// adminMaxBodyBytes 限制管理面请求体（仅 JSON 小对象）。
@@ -94,6 +96,7 @@ func (a *adminPlane) routes() http.Handler {
 	mux.HandleFunc("POST "+base+"/sessions", a.handleRegister)
 	mux.HandleFunc("POST "+base+"/sessions/{id}/revoke", a.handleRevoke)
 	mux.HandleFunc("POST "+base+"/sessions/{id}/snapshots", a.handleSnapshot)
+	mux.HandleFunc("POST "+base+"/sessions/{id}/token", a.handleRenewToken)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !a.authorized(r) {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"code": "ERR_AUTH_INVALID"})
@@ -114,11 +117,15 @@ func (a *adminPlane) authorized(r *http.Request) bool {
 }
 
 type adminRegisterRequest struct {
-	SessionID      string `json:"session_id"`
-	Repo           string `json:"repo"`
-	BaseSHA        string `json:"base_sha"`
-	ClientIdentity string `json:"client_identity"`
+	SessionID         string `json:"session_id"`
+	Repo              string `json:"repo"`
+	BaseSHA           string `json:"base_sha"`
+	ClientIdentity    string `json:"client_identity"`
+	SessionTTLSeconds int    `json:"session_ttl_seconds"` // 可选：会话有效期（秒），缺省用默认值
 }
+
+// adminMaxSessionTTL 为登记时可指定的会话有效期上限（覆盖 CI 等待与多轮自修）。
+const adminMaxSessionTTL = 24 * time.Hour
 
 type adminSnapshotRequest struct {
 	WorkspaceArchivePath string `json:"workspace_archive_path"`
@@ -149,10 +156,16 @@ func (a *adminPlane) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": audit.ErrCodeAuditUnavailable})
 		return
 	}
+	if req.SessionTTLSeconds < 0 || time.Duration(req.SessionTTLSeconds)*time.Second > adminMaxSessionTTL {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "ERR_REQUEST_INVALID",
+			"detail": "session_ttl_seconds must be between 0 and 86400"})
+		return
+	}
 	session, token, err := a.registry.Register(auth.SessionSpec{
 		SessionID:      req.SessionID,
 		ClientIdentity: identity,
 		BaseSHA:        req.BaseSHA,
+		SessionTTL:     time.Duration(req.SessionTTLSeconds) * time.Second,
 	})
 	if err != nil {
 		var authErr *auth.AuthError
@@ -192,6 +205,40 @@ func (a *adminPlane) handleRevoke(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"session_id": sessionID, "revoked": true})
+}
+
+// handleRenewToken 为未过期会话续签短期 session_token；已登记的快照与受管提案保持不变。
+func (a *adminPlane) handleRenewToken(w http.ResponseWriter, r *http.Request) {
+	sessionID := r.PathValue("id")
+	if !a.sessionExists(sessionID) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"code": "ERR_SESSION_NOT_FOUND"})
+		return
+	}
+	if _, err := a.ledger.AppendIntent("admin", sessionID, adminActionRenew, nil); err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": audit.ErrCodeAuditUnavailable})
+		return
+	}
+	session, token, err := a.registry.RenewToken(sessionID)
+	if err != nil {
+		var authErr *auth.AuthError
+		if errors.As(err, &authErr) {
+			writeJSON(w, authErr.Status, map[string]string{"code": authErr.ErrCode, "detail": authErr.Detail})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"code": auth.ErrCodeAuthInvalid})
+		return
+	}
+	if _, err := a.ledger.AppendResult("admin", sessionID, adminActionRenew, nil); err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": audit.ErrCodeAuditUnavailable})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"session_id":     session.SessionID,
+		"session_token":  token,
+		"base_sha":       session.BaseSHA,
+		"expires_at":     session.TokenExpires.UTC().Format("2006-01-02T15:04:05Z"),
+		"managed_branch": session.ManagedBranch,
+	})
 }
 
 // handleSnapshot 把会话工作区归档按内容 SHA256 冻结登记为不可变快照。

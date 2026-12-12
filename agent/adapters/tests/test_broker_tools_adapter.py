@@ -6,11 +6,16 @@ MCP 传输由按 (工具名) 脚本化应答的替身承担；真实的 mTLS 与
 
 from __future__ import annotations
 
+import http.server
+import json
+import threading
 import unittest
 
 from agent.adapters.broker_mcp_adapter import BrokerReadError, _rejection
 from agent.adapters.broker_tools_adapter import (
     BrokerActionError,
+    BrokerAdmin,
+    BrokerAdminError,
     BrokerBuildExecutor,
     BrokerToolsAdapter,
 )
@@ -140,6 +145,141 @@ class BrokerToolsAdapterTest(unittest.TestCase):
 
         self.assertTrue(outcome.ok)
         self.assertEqual(self.mcp.calls[0]["name"], "sandbox.build")
+
+
+class _AdminPlane:
+    """回环上的 Broker 管理面替身：记录请求，按路由应答。"""
+
+    def __init__(self):
+        self.requests: list[dict] = []
+        missing = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length) or b"{}")
+                missing.requests.append({"path": self.path, "body": body,
+                                         "authorization": self.headers.get("Authorization")})
+                path = self.path
+                if path.endswith("/revoke"):
+                    status, payload = 200, {"revoked": True}
+                elif path == "/admin/sessions":
+                    status, payload = 201, {"session_id": body["session_id"], "session_token": "n" * 43}
+                elif path.endswith("/token") and "sess-absent" not in path:
+                    status, payload = 200, {"session_token": "r" * 43}
+                elif path.endswith("/snapshots"):
+                    status, payload = 200, {"snapshot_id": "s" * 64}
+                else:
+                    status, payload = 404, {"code": "ERR_SESSION_NOT_FOUND"}
+                raw = json.dumps(payload).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *args):
+                pass
+
+        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.05},
+                         daemon=True).start()
+        self.port = self._server.server_address[1]
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+
+class BrokerAdminTest(unittest.TestCase):
+    def setUp(self):
+        self.plane = _AdminPlane()
+        self.addCleanup(self.plane.close)
+        self.admin = BrokerAdmin(f"http://127.0.0.1:{self.plane.port}/admin", "admin-token-0123456789",
+                                 snapshot_dir="/opt/bx/state/snapshots")
+
+    def test_registration_revokes_first_and_asks_for_the_longest_session(self):
+        token = self.admin.register("agent-01", "org/app", "a" * 40)
+
+        self.assertEqual(token, "n" * 43)
+        revoke, register = self.plane.requests
+        self.assertEqual(revoke["path"], "/admin/sessions/agent-01/revoke")
+        self.assertEqual(register["body"], {"session_id": "agent-01", "repo": "org/app",
+                                            "base_sha": "a" * 40, "session_ttl_seconds": 86400})
+        self.assertEqual(register["authorization"], "Bearer admin-token-0123456789")
+
+    def test_renewal_and_snapshot_registration_use_the_expected_routes(self):
+        self.assertEqual(self.admin.renew_token("agent-01"), "r" * 43)
+        self.admin.register_snapshot("agent-01", "b" * 64)
+
+        self.assertEqual([request["path"] for request in self.plane.requests],
+                         ["/admin/sessions/agent-01/token", "/admin/sessions/agent-01/snapshots"])
+        self.assertEqual(self.plane.requests[1]["body"],
+                         {"workspace_archive_path": "/opt/bx/state/snapshots/" + "b" * 64 + ".tar"})
+
+    def test_refusals_and_unsafe_inputs_are_errors_without_the_admin_token(self):
+        with self.assertRaises(BrokerAdminError) as caught:
+            self.admin.renew_token("sess-absent")
+        self.assertIn("HTTP 404 ERR_SESSION_NOT_FOUND", str(caught.exception))
+        self.assertNotIn("admin-token", str(caught.exception))
+        for call in (lambda: self.admin.register("../x", "org/app", "a" * 40),
+                     lambda: self.admin.register("agent-01", "org/app", "short"),
+                     lambda: self.admin.register_snapshot("agent-01", "not-a-digest")):
+            with self.assertRaises(BrokerAdminError):
+                call()
+        self.assertEqual(len(self.plane.requests), 1, "invalid inputs never reach the admin plane")
+
+    def test_the_admin_plane_must_be_loopback_http_with_a_real_token(self):
+        for url in ("https://127.0.0.1:9101/admin", "http://10.0.0.5:9101/admin",
+                    "http://127.0.0.1:9101", "http://user:pw@127.0.0.1:9101/admin"):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                BrokerAdmin(url, "admin-token-0123456789", snapshot_dir="/s")
+        with self.assertRaises(ValueError):
+            BrokerAdmin("http://127.0.0.1:9101/admin", "short", snapshot_dir="/s")
+        with self.assertRaises(ValueError):
+            BrokerAdmin("http://127.0.0.1:9101/admin", "admin-token-0123456789", snapshot_dir="relative")
+
+
+class TokenRefreshTest(unittest.TestCase):
+    def test_an_expired_token_is_renewed_once_and_the_call_retried(self):
+        class ExpiringMCP(FakeMCP):
+            def __init__(self, replies):
+                super().__init__()
+                self.replies["repo.read"] = list(replies)
+
+        stale, fresh = ExpiringMCP([BrokerReadError(401, "ERR_AUTH_INVALID")]), ExpiringMCP(
+            [{"files": [{"path": "go.mod", "content": "module x"}]}])
+        broker = BrokerToolsAdapter(stale, session_id="sess-1", refresh=lambda: fresh)
+
+        self.assertEqual(broker.repo_read(["go.mod"]), {"go.mod": b"module x"})
+        self.assertEqual(len(stale.calls), 1)
+        self.assertEqual(len(fresh.calls), 1)
+
+    def test_a_second_rejection_after_renewal_is_reported(self):
+        class Rejecting(FakeMCP):
+            def call(self, name, arguments):
+                super().call(name, arguments)
+                raise BrokerReadError(403, "ERR_AUTH_INVALID")
+
+        rejecting = Rejecting()
+        rejecting.script("repo.read", {}, {})
+        broker = BrokerToolsAdapter(rejecting, session_id="sess-1", refresh=lambda: rejecting)
+        with self.assertRaises(BrokerActionError) as caught:
+            broker.repo_read(["go.mod"])
+        self.assertEqual((caught.exception.status, caught.exception.code), (403, "ERR_AUTH_INVALID"))
+        self.assertEqual(len(rejecting.calls), 2)
+
+    def test_the_build_executor_registers_the_snapshot_before_building(self):
+        self.mcp = FakeMCP()
+        self.mcp.script("sandbox.build", build_result())
+        registered = []
+        broker = BrokerToolsAdapter(self.mcp, session_id="sess-1")
+
+        outcome = BrokerBuildExecutor(broker, register_snapshot=registered.append).build(
+            SNAPSHOT, "go-http", 900)
+
+        self.assertTrue(outcome.ok)
+        self.assertEqual(registered, [SNAPSHOT])
 
 
 class RejectionParsingTest(unittest.TestCase):

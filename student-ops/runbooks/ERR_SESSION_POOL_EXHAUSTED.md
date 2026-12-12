@@ -25,7 +25,6 @@ systemctl status student-agent-runtime --no-pager
 
 1. 扩充令牌池：调大 `SHIPMATE_AGENT_TOKENS` 后由管理员在 `bx-sessions.json` 追加新的
    `{session_id: token}` 条目，并以同一文件作为 buildexecd 的 `-sessions` 重启 buildexecd。
-2. 同时为新增会话在 `broker-sessions.json` 补一条 Broker 绑定。
 3. 重启运行时：`systemctl restart student-agent-runtime`。
 4. 不要删除 `bx-sessions.json` 重建：buildexecd 与运行时必须持有同一份令牌，删除后既有绑定全部失效。
 

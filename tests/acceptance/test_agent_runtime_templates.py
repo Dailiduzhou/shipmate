@@ -22,13 +22,17 @@ class AgentRuntimeTemplateTest(unittest.TestCase):
         env = dict(line.split("=", 1) for line in _ENV.read_text(encoding="utf-8").splitlines()
                    if line and not line.startswith("#"))
         for name in ("SHIPMATE_BUILDEXECD_SESSIONS", "SHIPMATE_BROKER_CA_FILE",
-                     "SHIPMATE_BROKER_SESSIONS", "SHIPMATE_RUNTIME_API_KEY_FILE",
+                     "SHIPMATE_BROKER_CLIENT_CERT", "SHIPMATE_BROKER_CLIENT_KEY",
+                     "SHIPMATE_BROKER_ADMIN_TOKEN_FILE", "SHIPMATE_RUNTIME_API_KEY_FILE",
                      "SHIPMATE_MODEL_API_KEY_FILE"):
             with self.subTest(variable=name):
                 self.assertTrue(env[name].startswith(_MOUNTS), env[name])
         self.assertEqual(env["SHIPMATE_LISTEN"], "127.0.0.1:9100")
         self.assertEqual((env["SHIPMATE_STATE_DIR"], env["SHIPMATE_AGENT_SERVICES"]),
                          ("/state", "unix"))
+        self.assertEqual(env["SHIPMATE_BROKER_ORIGIN"], "https://127.0.0.1:8443")
+        self.assertTrue(env["SHIPMATE_BROKER_ADMIN_URL"].startswith("http://127.0.0.1:"), env["SHIPMATE_BROKER_ADMIN_URL"])
+        self.assertTrue(env["SHIPMATE_BROKER_SNAPSHOT_DIR"].startswith("/"), env["SHIPMATE_BROKER_SNAPSHOT_DIR"])
 
     def test_the_input_directory_is_mounted_at_the_same_path_and_the_unit_is_enableable(self):
         unit = _UNIT.read_text(encoding="utf-8")

@@ -107,6 +107,9 @@ type BuildExecutor interface {
 | `POST /v1/sandboxes/{id}/exec` | `{"cmd":[...],"timeout_seconds":N}` | 固定 argv 在隔离区内执行，审计先于副作用；返回退出码/信号/输出/超限与截断等观测；跨会话 403 |
 | `GET /v1/sandboxes/{id}/file?path=<rel>` | — | 读取工作区普通文件：200 原始字节（`application/octet-stream`、`Cache-Control: no-store`）；实例/文件不存在 404 `ERR_SANDBOX_NOT_FOUND`；非法相对路径 400；超限 413 `ERR_SANDBOX_FILE_TOO_LARGE`；跨会话 403；审计动作 `sandbox.read`（只记动作名，不记路径/内容） |
 | `PUT /v1/sandboxes/{id}/file?path=<rel>` | 原始文件字节（≤ `ArchiveLimits.MaxFileBytes`） | 原子写入工作区普通文件后返回 200 `{"sandbox_id"}`；超限 413 `ERR_SANDBOX_FILE_TOO_LARGE`；非法相对路径 400；跨会话 403；审计动作 `sandbox.write`（只记动作名，不记路径/内容） |
+
+运行时容器（uid `10001`）需要连接该套接字时，以 `-socket-group <gid>` 启动：套接字变为 `0660` 并归入指定组（默认 `0` 保持 `0600`）。
+
 | `POST /v1/sandboxes/{id}/snapshot` | `{}` | `Instance.ExportSnapshot` 冻结工作区并按会话归属登记共享 `SnapshotStore`；返回 201 `{"sandbox_id","snapshot_id"}`，可被 `POST /v1/builds` 直接消费；跨会话 403 |
 | `DELETE /v1/sandboxes/{id}` | — | 杀灭完整进程组并删除工作区，核验运行态清零后返回 `verified_zero_state` |
 
