@@ -674,3 +674,46 @@ func equalStrings(a, b []string) bool {
 	}
 	return true
 }
+
+func TestWorkspaceMatchesSubmittedTree(t *testing.T) {
+	f := newFakeGitHub(t, map[string]string{"main.go": "package main\n", "go.mod": "module demo\n", ".env": "ignored", "secrets/db_app_password": "ignored"})
+	s := submitServer(t, f, submitToken)
+	ctx := context.Background()
+	diff := strings.ReplaceAll(addDoc, "docs/new.md", "Dockerfile")
+	files, err := s.Workspace(ctx, f.baseSHA, diff)
+	if err != nil || len(files) != 3 || string(files["Dockerfile"]) != "hello\nworld\n" || len(f.branches) != 0 {
+		t.Fatalf("preview: %v %v", files, err)
+	}
+	res, err := s.Submit(ctx, SubmitRequest{SessionID: "sess-1", BaseSHA: f.baseSHA, ExpectedHeadSHA: f.baseSHA, Title: "build", UnifiedDiff: diff})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range files {
+		if got := f.trees[f.commits[res.HeadSHA]][name].SHA; got != policy.BlobSHA(data) {
+			t.Fatalf("PR differs at %s", name)
+		}
+	}
+	if _, err := s.Workspace(ctx, res.HeadSHA, diff); err == nil {
+		t.Fatal("duplicate addition accepted on latest head")
+	}
+	if _, err := s.Workspace(ctx, res.HeadSHA, strings.ReplaceAll(addDoc, "docs/new.md", ".github/test.yml")); err == nil {
+		t.Fatal("protected path accepted")
+	}
+}
+
+func TestWorkspacePreservesGoReferencesButRejectsCredentials(t *testing.T) {
+	for _, tc := range []struct {
+		path, content string
+		ok            bool
+	}{
+		{"main.go", "package example\nconst defaultPasswordFile = \"/run/secrets/db_app_password\"", true},
+		{"db.go", "package example\nfunc configure(password string) { cfg.Password = password }", true},
+		{"db.go", "package example\nfunc configure() { cfg.Password = \"plaintext-password\" }", false},
+		{"db.go", "package example\nfunc configure(password string) { cfg.Password = password }\n// password=plaintext-password", false},
+		{"Dockerfile", "ENV password=plaintext-password", false},
+	} {
+		if safeWorkspaceFile(tc.path, []byte(tc.content)) != tc.ok {
+			t.Errorf("unexpected workspace check for %q", tc.content)
+		}
+	}
+}

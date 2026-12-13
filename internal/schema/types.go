@@ -115,7 +115,8 @@ type DeployerState struct {
 
 // MCPRepoReadInput 是 repo.read 工具入参（服务端固定仓库与 base_sha）。
 type MCPRepoReadInput struct {
-	Paths []string `json:"paths"`
+	Paths         []string `json:"paths,omitempty"`
+	WorkspaceDiff *string  `json:"workspace_diff,omitempty"`
 }
 
 // MCPSandboxBuildInput 是 sandbox.build 工具入参。

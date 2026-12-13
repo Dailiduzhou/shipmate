@@ -37,6 +37,8 @@ class SandboxProvider(Protocol):
 
     def list_files(self, rel_path: str) -> list[str]: ...
 
+    def replace_workspace(self, files: dict[str, bytes]) -> None: ...
+
     def export_snapshot(self) -> str:
         """冻结不可变快照，返回 SHA256 ``snapshot_id``。"""
 
@@ -116,6 +118,8 @@ class BrokerClient(Protocol):
     ``sandbox.build`` 动作由平台绑定层映射到注入的 ``BuildExecutor``；
     本端口承载四动作契约面（repo.read / sandbox.build / proposal.submit / ci.read）。
     """
+
+    def workspace(self, diff: str) -> dict[str, bytes]: ...
 
     def repo_read(self, paths: Sequence[str]) -> dict[str, bytes]: ...
 

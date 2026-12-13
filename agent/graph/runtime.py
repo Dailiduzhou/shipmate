@@ -18,7 +18,6 @@ from agent.graph.human_todo import escalate, render_human_todo
 from agent.graph.nodes import (
     NODES,
     PHASE_CI_READ,
-    PHASE_PROPOSE,
     PHASE_SANDBOX_BUILD,
 )
 from agent.graph.ports import Ports
@@ -129,6 +128,7 @@ class GraphRuntime:
             if reason is not None:
                 escalate(state, BUDGET_EXHAUSTED, detail=f"预算上限触发：{reason}")
                 break
+            state.elapsed_s = self.clock() - state.started_mono
             state.visited_phases.append(state.phase)
             state = NODES[state.phase](state, self.ports, self.config)
             self._emit_pending(state)
@@ -156,8 +156,6 @@ class GraphRuntime:
             return (f"墙钟耗时 {elapsed:.1f}s 超过上限 {self.config.max_wallclock_s}s")
         if state.tokens_used > self.config.max_tokens:
             return f"模型 Token {state.tokens_used} 超过上限 {self.config.max_tokens}"
-        if state.phase == PHASE_PROPOSE and state.rounds_used >= self.config.max_rounds:
-            return f"CI 自修轮数 {state.rounds_used} 达到上限 {self.config.max_rounds}"
         if state.phase == PHASE_SANDBOX_BUILD and state.builds_used >= self.config.max_builds:
             return f"sandbox.build 次数 {state.builds_used} 达到上限 {self.config.max_builds}"
         return None

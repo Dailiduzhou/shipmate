@@ -57,7 +57,7 @@ class BrokerMCPAdapter:
         self._ids = itertools.count(1)
         self._initialized = False
 
-    def _post(self, method: str, params: dict, *, notification: bool = False) -> dict | None:
+    def _post(self, method: str, params: dict, *, notification: bool = False, timeout_s: float = 12) -> dict | None:
         request_id = None if notification else next(self._ids)
         body = {"jsonrpc": "2.0", "method": method, "params": params}
         headers = {
@@ -69,7 +69,7 @@ class BrokerMCPAdapter:
             body["id"] = request_id
         if method != "initialize":
             headers["MCP-Protocol-Version"] = _VERSION
-        conn = http.client.HTTPSConnection(self._host, self._port, context=self._tls, timeout=12)
+        conn = http.client.HTTPSConnection(self._host, self._port, context=self._tls, timeout=timeout_s)
         try:
             conn.request("POST", "/mcp", json.dumps(body), headers)
             reply = conn.getresponse()
@@ -105,10 +105,10 @@ class BrokerMCPAdapter:
         self._initialize()
         return self._post("tools/list", {})["tools"]
 
-    def call(self, name: str, arguments: dict) -> dict:
+    def call(self, name: str, arguments: dict, *, timeout_s: float = 12) -> dict:
         """调用一个在册工具并返回其 ``structuredContent``。"""
         self._initialize()
-        result = self._post("tools/call", {"name": name, "arguments": arguments})
+        result = self._post("tools/call", {"name": name, "arguments": arguments}, timeout_s=timeout_s)
         content = result.get("structuredContent")
         if not isinstance(content, dict):
             raise ValueError("Broker tool returned no structuredContent")

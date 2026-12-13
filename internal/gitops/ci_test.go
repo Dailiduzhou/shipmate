@@ -35,6 +35,8 @@ func logZip(t *testing.T, entries map[string]string) []byte {
 }
 
 type ciFixture struct {
+	empty          bool
+	queued         bool
 	runPath        string
 	headSHA        string
 	jobConclusion  string
@@ -62,6 +64,14 @@ func newCIFixture(t *testing.T, f ciFixture) (*CIReader, func()) {
 	mux.HandleFunc("/repos/o/student-app/actions/runs", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("head_sha") != f.headSHA {
 			http.Error(w, "unknown head", http.StatusNotFound)
+			return
+		}
+		if f.empty {
+			_, _ = w.Write([]byte(`{"total_count":0,"workflow_runs":[]}`))
+			return
+		}
+		if f.queued {
+			_ = json.NewEncoder(w).Encode(map[string]any{"total_count": 1, "workflow_runs": []map[string]any{{"id": 123, "path": f.runPath, "head_sha": f.headSHA, "status": "queued"}}})
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -106,6 +116,17 @@ func newCIFixture(t *testing.T, f ciFixture) (*CIReader, func()) {
 		t.Fatal(err)
 	}
 	return reader, srv.Close
+}
+
+func TestCIWaitingBeforeLogsAreAvailable(t *testing.T) {
+	for _, f := range []ciFixture{{empty: true}, {queued: true}} {
+		reader, closeFn := newCIFixture(t, f)
+		result, err := reader.ReadRun(context.Background(), CIQuery{HeadSHA: ciHead, AllowedWorkflows: []string{"ci.yaml"}})
+		closeFn()
+		if err != nil || result.Status != "queued" || result.HeadSHA != ciHead || result.RawLog != "" {
+			t.Fatalf("%+v %v", result, err)
+		}
+	}
 }
 
 func TestCIReaderReadsRunAndRedactsNothing(t *testing.T) {

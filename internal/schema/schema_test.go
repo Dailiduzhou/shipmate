@@ -386,10 +386,18 @@ func TestValidateDeployEventSchema(t *testing.T) {
 
 func TestValidateMCPInputs(t *testing.T) {
 	// repo.read
+	for _, value := range []string{`{"workspace_diff":""}`, `{"workspace_diff":"diff --git ..."}`} {
+		if input, err := DecodeStrict[MCPRepoReadInput](strings.NewReader(value), DefaultMaxBytes, NameMCPRepoRead); err != nil || input.WorkspaceDiff == nil {
+			t.Fatalf("workspace: %v", err)
+		}
+	}
 	if err := Validate(NameMCPRepoRead, []byte(`{"paths":["cmd/app/main.go","internal/",".github/workflows/ci.yaml",".env.example"]}`)); err != nil {
 		t.Fatalf("valid repo.read paths rejected: %v", err)
 	}
 	for _, bad := range []string{
+		`{"paths":["a"],"workspace_diff":""}`,
+		`{"workspace_diff":null}`,
+		`{"workspace_diff":"","head_sha":"override"}`,
 		`{"paths":["../escape"]}`,
 		`{"paths":["a/../b"]}`,
 		`{"paths":["/abs"]}`,

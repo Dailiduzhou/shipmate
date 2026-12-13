@@ -119,6 +119,13 @@ class ScriptedBroker:
     def repo_read(self, paths) -> dict[str, bytes]:
         return dict(REPO_FILES)
 
+    def workspace(self, diff):
+        files = dict(REPO_FILES)
+        if diff:
+            files["Dockerfile"] = "".join(line[1:] for line in diff.splitlines(True)
+                                          if line.startswith("+") and not line.startswith("+++")).encode()
+        return files
+
     def sandbox_build(self, snapshot_id, preset):
         raise NotImplementedError("sandbox.build is delegated to the BuildExecutor port")
 

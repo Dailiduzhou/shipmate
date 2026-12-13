@@ -123,7 +123,8 @@ class RuntimeHostTest(unittest.TestCase):
         status, payload = self.post(TASK)
         self.assertEqual((status, payload["status"]), (202, "accepted"))
         self.wait_for(lambda: self.store().exists("sess-1")
-                      and self.store().load("sess-1").get("termination") == "ci_pending")
+                      and self.store().load("sess-1").get("termination") == "ci_pending"
+                      and bool(self.notifier_posts()))
         return payload["session_id"]
 
     def test_a_task_runs_to_a_suspended_session_and_registers_with_the_notifier(self):
@@ -142,9 +143,49 @@ class RuntimeHostTest(unittest.TestCase):
         self.assertEqual(len(trace.read_text(encoding="utf-8").splitlines()), len(record["trace"]))
         self.assertEqual(oct(trace.stat().st_mode & 0o777), "0o600")
 
+    def test_expired_pending_session_closes_without_renewal(self):
+        sid = self.start_task(Bindings(PENDING))
+        host = self.server._server.get_app()
+        record = self.store().load(sid)
+        record["context"]["session_deadline"] = 0
+        self.store().save(sid, record)
+        with mock.patch.object(host, "_repo_for") as repo:
+            host._check_success(sid)
+            repo.assert_not_called()
+        saved = self.store().load(sid)
+        self.assertEqual(saved["termination"], "platform_unavailable")
+        self.assertIn("会话已过期", saved["human_todo_md"])
+        self.assertEqual(self.notifier_posts()[-1][0], "/v1/sessions/close")
+
+    def test_only_matching_success_closes_without_a_model_call(self):
+        bindings = Bindings(PENDING, CiStatus(state="success", head_sha=SECOND_HEAD_SHA),
+                            FAILURE, SUCCESS_CI)
+        sid = self.start_task(bindings)
+        host = self.server._server.get_app()
+        for _ in range(2):
+            host._check_success(sid)
+            self.assertEqual(self.store().load(sid)["termination"], "ci_pending")
+        host._check_success(sid)
+        self.assertEqual(self.store().load(sid)["termination"], "success")
+        self.assertEqual(len(bindings.model.calls), 1)
+        self.assertEqual(self.notifier_posts()[-1], ("/v1/sessions/close", {"session_id": sid}))
+
+    def test_default_repo_renews_the_suspended_session_without_reregistering(self):
+        bindings = Bindings(PENDING)
+        sid = self.start_task(bindings)
+        host = self.server._server.get_app()
+        from agent.graph import State
+        state = State.from_record(self.store().load(sid))
+        with mock.patch("agent.adapters.runtime_host.BrokerAdmin") as admin, \
+                mock.patch("agent.adapters.runtime_host.BrokerMCPAdapter"):
+            host._default_repo(state)
+            admin.return_value.renew_token.assert_called_once_with(sid)
+            admin.return_value.register.assert_not_called()
+
     def test_a_restarted_process_resumes_the_session_with_its_earlier_context(self):
         self.start_task(Bindings(PENDING))
-        resumed = Bindings(FAILURE, SUCCESS_CI)
+        resumed = Bindings(FAILURE, CiStatus(state="success", head_sha=SECOND_HEAD_SHA),
+                           heads=(SECOND_HEAD_SHA,))
 
         self.server._server.set_app(self.host(resumed))   # 绑定换成重启后的进程
 
@@ -154,6 +195,9 @@ class RuntimeHostTest(unittest.TestCase):
         record = self.store().load("sess-1")
         self.assertEqual((record["rounds_used"], record["builds_used"], record["wakes"]),
                          (1, 2, ["d-1"]))
+        self.assertEqual(record["expected_head_sha"], SECOND_HEAD_SHA)
+        self.assertEqual(resumed.broker.submit_calls[0]["title"], TASK["title"])
+        self.assertEqual(resumed.broker.submit_calls[0]["expected_head_sha"], PR_HEAD_SHA)
         self.assertIn("pr-checks failed", record["context"]["ci_diagnostics"][0])
         self.assertEqual(self.notifier_posts()[1:], [("/v1/sessions/close", {"session_id": "sess-1"})])
         trace = self.state_dir / "traces" / "sess-1.jsonl"
@@ -164,7 +208,7 @@ class RuntimeHostTest(unittest.TestCase):
         self.start_task(Bindings(PENDING))
         self.server._server.set_app(self.host(Bindings(
             FAILURE, CiStatus(state="pending", head_sha=SECOND_HEAD_SHA),
-            heads=(PR_HEAD_SHA, SECOND_HEAD_SHA, SECOND_HEAD_SHA), turns=8)))
+            heads=(SECOND_HEAD_SHA,), turns=8)))
 
         status, _ = self.post(wake(), path=DEFAULT_PATH)
         self.assertEqual(status, 200)

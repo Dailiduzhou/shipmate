@@ -25,6 +25,7 @@ from agent.adapters.ports import (
 )
 from agent.graph import (
     BUDGET_EXHAUSTED,
+    CI_INVALID,
     CI_PENDING,
     PLATFORM_UNAVAILABLE,
     PROPOSAL_ABORTED,
@@ -40,7 +41,7 @@ from agent.graph import (
     write_human_todo,
 )
 from agent.graph.human_todo import render_human_todo
-from agent.graph.nodes import MAX_PROPOSE_STEPS, MAX_READ_FILE_CHARS, READ_PATHS
+from agent.graph.nodes import MAX_PROPOSE_STEPS, MAX_READ_FILE_CHARS
 
 DIFF = (
     "diff --git a/Dockerfile b/Dockerfile\n"
@@ -93,6 +94,10 @@ class FakeSandbox:
     def list_files(self, rel_path="."):
         return sorted(self.files)
 
+    def replace_workspace(self, files):
+        self.files = {name: content.decode() for name, content in files.items()}
+        self.destroyed = False
+
     def export_snapshot(self):
         self.snapshots += 1
         return self.snapshot_id
@@ -129,6 +134,13 @@ class FakeBroker:
         self.submit_calls = []
         self.ci_calls = 0
         self.sandbox_build_calls = 0
+
+    def workspace(self, diff):
+        files = self.repo_read([])
+        if diff:
+            self.preview = diff
+            files["Dockerfile"] = b"FROM golang:1.23 AS build\n"
+        return files
 
     def repo_read(self, paths):
         self.read_calls += 1
@@ -223,8 +235,9 @@ class NormalProgressionTest(unittest.TestCase):
         self.assertEqual(state.context["skills"], ["containerize-go-http"])
         self.assertIn("language_stack", state.context["analysis"])
 
-        # 提案 diff 写入沙箱并冻结快照，构建消费同一 snapshot_id
-        self.assertEqual(sandbox.files["proposal.diff"], DIFF)
+        # 提案 diff 预演后冻结源码快照，构建消费同一 snapshot_id
+        self.assertEqual(ports.broker.preview, DIFF)
+        self.assertIn("Dockerfile", sandbox.files)
         self.assertEqual(sandbox.snapshots, 1)
         self.assertEqual(ports.builder.calls[0][0], sandbox.snapshot_id)
         self.assertEqual(state.snapshot_id, sandbox.snapshot_id)
@@ -261,25 +274,36 @@ class BudgetLedgerTest(unittest.TestCase):
         self.assertIn("sandbox.build 次数：`6 / 6`", state.human_todo_md)
         self.assertIn("`budget_exhausted`", state.human_todo_md)
 
+    def test_build_retry_uses_the_task_and_compiler_diagnostic(self):
+        state, ports, sandbox, _ = scenario(
+            [shell_turn(), shell_turn()],
+            [BuildOutcome(ok=False, summary="missing handler"), BuildOutcome(ok=True, summary="ok")])
+        self.assertEqual(state.termination, SUCCESS)
+        self.assertIn(state.title, ports.model.calls[0][1].content)
+        self.assertIn("missing handler", ports.model.calls[1][1].content)
+        self.assertEqual(ports.builder.calls[0][1], "student-app")
+        self.assertNotIn("proposal.diff", sandbox.files)
+        self.assertEqual(sandbox.files["main.go"], REPO_FILES["main.go"].decode())
+
     def test_ci_round_budget_exhaustion(self):
         config = BudgetConfig(max_rounds=3, max_builds=6)
         failures = [CiStatus(state="failure", head_sha=NEW_HEAD_SHA,
-                             diagnostics="pr-checks failed: go test ./...") for _ in range(3)]
+                             diagnostics="pr-checks failed: go test ./...") for _ in range(4)]
         state, ports, sandbox, _ = scenario(
-            [shell_turn() for _ in range(3)],
-            [BuildOutcome(ok=True, summary="ok") for _ in range(3)],
+            [shell_turn() for _ in range(4)],
+            [BuildOutcome(ok=True, summary="ok") for _ in range(4)],
             ci=failures, config=config,
         )
 
         self.assertEqual(state.termination, BUDGET_EXHAUSTED)
         self.assertEqual(state.rounds_used, 3)
-        self.assertEqual(state.builds_used, 3)
-        self.assertEqual(len(ports.broker.submit_calls), 3)
-        self.assertEqual(ports.broker.ci_calls, 3)
-        self.assertEqual(len(state.ci_results), 3)
+        self.assertEqual(state.builds_used, 4)
+        self.assertEqual(len(ports.broker.submit_calls), 4)
+        self.assertEqual(ports.broker.ci_calls, 4)
+        self.assertEqual(len(state.ci_results), 4)
         self.assertTrue(sandbox.destroyed)
         self.assertIn("CI 自修轮数：`3 / 3`", state.human_todo_md)
-        self.assertEqual(len(state.context["ci_diagnostics"]), 3)
+        self.assertEqual(len(state.context["ci_diagnostics"]), 4)
 
     def test_wallclock_budget_exhaustion_blocks_next_dispatch(self):
         clock = FakeClock(1000.0)
@@ -363,6 +387,15 @@ class FailurePassthroughTest(unittest.TestCase):
         self.assertEqual(state.termination, TOOL_VIOLATION)
         self.assertEqual(ports.builder.calls, [])
 
+    def test_stale_ci_result_never_completes_or_repairs(self):
+        for outcome in ("success", "failure", "pending"):
+            state, ports, _, _ = scenario(
+                [shell_turn()], [BuildOutcome(ok=True, summary="ok")],
+                ci=[CiStatus(state=outcome, head_sha=BASE_SHA)])
+            self.assertEqual(state.termination, CI_INVALID)
+            self.assertEqual(len(ports.model.calls), 1)
+            self.assertEqual(state.rounds_used, 0)
+
     def test_ci_pending_hands_off_to_notifier_wake(self):
         state, _, _, _ = scenario(
             [shell_turn()], [BuildOutcome(ok=True, summary="ok")],
@@ -406,11 +439,12 @@ class ZeroAuthMaterialTest(unittest.TestCase):
         failing_ci = [
             CiStatus(state="failure", head_sha=NEW_HEAD_SHA,
                      diagnostics="panic: AKIAABCDEFGHIJKLMNOP password hunter2secretvalue")
-            for _ in range(3)
+            for _ in range(4)
         ]
         state, ports, sandbox, traces = scenario(
-            [shell_turn() for _ in range(4)],
+            [shell_turn() for _ in range(5)],
             [BuildOutcome(ok=False, summary="build failed: Authorization: Bearer abcdefghijklmnopqrstuvwx"),
+             BuildOutcome(ok=True, summary="ok"),
              BuildOutcome(ok=True, summary="ok"),
              BuildOutcome(ok=True, summary="ok"),
              BuildOutcome(ok=True, summary="ok")],
@@ -434,8 +468,9 @@ class ZeroAuthMaterialTest(unittest.TestCase):
         self.assertNotIn("abcdefghijklmnopqrstuvwx", json.dumps(state.build_results))
         self.assertNotIn("hunter2secretvalue", json.dumps(state.ci_results))
 
-        # diff 正文只存在于沙箱，不进入 Trace/human-todo
-        self.assertEqual(sandbox.files["proposal.diff"], DIFF)
+        # diff 正文只保留在内存，不进入 Trace/human-todo
+        self.assertEqual(ports.broker.preview, DIFF)
+        self.assertIn("Dockerfile", sandbox.files)
         self.assertNotIn("distroless", json.dumps(state.trace))
 
 
@@ -490,7 +525,8 @@ class ProposeToolLoopTest(unittest.TestCase):
 
         self.assertEqual(state.termination, SUCCESS)
         self.assertEqual(state.tokens_used, 30 + 30 + 100)
-        self.assertEqual(sandbox.files["proposal.diff"], DIFF)
+        self.assertEqual(ports.broker.preview, DIFF)
+        self.assertIn("Dockerfile", sandbox.files)
         self.assertEqual(state.context["repo_files"], ["go.mod", "main.go"])
         self.assertIn("仓库中已确认存在的文件", ports.model.calls[0][1].content)
         self.assertEqual([[message.role for message in call] for call in ports.model.calls],
@@ -514,7 +550,7 @@ class ProposeToolLoopTest(unittest.TestCase):
         state, _, sandbox, _ = scenario([turn], [BuildOutcome(ok=True, summary="ok")])
 
         self.assertEqual(state.termination, SUCCESS)
-        self.assertEqual(sandbox.files["proposal.diff"], DIFF + "\n" + extra)
+        self.assertEqual(state.proposed_diff, DIFF + "\n" + extra)
         self.assertEqual(state.tokens_used, 20)
 
     def test_actions_outside_repo_read_are_a_tool_violation(self):
@@ -531,7 +567,7 @@ class ProposeToolLoopTest(unittest.TestCase):
             state, ports, _, _ = scenario([read_turn(*paths)], [])
             with self.subTest(paths=paths):
                 self.assertEqual(state.termination, TOOL_VIOLATION)
-                self.assertEqual(ports.broker.read_calls, len(READ_PATHS),
+                self.assertEqual(ports.broker.read_calls, 1,
                                  "only the analyze node reached the broker")
 
     def test_the_loop_is_bounded_by_model_steps_and_tokens(self):
@@ -553,7 +589,8 @@ class ProposeToolLoopTest(unittest.TestCase):
             [BuildOutcome(ok=True, summary="ok")])
 
         self.assertEqual(state.termination, SUCCESS)
-        self.assertEqual(sandbox.files["proposal.diff"], DIFF)
+        self.assertEqual(ports.broker.preview, DIFF)
+        self.assertIn("Dockerfile", sandbox.files)
         self.assertEqual(len(ports.model.calls), 2)
         self.assertIn("unified_diff", ports.model.calls[1][3].content)
 
@@ -568,7 +605,7 @@ class ProposeToolLoopTest(unittest.TestCase):
         system = ports.model.calls[0][0].content
         self.assertIn("多阶段构建", system)
         self.assertIn("unified_diff", system)
-        self.assertIn("没有目录列举", system)
+        self.assertIn("当前构建工作区", system)
 
     def test_file_contents_returned_to_the_model_are_bounded(self):
         big = {"go.mod": ("module x\n" * 4000).encode()}
@@ -582,7 +619,7 @@ class ProposeToolLoopTest(unittest.TestCase):
 
 
 class RepoReadCandidatesTest(unittest.TestCase):
-    """analyze 节点对 repo.read 的用法：Broker 无目录列举，缺失的候选文件逐个跳过。"""
+    """analyze 节点对 repo.read 的用法：一次请求取得受管源码树。"""
 
     def run_analyze(self, broker):
         model = FakeModel([ModelTurn(text="unused")])
@@ -590,37 +627,21 @@ class RepoReadCandidatesTest(unittest.TestCase):
                       broker=broker, trace=lambda event: None)
         return GraphRuntime(ports, clock=lambda: 1000.0).run(State())
 
-    def test_candidates_are_relative_files_never_directories(self):
-        self.assertGreaterEqual(len(READ_PATHS), 20)
-        for path in READ_PATHS:
-            with self.subTest(path=path):
-                self.assertFalse(path.startswith("/") or path.endswith("/"))
-                self.assertNotIn("..", path)
-
-    def test_absent_candidates_are_skipped_and_present_ones_are_analyzed(self):
-        class SparseBroker(FakeBroker):
-            def __init__(self):
-                super().__init__()
-                self.requested = []
-
-            def repo_read(self, paths):
-                self.requested.append(list(paths))
-                if paths[0] not in self.files:
-                    raise RuntimeError("broker repo.read rejected: HTTP 502 ERR_REPO_READ_FAILED")
-                return {paths[0]: self.files[paths[0]]}
-
-        broker = SparseBroker()
-        broker.files = {"go.mod": b"module example.com/demo\n\ngo 1.23\n",
-                        "Dockerfile": b"FROM golang:1.23 AS build\n"}
-
+    def test_analyze_discovers_nested_files_in_one_workspace(self):
+        broker = FakeBroker(files={"go.mod": b"module x\n", "cmd/nested/main.go": b"package main\n"})
         state = self.run_analyze(broker)
-
-        self.assertNotEqual(state.termination, PLATFORM_UNAVAILABLE)
-        self.assertEqual(broker.requested, [[path] for path in READ_PATHS],
-                         "every candidate is requested on its own")
+        self.assertEqual(broker.read_calls, 1)
+        self.assertEqual(state.context["repo_files"], ["cmd/nested/main.go", "go.mod"])
         self.assertEqual(state.analysis["language_stack"], ["go"])
         self.assertEqual(state.context["repo_files_count"], 2)
         self.assertEqual([event for event in state.trace if event["node"] == "analyze"][0]["files"], 2)
+
+    def test_empty_workspace_stops_before_propose(self):
+        broker = FakeBroker()
+        broker.workspace = lambda diff: {}
+        state = self.run_analyze(broker)
+        self.assertEqual(state.termination, PLATFORM_UNAVAILABLE)
+        self.assertIn("未读到任何候选文件", state.escalation_detail)
 
     def test_reading_nothing_at_all_stops_the_session(self):
         class EmptyBroker(FakeBroker):
@@ -630,7 +651,7 @@ class RepoReadCandidatesTest(unittest.TestCase):
         state = self.run_analyze(EmptyBroker())
 
         self.assertEqual(state.termination, PLATFORM_UNAVAILABLE)
-        self.assertIn("repo.read 未读到任何候选文件", state.escalation_detail)
+        self.assertIn("repo.read 读取工作区失败", state.escalation_detail)
 
 
 if __name__ == "__main__":

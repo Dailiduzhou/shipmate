@@ -26,6 +26,7 @@ import signal
 import socketserver
 import sys
 import threading
+import time
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 from pathlib import Path
@@ -34,6 +35,7 @@ from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
 from agent.adapters.broker_mcp_adapter import BrokerMCPAdapter
 from agent.adapters.broker_tools_adapter import (
+    SESSION_TTL_SECONDS,
     BrokerAdmin,
     BrokerBuildExecutor,
     BrokerToolsAdapter,
@@ -55,7 +57,9 @@ from agent.adapters.session_store import (
 )
 from agent.adapters.shell_adapter import ShellAdapter, UnixHTTPConnection, agent_tls_context
 from agent.adapters.trace_adapter import TraceAdapter
-from agent.graph import CI_PENDING, GraphRuntime, Ports, State
+from agent.graph import CI_PENDING, SUCCESS, GraphRuntime, Ports, State
+from agent.graph.human_todo import escalate, render_human_todo
+from agent.graph.state import PLATFORM_UNAVAILABLE, BudgetConfig
 
 AGENT_SERVICE_MODES = ("unix", "https")
 TASKS_PATH = "/v1/tasks"
@@ -276,6 +280,8 @@ class RuntimeHost:
         self._repo_for = repo_for or self._default_repo
         self._claim = threading.Lock()
         self._inflight: set[str] = set()
+        self._stop = threading.Event()
+        self._session_locks = {sid: threading.Lock() for sid in config.buildexecd_sessions}
         self._resume_entry = ResumeEntry(self._resume, token=config.api_key)
 
     # ---- 端口装配
@@ -297,7 +303,7 @@ class RuntimeHost:
         def client(token: str) -> BrokerMCPAdapter:
             return BrokerMCPAdapter(self.config.broker_origin, ca, cert, key, token)
 
-        registered = False
+        registered = state.proposal is not None
 
         def fresh() -> BrokerMCPAdapter:
             nonlocal registered
@@ -321,7 +327,7 @@ class RuntimeHost:
     # ---- 会话推进
     def _drive(self, state: State, token: str, wake: Mapping[str, Any] | None) -> State:
         ports, trace = self._ports(state, token)
-        runtime = GraphRuntime(ports)
+        runtime = GraphRuntime(ports, skills=("containerize-go-http", "fix-ci-failure"))
         try:
             state = runtime.resume(state, wake) if wake is not None else runtime.run(state)
             self._store.save(state.session_id, state.to_record())
@@ -363,6 +369,12 @@ class RuntimeHost:
                        body.get("error") if isinstance(body, dict) else "")
 
     def _resume(self, session_id: str, wake: Mapping[str, Any]) -> State:
+        if session_id not in self._session_locks:
+            raise WakeEntryRejected(404, "unknown_session")
+        with self._session_locks[session_id]:
+            return self._resume_locked(session_id, wake)
+
+    def _resume_locked(self, session_id: str, wake: Mapping[str, Any]) -> State:
         try:
             record = self._store.load(session_id)
         except SessionRecordMissing:
@@ -371,6 +383,47 @@ class RuntimeHost:
         if token is None:
             raise WakeEntryRejected(404, "unknown_session")
         return self._drive(State.from_record(record), token, wake)
+
+    def _check_success(self, session_id: str) -> None:
+        # notifier 只处理签名失败事件。成功核对不得触发自修，且与唤醒串行。
+        with self._session_locks[session_id]:
+            try:
+                record = self._store.load(session_id)
+            except SessionRecordMissing:
+                return
+            if record["termination"] != CI_PENDING:
+                return
+            state = State.from_record(record)
+            if time.time() >= state.context["session_deadline"]:
+                escalate(state, PLATFORM_UNAVAILABLE, "Broker 会话已过期，未确认当前提交的 CI 成功")
+                state.human_todo_md = render_human_todo(state, BudgetConfig())
+                state.append_trace({"node": "ci_read", "state": PLATFORM_UNAVAILABLE})
+            else:
+                broker, _ = self._repo_for(state)
+                ci = broker.ci_read()
+                if ci.state != "success" or ci.head_sha != state.proposal.head_sha:
+                    return
+                state.termination = SUCCESS
+                state.escalation_detail = state.human_todo_md = None
+                state.ci_results.append({"state": ci.state, "head_sha": ci.head_sha,
+                                         "workflow_permission_error": False})
+                state.append_trace({"node": "ci_read", "state": SUCCESS, "head_sha": ci.head_sha})
+            trace = TraceAdapter(self.config.state_dir / "traces" / f"{session_id}.jsonl")
+            try:
+                trace(state.trace[-1])
+                state.trace_emitted = len(state.trace)
+            finally:
+                trace.close()
+            self._store.save(session_id, state.to_record())
+            self._sync_notifier(state)
+
+    def _watch_ci(self) -> None:
+        while not self._stop.wait(30):
+            for session_id in self.config.buildexecd_sessions:
+                try:
+                    self._check_success(session_id)
+                except Exception as exc:
+                    _LOG.error("CI status check %s failed: %s", session_id, type(exc).__name__)
 
     def _claim_session(self) -> tuple[str, str]:
         with self._claim:
@@ -391,16 +444,18 @@ class RuntimeHost:
             return 503, {"error": "ERR_SESSION_POOL_EXHAUSTED"}
         state = State(session_id=session_id, repo=body["repo"], base_sha=body["base_sha"],
                       expected_head_sha=body["expected_head_sha"], title=body["title"],
-                      context={"notifier_registration": {
-                          "repo_id": body["repo_id"], "repo_full_name": body["repo_full_name"],
-                          "ci_workflow_ids": list(body["ci_workflow_ids"])}})
+                      context={"session_deadline": int(time.time()) + SESSION_TTL_SECONDS,
+                               "notifier_registration": {
+                                   "repo_id": body["repo_id"], "repo_full_name": body["repo_full_name"],
+                                   "ci_workflow_ids": list(body["ci_workflow_ids"])}})
         threading.Thread(target=self._run_task, args=(state, token),
                          name=f"agent-task-{session_id}", daemon=True).start()
         return 202, {"session_id": session_id, "status": "accepted"}
 
     def _run_task(self, state: State, token: str) -> None:
         try:
-            self._drive(state, token, None)
+            with self._session_locks[state.session_id]:
+                self._drive(state, token, None)
         except Exception as exc:
             _LOG.error("task %s failed: %s", state.session_id, type(exc).__name__)
         finally:
@@ -431,6 +486,7 @@ class RuntimeHost:
         return self._task(read_json_body(environ, MAX_BODY_BYTES))
 
     def close(self) -> None:
+        self._stop.set()
         self._model.close()
 
     def serve(self) -> None:
@@ -441,6 +497,7 @@ class RuntimeHost:
         for signum in (signal.SIGTERM, signal.SIGINT):
             signal.signal(signum, lambda *_: threading.Thread(
                 target=server.shutdown, daemon=True).start())
+        threading.Thread(target=self._watch_ci, name="agent-ci-status", daemon=True).start()
         _LOG.info("agent runtime listening on %s", self.config.listen)
         try:
             server.serve_forever(poll_interval=0.5)

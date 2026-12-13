@@ -180,14 +180,8 @@ func (s *Submitter) Submit(ctx context.Context, req SubmitRequest) (SubmitResult
 	if !gitSHA.MatchString(req.BaseSHA) || !gitSHA.MatchString(req.ExpectedHeadSHA) {
 		return SubmitResult{}, submitf(ErrCodeSubmitFailed, http.StatusBadRequest, "base_sha/expected_head_sha 必须为 40 位小写 hex")
 	}
-	changes, perr := policy.ParseUnifiedDiff(req.UnifiedDiff)
+	changes, perr := parseProposal(req.UnifiedDiff)
 	if perr != nil {
-		return SubmitResult{}, perr
-	}
-	if perr := policy.CheckPatchShape(changes); perr != nil {
-		return SubmitResult{}, perr
-	}
-	if perr := policy.CheckProtectedPaths(changes); perr != nil {
 		return SubmitResult{}, perr
 	}
 
@@ -212,24 +206,8 @@ func (s *Submitter) Submit(ctx context.Context, req SubmitRequest) (SubmitResult
 	if serr != nil {
 		return SubmitResult{}, serr
 	}
-	resolved, perr := policy.ResolveChanges(changes, func(path string) ([]byte, error) {
-		entry, ok := base[path]
-		if !ok {
-			return nil, fmt.Errorf("基准树缺少路径 %s", path)
-		}
-		return s.fetchBlob(ctx, entry.SHA)
-	})
+	candidate, resolved, perr := s.resolveTree(ctx, base, changes)
 	if perr != nil {
-		return SubmitResult{}, perr
-	}
-	if perr := policy.CheckMigrations(base, resolved); perr != nil {
-		return SubmitResult{}, perr
-	}
-	candidate, perr := policy.BuildCandidateTree(base, resolved)
-	if perr != nil {
-		return SubmitResult{}, perr
-	}
-	if perr := policy.VerifyTreeDiff(base, candidate, resolved); perr != nil {
 		return SubmitResult{}, perr
 	}
 
@@ -468,4 +446,44 @@ func (s *Submitter) openPullRequest(ctx context.Context, branch string) (*github
 		return nil, submitf(ErrCodeSubmitFailed, statusSubmitFailed, "受管分支 %s 已存在但缺少打开 PR", branch)
 	}
 	return match, nil
+}
+
+func parseProposal(diff string) ([]policy.FileChange, *policy.Error) {
+	changes, perr := policy.ParseUnifiedDiff(diff)
+	if perr != nil {
+		return nil, perr
+	}
+	if perr := policy.CheckPatchShape(changes); perr != nil {
+		return nil, perr
+	}
+	if perr := policy.CheckProtectedPaths(changes); perr != nil {
+		return nil, perr
+	}
+
+	return changes, nil
+}
+
+func (s *Submitter) resolveTree(ctx context.Context, base policy.TreeIndex, changes []policy.FileChange) (policy.TreeIndex, []policy.ResolvedChange, *policy.Error) {
+	resolved, perr := policy.ResolveChanges(changes, func(path string) ([]byte, error) {
+		entry, ok := base[path]
+		if !ok {
+			return nil, fmt.Errorf("基准树缺少路径 %s", path)
+		}
+		return s.fetchBlob(ctx, entry.SHA)
+	})
+	if perr != nil {
+		return nil, nil, perr
+	}
+	if perr := policy.CheckMigrations(base, resolved); perr != nil {
+		return nil, nil, perr
+	}
+	candidate, perr := policy.BuildCandidateTree(base, resolved)
+	if perr != nil {
+		return nil, nil, perr
+	}
+	if perr := policy.VerifyTreeDiff(base, candidate, resolved); perr != nil {
+		return nil, nil, perr
+	}
+
+	return candidate, resolved, nil
 }

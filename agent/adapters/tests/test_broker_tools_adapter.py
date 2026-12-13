@@ -33,7 +33,8 @@ class FakeMCP:
     def script(self, name: str, *replies) -> None:
         self.replies.setdefault(name, []).extend(replies)
 
-    def call(self, name, arguments):
+    def call(self, name, arguments, *, timeout_s):
+        self.timeout_s = timeout_s
         self.calls.append({"name": name, "arguments": arguments})
         reply = self.replies[name].pop(0)
         if isinstance(reply, Exception):
@@ -113,6 +114,16 @@ class BrokerToolsAdapterTest(unittest.TestCase):
                          (0, "ERR_UPSTREAM_UNAVAILABLE"))
         self.assertNotIn("tls", str(caught.exception))
 
+    def test_incomplete_build_results_cannot_authorize_submission(self):
+        for reply in ({}, build_result(status="running"), build_result(exit_code=1),
+                      build_result(err_code="ERR_BUILD_FAILED"), build_result(checks=[]),
+                      build_result(checks=[{"passed": "false"}])):
+            with self.subTest(reply=reply):
+                self.mcp.script("sandbox.build", reply)
+                outcome = self.broker.sandbox_build(SNAPSHOT, "student-app")
+                self.assertFalse(outcome.ok)
+                self.assertEqual(outcome.error_kind, "platform_unavailable")
+
     def test_build_outcomes_separate_code_failures_from_platform_failures(self):
         failed = _rejection(502, ('{"jsonrpc":"2.0","id":1,"error":{"code":-32000,'
                                   '"message":"Build did not succeed","data":{"code":"ERR_BUILD_FAILED",'
@@ -144,6 +155,7 @@ class BrokerToolsAdapterTest(unittest.TestCase):
         outcome = BrokerBuildExecutor(self.broker).build(SNAPSHOT, "go-http", 900)
 
         self.assertTrue(outcome.ok)
+        self.assertEqual(self.mcp.timeout_s, 900)
         self.assertEqual(self.mcp.calls[0]["name"], "sandbox.build")
 
 
@@ -198,12 +210,12 @@ class BrokerAdminTest(unittest.TestCase):
         self.admin = BrokerAdmin(f"http://127.0.0.1:{self.plane.port}/admin", "admin-token-0123456789",
                                  snapshot_dir="/opt/bx/state/snapshots")
 
-    def test_registration_revokes_first_and_asks_for_the_longest_session(self):
+    def test_registration_never_revokes_an_existing_session(self):
         token = self.admin.register("agent-01", "org/app", "a" * 40)
 
         self.assertEqual(token, "n" * 43)
-        revoke, register = self.plane.requests
-        self.assertEqual(revoke["path"], "/admin/sessions/agent-01/revoke")
+        register, = self.plane.requests
+        self.assertEqual(register["path"], "/admin/sessions")
         self.assertEqual(register["body"], {"session_id": "agent-01", "repo": "org/app",
                                             "base_sha": "a" * 40, "session_ttl_seconds": 86400})
         self.assertEqual(register["authorization"], "Bearer admin-token-0123456789")
@@ -257,8 +269,8 @@ class TokenRefreshTest(unittest.TestCase):
 
     def test_a_second_rejection_after_renewal_is_reported(self):
         class Rejecting(FakeMCP):
-            def call(self, name, arguments):
-                super().call(name, arguments)
+            def call(self, name, arguments, *, timeout_s):
+                super().call(name, arguments, timeout_s=timeout_s)
                 raise BrokerReadError(403, "ERR_AUTH_INVALID")
 
         rejecting = Rejecting()

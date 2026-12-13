@@ -18,7 +18,7 @@ def main(origin: str, work: Path):
     adapter = BrokerMCPAdapter(origin, work / "ca.pem", work / "agent.pem", work / "agent.key", tokens["valid"])
     tools = adapter.list_tools()
     assert [t["name"] for t in tools] == ["repo.read"]
-    assert tools[0]["inputSchema"]["required"] == ["paths"]
+    assert tools[0]["inputSchema"]["oneOf"] == [{"required": ["paths"]}, {"required": ["workspace_diff"]}]
     val = adapter.repo_read(["README.md"])
     expected = [{"path": "README.md", "content": "fixture source\n[REDACTED:github_token]\n"}]
     assert val == expected

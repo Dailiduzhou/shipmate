@@ -10,6 +10,7 @@ import (
 	"errors"
 	"mime"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -183,7 +184,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "tools/list":
 		readSchema, _ := schema.Raw(schema.NameMCPRepoRead)
 		tools := []map[string]any{{
-			"name": readTool, "description": "Read UTF-8 files from the session's immutable student-app commit.",
+			"name": readTool, "description": "Read base files or preview the managed Go workspace without writing Git objects.",
 			"inputSchema": json.RawMessage(readSchema),
 			"annotations": map[string]bool{"readOnlyHint": true},
 		}}
@@ -274,9 +275,43 @@ func (h *Handler) read(w http.ResponseWriter, r *http.Request, session *auth.Ses
 		writeError(w, http.StatusServiceUnavailable, audit.ErrCodeAuditUnavailable)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-	defer cancel()
-	data, err := h.reader.ReadText(ctx, session.BaseSHA, in.Paths)
+	var data [][]byte
+	if in.WorkspaceDiff != nil {
+		source, ok := h.proposals.(interface {
+			Workspace(context.Context, string, string) (map[string][]byte, error)
+		})
+		if !ok {
+			h.readFailed(w, session.SessionID, request.id)
+			return
+		}
+		head := session.ManagedHeadSHA
+		if head == "" {
+			head = session.BaseSHA
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+		defer cancel()
+		files, readErr := source.Workspace(ctx, head, *in.WorkspaceDiff)
+		if readErr != nil {
+			var pe *policy.Error
+			if errors.As(readErr, &pe) {
+				h.reject(w, session.SessionID, pe.Status, pe.ErrCode, &rpcError{id: request.id, number: -32602, message: "Workspace patch rejected"})
+			} else {
+				h.readFailed(w, session.SessionID, request.id)
+			}
+			return
+		}
+		for name := range files {
+			in.Paths = append(in.Paths, name)
+		}
+		sort.Strings(in.Paths)
+		for _, name := range in.Paths {
+			data = append(data, files[name])
+		}
+	} else {
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+		data, err = h.reader.ReadText(ctx, session.BaseSHA, in.Paths)
+	}
 	if err != nil || len(data) != len(in.Paths) {
 		h.readFailed(w, session.SessionID, request.id)
 		return
@@ -288,7 +323,10 @@ func (h *Handler) read(w http.ResponseWriter, r *http.Request, session *auth.Ses
 			h.readFailed(w, session.SessionID, request.id)
 			return
 		}
-		content := redact.RedactString(string(b))
+		content := string(b)
+		if in.WorkspaceDiff == nil {
+			content = redact.RedactString(content)
+		}
 		size += len(content)
 		if size > gitops.MaxReadTotal {
 			h.readFailed(w, session.SessionID, request.id)

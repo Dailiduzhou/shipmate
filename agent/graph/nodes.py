@@ -44,20 +44,7 @@ PHASE_SANDBOX_BUILD = "sandbox_build"
 PHASE_PROPOSAL_SUBMIT = "proposal_submit"
 PHASE_CI_READ = "ci_read"
 
-# repo.read 的候选文件：Broker 不提供目录列举，请求的每个路径都必须是会话基准树里存在的
-# 普通文件，所以逐个请求并跳过不存在的路径。取值为分析器识别语言栈、框架、构建命令、
-# 容器资产与 ENV 模板所依赖的根目录文件。
-READ_PATHS = (
-    "go.mod", "package.json", "requirements.txt", "pyproject.toml", "Pipfile", "setup.py",
-    "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts",
-    "Cargo.toml", "main.go", "manage.py", "server.js", "app.py", "index.js",
-    "cmd/server/main.go", "cmd/app/main.go", "cmd/api/main.go", "cmd/web/main.go",
-    "src/main.py", "src/app.py", "src/index.ts", "src/main.ts",
-    "Dockerfile", ".dockerignore", ".env.example",
-    "compose.yaml", "compose.yml", "compose.dev.yaml",
-    "docker-compose.yml", "docker-compose.yaml",
-)
-BUILD_PRESET = "go-http"       # 固定构建预设（服务端登记，拒绝模型参数覆盖）
+BUILD_PRESET = "student-app"
 BUILD_TIMEOUT_S = 15 * 60
 # implement_changes 内「读文件 → 写补丁」的模型调用上限与单次读取的输出上限
 MAX_PROPOSE_STEPS = 10
@@ -77,11 +64,11 @@ FIXED_TOOLS: list[dict] = [
     {
         "type": "function",
         "name": "shell",
-        "description": "在远程无凭据 KCI 工作区沙箱执行命令与读写相对路径文件",
+        "description": "提供统一补丁，由编排器预演后导入隔离沙箱",
         "parameters": {
             "type": "object",
             "properties": {
-                "unified_diff": {"type": "string", "description": "相对 base_sha 的纯文本 Unified Diff"},
+                "unified_diff": {"type": "string", "description": "相对当前工作区的纯文本 Unified Diff"},
             },
             "required": ["unified_diff"],
         },
@@ -104,7 +91,9 @@ FIXED_TOOLS: list[dict] = [
 
 
 def _context_text(state: State) -> str:
-    parts = ["# 静态分析（确定性输出，仅键名与结构）", str(state.context.get("analysis", ""))]
+    parts = ["# 本次任务", sanitize(state.title), "# 静态分析（确定性输出，仅键名与结构）", str(state.context.get("analysis", ""))]
+    if state.build_results and not state.build_results[-1]["ok"]:
+        parts.extend(["# 上次构建失败（已脱敏）", state.build_results[-1]["summary"]])
     diagnostics = state.context.get("ci_diagnostics", [])
     if diagnostics:
         parts.append("# CI 诊断（已脱敏）")
@@ -132,13 +121,11 @@ def _skill_text(names) -> str:
 
 def node_analyze(state: State, ports, config: BudgetConfig) -> State:
     """fetch_and_analyze：repo.read 内存映射 → 确定性静态分析。"""
-    files = {}
-    for path in READ_PATHS:
-        # Broker 对「基准树里没有该文件」与读取失败返回同一个错误码，只能逐个请求后跳过。
-        try:
-            files.update(ports.broker.repo_read([path]))
-        except Exception:
-            continue
+    try:
+        files = ports.broker.workspace("")
+    except Exception as exc:
+        return escalate(state, PLATFORM_UNAVAILABLE, detail=f"repo.read 读取工作区失败：{type(exc).__name__}")
+    state.workspace = files
     if not files:
         return escalate(state, PLATFORM_UNAVAILABLE,
                         detail="repo.read 未读到任何候选文件，Fail-Closed 终止")
@@ -171,10 +158,7 @@ def _read_files_for_model(state: State, ports, arguments: dict) -> str:
         raise ToolSchemaError(f"repo.read 的 paths 必须是不超过 {MAX_READ_PATHS} 条的仓库相对路径")
     parts, remaining = [], MAX_READ_STEP_CHARS
     for path in paths:
-        try:
-            content = ports.broker.repo_read([path]).get(path)
-        except Exception:
-            content = None          # 基准树里没有该文件时 Broker 同样以读取失败应答
+        content = state.workspace.get(path)
         if content is None:
             parts.append(f"--- {path}\n（基准树中不存在该文件）")
             continue
@@ -196,16 +180,21 @@ def node_propose(state: State, ports, config: BudgetConfig) -> State:
     每一步模型调用要么给出 shell 补丁（本节点到此为止），要么只发起 repo.read
     （执行后把文件内容回传给模型，继续下一步）。模型调用次数与 Token 都计入预算。
     """
+    if state.workspace is None:
+        try:
+            state.workspace = ports.broker.workspace("")
+        except Exception as exc:
+            return escalate(state, PLATFORM_UNAVAILABLE, detail=f"读取受管提交失败：{type(exc).__name__}")
+        state.context["repo_files"] = sorted(state.workspace)
     skills = _skill_text(state.context.get("skills", ()))
     messages = [
         ModelMessage("system",
                      "你是同舟容器化交付 Agent。仅调用固定工具 shell / broker_call。"
-                     "仓库没有目录列举：只能读取「仓库中已确认存在的文件」里列出的路径，"
-                     "其他路径需要给出准确路径，不存在时会返回提示。"
+                     "当前构建工作区只能读取「仓库中已确认存在的文件」里列出的路径，"
                      "需要了解文件内容时，用 broker_call（参数 {\"action\": \"repo.read\", "
                      "\"paths\": [...]}）读取，一次调用列出所有要读的路径（最多 16 个）。"
                      "读完再调用 shell，参数格式固定为 {\"unified_diff\": \"<补丁>\"}："
-                     "补丁是相对基准版本的完整 unified diff，多个文件的改动写在同一个补丁里；"
+                     "补丁相对于当前工作区（自修时为受管 PR 最新提交），构建失败重试须重新给出完整 unified diff，多个文件的改动写在同一个补丁里；"
                      "不要传其他参数，也不要用 shell 执行命令。提交补丁后不再有读取机会。"
                      f"\n\n# Skill 规程（只读）\n{skills}"),
         ModelMessage("user", _context_text(state)),
@@ -255,8 +244,15 @@ def node_propose(state: State, ports, config: BudgetConfig) -> State:
         messages.append(ModelMessage("user", "# 工具返回\n" + "\n\n".join(results)))
     diff = diffs[0] if len(diffs) == 1 else "\n".join(diffs)
     state.proposed_diff = diff
-    ports.sandbox.write_file("proposal.diff", diff)
-    state.snapshot_id = ports.sandbox.export_snapshot()
+    try:
+        candidate = ports.broker.workspace(diff)
+        ports.sandbox.replace_workspace(candidate)
+        state.snapshot_id = ports.sandbox.export_snapshot()
+    except PolicyProtectedPath as exc:
+        return escalate(state, PROTECTED_PATH, detail="构建补丁涉及受保护路径",
+                        protected_paths=list(exc.protected_paths))
+    except Exception as exc:
+        return escalate(state, PLATFORM_UNAVAILABLE, detail=f"准备构建快照失败：{type(exc).__name__}")
     state.append_trace({
         "node": "propose",
         "diff_bytes": len(diff.encode("utf-8")),
@@ -270,7 +266,13 @@ def node_propose(state: State, ports, config: BudgetConfig) -> State:
 def node_sandbox_build(state: State, ports, config: BudgetConfig) -> State:
     """verify_in_build_executor：消费不可变 snapshot_id 的独立无特权构建。"""
     state.builds_used += 1
-    outcome = ports.builder.build(state.snapshot_id, BUILD_PRESET, BUILD_TIMEOUT_S)
+    timeout = min(BUILD_TIMEOUT_S, config.max_wallclock_s - state.elapsed_s)
+    if timeout <= 0:
+        return escalate(state, BUDGET_EXHAUSTED, detail="构建前墙钟预算已耗尽")
+    try:
+        outcome = ports.builder.build(state.snapshot_id, BUILD_PRESET, timeout)
+    except Exception as exc:
+        return escalate(state, PLATFORM_UNAVAILABLE, detail=f"构建调用失败：{type(exc).__name__}")
     state.build_results.append({
         "ok": outcome.ok,
         "error_kind": outcome.error_kind,
@@ -317,6 +319,8 @@ def node_proposal_submit(state: State, ports, config: BudgetConfig) -> State:
         return escalate(state, PLATFORM_UNAVAILABLE,
                         detail=f"proposal.submit 失败，Fail-Closed 终止：{exc}")
     state.proposal = result
+    state.expected_head_sha = result.head_sha
+    state.workspace = None
     state.append_trace({
         "node": "proposal_submit",
         "pr_number": result.pr_number,
@@ -333,6 +337,8 @@ def node_ci_read(state: State, ports, config: BudgetConfig) -> State:
     except Exception as exc:
         return escalate(state, PLATFORM_UNAVAILABLE,
                         detail=f"ci.read 失败，Fail-Closed 终止：{exc}")
+    if ci.head_sha != state.proposal.head_sha:
+        return escalate(state, CI_INVALID, detail="CI 结果与受管 PR 最新提交不一致")
     if ci.state not in ("success", "failure", "pending"):
         return escalate(state, CI_INVALID, detail=f"ci.read 返回未知状态：{ci.state!r}")
     state.ci_results.append({
@@ -375,7 +381,7 @@ NODES: dict[str, Callable[[State, object, BudgetConfig], State]] = {
 
 __all__ = [
     "PHASE_ANALYZE", "PHASE_PROPOSE", "PHASE_SANDBOX_BUILD",
-    "PHASE_PROPOSAL_SUBMIT", "PHASE_CI_READ", "READ_PATHS",
+    "PHASE_PROPOSAL_SUBMIT", "PHASE_CI_READ",
     "BUILD_PRESET", "BUILD_TIMEOUT_S", "FIXED_TOOLS", "MAX_PROPOSE_STEPS", "MODEL_BROKER_ACTIONS",
     "NODES",
 ]

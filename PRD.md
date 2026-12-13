@@ -141,6 +141,7 @@ flowchart LR
    - 模型仅可调用 `shell`（远程无凭据沙箱）与 `broker_call`（四动作）两个受控工具；流程规范通过只读 Skill 提供。
 2. **有界 CI 事件自修**：
    - `notifier` 对 GitHub Webhook 进行签名校验、`delivery_id` 持久化去重，核对 `(repo_id, pr_number, head_sha, workflow_id)` 匹配当前活跃会话最新提交后串行唤醒原 `session_id`（基于持久化 Checkpoint 恢复，忽略过期提交与重复事件）。
+   - 首次登记后复用同一 Broker 会话。等待期间每 30 秒核对当前提交，只有同一 `head_sha` 的成功结果可自动关闭。失败唤醒须通过 notifier 验签，24 小时会话到期仍未确认成功则转人工。
    - 强制执行任务级预算上限：默认最大自修轮数 `3` 轮、最大构建次数 `6` 次、最大墙钟耗时 `20` 分钟及模型 Token 限额。
    - 遇到 workflow 权限报错、平台故障或预算耗尽时立即停止重试，输出结构化**人工待办说明**；受 `CODEOWNERS` 保护的黑盒验收测试 `tests/smoke/**` 严禁被 Agent 删除或弱化断言以骗取“假绿”。
 
@@ -150,7 +151,7 @@ flowchart LR
    - 固定工具适配器通过 **mTLS 双向证书 + 短期 `session_token`** 访问 MCP / Proposal Broker；沙箱无权直连 Broker。
    - 目标仓库、基准 `base_sha`、关联受管 PR、工作区与快照归属、剩余配额全部由 Broker 服务端维护，拒绝模型参数指定或覆盖身份。
 2. **四动作能力白名单**：
-   - `repo.read`：按服务端固定仓库与 `base_sha` 只读获取白名单路径内的 UTF-8 源码与目录树。
+   - `repo.read`：参数 `paths` 和 `workspace_diff` 二选一。前者按会话的 `base_sha` 读取指定文件。后者返回受管 PR 最新提交的 Go 构建工作区，首次提交前使用 `base_sha`。空字符串读取原树，非空补丁按 `proposal.submit` 同等规则只读预演，返回变更后的 UTF-8 文件，不写入 Git 对象。
    - `sandbox.build`：仅接受当前会话已冻结登记的不可变 `snapshot_id` 与固定构建预设，调度独立 `BuildExecutor`，返回构建/Smoke 结论与脱敏限长日志；未成功的终态返回 HTTP 502，诊断在 JSON-RPC `error.data.build`。
    - `proposal.submit`：接收 `base_sha`、预期受管 PR 当前 `head_sha`、标题说明与纯文本 Unified Diff：
      - 严格 JSON 解析，拒绝未知字段与重复 JSON 键；

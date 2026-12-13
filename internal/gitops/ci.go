@@ -174,6 +174,10 @@ func (r *CIReader) ReadRun(ctx context.Context, q CIQuery) (CIResult, error) {
 	if err != nil {
 		return CIResult{}, err
 	}
+	// GitHub 可以在 PR 创建后暂时返回空列表。仅成功的空列表代表等待调度。
+	if run == nil {
+		return CIResult{HeadSHA: q.HeadSHA, Status: "queued"}, nil
+	}
 	if run.GetHeadSHA() != q.HeadSHA {
 		return CIResult{}, requestInvalidf("run %d 的 head_sha 与会话受管 head 不一致", run.GetID())
 	}
@@ -187,6 +191,9 @@ func (r *CIReader) ReadRun(ctx context.Context, q CIQuery) (CIResult, error) {
 		Status:     run.GetStatus(),
 		Conclusion: run.GetConclusion(),
 		HeadSHA:    run.GetHeadSHA(),
+	}
+	if res.Status != "completed" || res.Conclusion == "success" {
+		return res, nil
 	}
 	steps, jerr := r.failedSteps(ctx, run.GetID())
 	if jerr != nil {
@@ -222,6 +229,9 @@ func (r *CIReader) resolveRun(ctx context.Context, q CIQuery) (*github.WorkflowR
 			return nil, requestInvalidf("head_sha 没有关联的 workflow run")
 		}
 		return nil, upstreamErr("按 head_sha 查询 workflow run 失败")
+	}
+	if list.TotalCount != nil && list.GetTotalCount() == 0 && list.WorkflowRuns != nil && len(list.WorkflowRuns) == 0 {
+		return nil, nil
 	}
 	var best *github.WorkflowRun
 	for _, run := range list.WorkflowRuns {

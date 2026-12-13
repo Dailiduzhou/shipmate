@@ -156,7 +156,9 @@ class ResumeTest(unittest.TestCase):
         self.assertEqual(rig.traces, state.trace)
         self.assertEqual([e["node"] for e in state.trace].count("finalize"), 2)
         self.assertEqual(len(rig.broker.submit_calls), 2)
-        self.assertEqual(rig.sandbox.files["proposal.diff"], DIFF)
+        self.assertEqual(rig.broker.preview, DIFF)
+        self.assertIn("Dockerfile", rig.sandbox.files)
+        self.assertEqual(rig.broker.submit_calls[1]["expected_head_sha"], NEW_HEAD_SHA)
 
     def test_rejected_wakes_never_advance_the_state_machine(self):
         rig = Rig()
@@ -277,7 +279,7 @@ class ResumeTest(unittest.TestCase):
 
         rig = Rig(config=BudgetConfig(max_rounds=1), heads=[NEW_HEAD_SHA, SECOND_HEAD_SHA])
         state = rig.suspend()
-        rig.broker.script(FAILURE, FAILURE, SUCCESS_CI)
+        rig.broker.script(FAILURE, CiStatus(state="failure", head_sha=SECOND_HEAD_SHA), SUCCESS_CI)
 
         state = rig.runtime.resume(state, wake_for())
 
@@ -332,14 +334,15 @@ class StateRecordTest(unittest.TestCase):
         return rig.runtime.run(rig.state)
 
     def test_a_record_rebuilds_the_state_and_the_session_resumes(self):
-        rig = Rig()
+        rig = Rig(heads=[HEAD_SHA, NEW_HEAD_SHA, SECOND_HEAD_SHA])
         rig.broker.script(CiStatus(state="failure", head_sha=HEAD_SHA,
                                    diagnostics="pr-checks failed: first round"), PENDING)
         before = self.suspended(rig)
         record = json.loads(json.dumps(before.to_record(), ensure_ascii=False))
         self.assertEqual(record["session_id"], "sess-1")
         self.assertEqual((record["repo"], record["base_sha"], record["expected_head_sha"]),
-                         ("student-app", BASE_SHA, HEAD_SHA))
+                         ("student-app", BASE_SHA, before.proposal.head_sha))
+        self.assertEqual(record["title"], "containerize demo")
         self.assertEqual(record["trace_emitted"], len(before.trace))
 
         restored = State.from_record(record)          # 进程重启后由存储里的记录重建
@@ -349,8 +352,10 @@ class StateRecordTest(unittest.TestCase):
         self.assertEqual((restored.rounds_used, restored.builds_used, restored.tokens_used),
                          (1, 2, 200))
 
-        rig.broker.script(FAILURE, SUCCESS_CI)
+        rig.broker.script(FAILURE, CiStatus(state="success", head_sha=SECOND_HEAD_SHA))
         final = rig.runtime.resume(restored, wake_for())
+        self.assertEqual(rig.broker.submit_calls[-1]["expected_head_sha"], NEW_HEAD_SHA)
+        self.assertEqual(final.expected_head_sha, SECOND_HEAD_SHA)
 
         self.assertEqual(final.termination, SUCCESS)
         self.assertEqual((final.rounds_used, final.builds_used), (2, 3))

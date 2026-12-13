@@ -58,7 +58,7 @@ class BudgetConfig:
 
 # to_record 的固定键集：from_record 缺键或出现未知键即拒绝。
 RECORD_SCALARS = (
-    "phase", "termination", "done", "session_id", "repo", "base_sha", "expected_head_sha",
+    "phase", "termination", "done", "session_id", "repo", "base_sha", "expected_head_sha", "title",
     "snapshot_id", "rounds_used", "builds_used", "tokens_used", "elapsed_s",
     "trace_emitted", "escalation_detail", "human_todo_md",
 )
@@ -83,6 +83,7 @@ class State:
     snapshot_id: str = ""
 
     # 节点产物（payload 不进入 Trace/审计，diff 归 Broker 纯内存 Tree 校验）
+    workspace: dict[str, bytes] | None = None  # 仅本轮内存，不进 checkpoint
     analysis: dict | None = None
     proposed_diff: str | None = None
     proposal: ProposalSubmitResult | None = None
@@ -134,6 +135,7 @@ class State:
             "repo": self.repo,
             "base_sha": self.base_sha,
             "expected_head_sha": self.expected_head_sha,
+            "title": self.title,
             "snapshot_id": self.snapshot_id,
             "trace_emitted": self.trace_emitted,
             "termination": self.termination,
@@ -167,7 +169,7 @@ class State:
         values = {name: record[name] for name in RECORD_SCALARS}
         types = {
             "phase": str, "session_id": str, "repo": str, "base_sha": str,
-            "expected_head_sha": str, "snapshot_id": str, "trace_emitted": int,
+            "expected_head_sha": str, "title": str, "snapshot_id": str, "trace_emitted": int,
             "rounds_used": int, "builds_used": int, "tokens_used": int, "elapsed_s": float,
             "done": bool,
         }

@@ -330,8 +330,7 @@ const schemaDeployEvent = `{
   }
 }`
 
-// schemaMCPRepoRead MCP 动作 repo.read 入参：仅白名单相对路径，
-// 拒绝 ..、. 空段、绝对路径与空字节；目录列举以尾部 '/' 标记。
+// schemaMCPRepoRead 只读指定路径或预演受管工作区，禁止同时传入两种参数。
 const schemaMCPRepoRead = `{
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://schemas.shipmate.dev/v1/mcp.repo.read.json",
@@ -339,8 +338,9 @@ const schemaMCPRepoRead = `{
   "type": "object",
    ` + defsCommon + `
   "additionalProperties": false,
-  "required": ["paths"],
+  "oneOf": [{"required":["paths"]},{"required":["workspace_diff"]}],
   "properties": {
+    "workspace_diff": {"type":"string","maxLength":1048576},
     "paths": {
       "type": "array",
       "minItems": 1,

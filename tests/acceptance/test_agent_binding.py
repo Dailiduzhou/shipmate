@@ -177,10 +177,10 @@ class AgentBindingTest(unittest.TestCase):
         for index in ("a", "b"):
             sandbox = self._sandbox()
             trace = self._trace(f"trace-{index}.jsonl", values)
-            gateway, model = self._model([standin.shell_turn(standin.DIFF, 120) for _ in range(3)])
+            gateway, model = self._model([standin.shell_turn(standin.DIFF, 120) for _ in range(4)])
             broker = standin.ScriptedBroker(heads=[PR_HEAD])
             broker.script_ci(*[CiStatus(state="failure", head_sha=PR_HEAD, diagnostics=hostile)
-                              for _ in range(3)])
+                              for _ in range(4)])
             ports = Ports(model=model, sandbox=sandbox, builder=standin.ScriptedBuilder(),
                           broker=broker, trace=trace)
 
@@ -188,7 +188,8 @@ class AgentBindingTest(unittest.TestCase):
                                  clock=fixed_clock).run(new_state())
 
             self.assertEqual(state.termination, BUDGET_EXHAUSTED)
-            self.assertEqual(len(gateway.requests), 3)
+            self.assertEqual(len(gateway.requests), 4)
+            self.assertEqual(state.rounds_used, 3)
             self.assertIsNone(sandbox.sandbox_id, "a terminal session releases its sandbox")
             self.assertEqual(len(state.snapshot_id), 64)
             records.append(json.dumps(state.to_record(), sort_keys=True, ensure_ascii=False))
@@ -231,7 +232,10 @@ class AgentBindingTest(unittest.TestCase):
 
         self.assertEqual(state.termination, SUCCESS)
         self.assertEqual(len(creates()), 2)   # 挂起期销毁的沙箱由全新实例接替
-        self.assertEqual(sandbox.read_file("proposal.diff"), standin.FIX_DIFF)
+        self.assertEqual(broker.submit_calls[-1]["diff"], standin.FIX_DIFF)
+        self.assertIn("USER 10001:10001", sandbox.read_file("Dockerfile"))
+        self.assertIsNone(sandbox.read_file("proposal.diff"))
+        self.assertIn("go.mod", sandbox.list_files())
         self.assertEqual(len(gateway.requests), 2)
         with self.assertRaises(WakeRejected):
             runtime.resume(state, wake_for("d-2"))

@@ -31,6 +31,7 @@ _PLATFORM_CODES = frozenset({
 })
 _SHA40 = re.compile(r"[0-9a-f]{40}\Z")
 _SNAPSHOT_ID = re.compile(r"[0-9a-f]{64}\Z")
+SESSION_TTL_SECONDS = 24 * 3600
 _SESSION_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
 _ADMIN_LOOPBACK = frozenset({"127.0.0.1", "localhost", "::1"})
 _SUMMARY_CHARS = 2000
@@ -61,7 +62,7 @@ class BrokerAdmin:
     """Broker 受限管理面客户端（回环 HTTP + Bearer 管理令牌）。
 
     Broker 的 ``session_token`` 有效期 10 分钟、会话默认 20 分钟，且 ``sandbox.build`` 只接受
-    登记在当前会话名下的快照。编排运行时据此在任务开始与每次唤醒时登记会话（有效期取上限，
+    登记在当前会话名下的快照。编排运行时据此在任务开始时登记会话（有效期取上限，
     覆盖 CI 等待），令牌失效时续签，构建前登记快照归属。
     """
 
@@ -112,11 +113,9 @@ class BrokerAdmin:
         """登记会话并返回新的 ``session_token``；会话有效期取上限 24h。"""
         if not _SESSION_ID.fullmatch(session_id) or ".." in session_id or not _SHA40.fullmatch(base_sha):
             raise BrokerAdminError("session registration inputs are invalid")
-        # 同一 session_id 重复登记被拒：先吊销旧会话（不存在时为空操作），再登记。
-        self._request(f"/sessions/{session_id}/revoke", {})
         status, body = self._request("/sessions", {
             "session_id": session_id, "repo": repo, "base_sha": base_sha,
-            "session_ttl_seconds": 24 * 3600})
+            "session_ttl_seconds": SESSION_TTL_SECONDS})
         return self._token_of(status, body, "session registration", 201)
 
     def renew_token(self, session_id: str) -> str:
@@ -154,14 +153,14 @@ class BrokerToolsAdapter:
         self._refresh = refresh
         self._attempts: dict[tuple[str, str], int] = {}
 
-    def _call(self, action: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
+    def _call(self, action: str, arguments: Mapping[str, Any], *, timeout_s: float = 12) -> dict[str, Any]:
         try:
-            return self._mcp.call(action, dict(arguments))
+            return self._mcp.call(action, dict(arguments), timeout_s=timeout_s)
         except BrokerReadError as exc:
             if exc.status in (401, 403) and self._refresh is not None:
                 try:
                     self._mcp = self._refresh()
-                    return self._mcp.call(action, dict(arguments))
+                    return self._mcp.call(action, dict(arguments), timeout_s=timeout_s)
                 except BrokerReadError as retry:
                     exc = retry
                 except (OSError, ValueError) as retry:
@@ -171,7 +170,20 @@ class BrokerToolsAdapter:
             raise BrokerActionError(action, 0, "ERR_UPSTREAM_UNAVAILABLE") from None
 
     def repo_read(self, paths: Sequence[str]) -> dict[str, bytes]:
-        files = self._call("repo.read", {"paths": list(paths)}).get("files")
+        return self._files(self._call("repo.read", {"paths": list(paths)}))
+
+    def workspace(self, diff: str) -> dict[str, bytes]:
+        try:
+            result = self._call("repo.read", {"workspace_diff": diff}, timeout_s=95)
+        except BrokerActionError as exc:
+            if exc.code == _PROTECTED_PATH:
+                raise PolicyProtectedPath([]) from None
+            raise
+        return self._files(result)
+
+    @staticmethod
+    def _files(result: dict) -> dict[str, bytes]:
+        files = result.get("files")
         if not isinstance(files, list):
             raise BrokerActionError("repo.read", 0, "ERR_REPO_READ_FAILED")
         try:
@@ -184,7 +196,7 @@ class BrokerToolsAdapter:
         try:
             result = self._call("proposal.submit", {
                 "base_sha": base_sha, "expected_head_sha": expected_head_sha, "title": title,
-                "body": "", "unified_diff": diff})
+                "body": "", "unified_diff": diff}, timeout_s=65)
         except BrokerActionError as exc:
             if exc.code == _PROTECTED_PATH:
                 raise PolicyProtectedPath([]) from None
@@ -197,7 +209,7 @@ class BrokerToolsAdapter:
                                     summary=f"managed PR #{number} created")
 
     def ci_read(self) -> CiStatus:
-        result = self._call("ci.read", {})      # 不带 run_id：读取最新一次运行
+        result = self._call("ci.read", {}, timeout_s=35)      # 不带 run_id：读取最新一次运行
         status, conclusion = result.get("status"), result.get("conclusion")
         head = result.get("head_sha")
         if (not isinstance(status, str) or not isinstance(conclusion, str)
@@ -211,14 +223,14 @@ class BrokerToolsAdapter:
         diagnostics = "\n".join([*lines, _tail(result.get("logs"))]).strip()
         return CiStatus(state=state, head_sha=head, diagnostics=diagnostics)
 
-    def sandbox_build(self, snapshot_id: str, preset: str) -> BuildOutcome:
+    def sandbox_build(self, snapshot_id: str, preset: str, timeout_s: int = 900) -> BuildOutcome:
         attempt = self._attempts.get((snapshot_id, preset), 0) + 1
         self._attempts[(snapshot_id, preset)] = attempt
         key = hashlib.sha256(
             f"{self._session_id}\0{snapshot_id}\0{preset}\0{attempt}".encode("utf-8")).hexdigest()
         try:
             result = self._call("sandbox.build", {
-                "snapshot_id": snapshot_id, "preset": preset, "idempotency_key": key})
+                "snapshot_id": snapshot_id, "preset": preset, "idempotency_key": key}, timeout_s=timeout_s)
         except BrokerActionError as exc:
             if exc.status == 502 and exc.code not in _PLATFORM_CODES and exc.code != _CANCELED:
                 return BuildOutcome(ok=False, error_kind=None,
@@ -226,8 +238,14 @@ class BrokerToolsAdapter:
             return BuildOutcome(ok=False, error_kind="platform_unavailable",
                                 summary=f"broker sandbox.build: HTTP {exc.status} {exc.code}")
         checks = result.get("checks")
-        failed = [item for item in checks if isinstance(item, dict) and not item.get("passed")] \
-            if isinstance(checks, list) else []
+        if (result.get("status") != "succeeded" or type(result.get("exit_code")) is not int
+                or result["exit_code"] != 0 or result.get("err_code") != ""
+                or not isinstance(checks, list) or not checks
+                or any(not isinstance(check, dict) or not isinstance(check.get("passed"), bool)
+                       for check in checks)):
+            return BuildOutcome(ok=False, error_kind="platform_unavailable",
+                                summary="sandbox.build 未返回有效的成功终态与检查结果")
+        failed = [check for check in checks if not check["passed"]]
         summary = "\n".join([*(f"{item.get('check')}: expected {item.get('expected')}, "
                                 f"got {item.get('actual')}" for item in failed),
                              _tail(result.get("log_tail"))]).strip()
@@ -246,7 +264,7 @@ class BrokerBuildExecutor:
     def build(self, snapshot_id: str, preset: str, timeout_s: int) -> BuildOutcome:
         if self._register_snapshot is not None:
             self._register_snapshot(snapshot_id)   # Broker 只构建登记在当前会话名下的快照
-        return self._broker.sandbox_build(snapshot_id, preset)
+        return self._broker.sandbox_build(snapshot_id, preset, timeout_s)
 
 
 __all__ = ["BrokerActionError", "BrokerAdmin", "BrokerAdminError", "BrokerToolsAdapter",

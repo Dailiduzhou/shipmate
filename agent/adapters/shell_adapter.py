@@ -3,7 +3,7 @@
 受信编排进程持有本会话的 buildexecd ``session_token``（与守护端 ``-sessions`` 文件里
 同一把），只经 unix 域套接字调用 ``cmd/buildexecd``（契约见 cmd/buildexecd/AGENTS.md §五）：
 
-    POST   /v1/sandboxes?template=<name>        空归档 → 201 {"sandbox_id","session_id"}
+    POST   /v1/sandboxes?template=<name>        候选树 tar → 201 {"sandbox_id","session_id"}
     POST   /v1/sandboxes/{id}/exec              {"cmd":[...],"timeout_seconds":N} → 执行观测
     GET    /v1/sandboxes/{id}/file?path=<rel>   工作区普通文件原始字节
     PUT    /v1/sandboxes/{id}/file?path=<rel>   写入工作区普通文件 → 200 {"sandbox_id"}
@@ -24,9 +24,11 @@
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import os
 import posixpath
+import tarfile
 import re
 import socket
 import ssl
@@ -251,12 +253,23 @@ class ShellAdapter:
         self.sandbox_id = None
 
     # ---------------------------------------------------------------- 生命周期
-    def create(self) -> str:
+    def replace_workspace(self, files: dict[str, bytes]) -> None:
+        """每轮从同一候选树建立新沙箱，删除和改名不会残留旧文件。"""
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as archive:
+            for name, data in sorted(files.items()):
+                info = tarfile.TarInfo(validate_rel_path(name))
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+        self.destroy()
+        self.create(buffer.getvalue())
+
+    def create(self, archive: bytes = _EMPTY_TAR) -> str:
         """创建本会话的工作区实例并登记；返回 ``sandbox_id``。"""
         if self.sandbox_id is not None:
             raise SandboxError("a sandbox is already bound to this session")
         reply = self._request("POST", "/v1/sandboxes?" + urlencode({"template": self._template}),
-                              body=_EMPTY_TAR, content_type="application/x-tar", max_reply=4096)
+                              body=archive, content_type="application/x-tar", max_reply=4096)
         if reply.status != 201:
             raise self._rejection("sandbox.create", reply)
         payload = self._decode(reply, "sandbox.create")
