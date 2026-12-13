@@ -81,6 +81,16 @@ func (e *Executor) buildStage(j *job) error {
 		"--local", "context=" + contextDir,
 		"--local", "dockerfile=" + contextDir,
 		"--output", "type=docker,name=" + j.image + ",dest=" + archive}
+	for _, image := range e.cfg.OCIImages {
+		if image.Reference == "golang" {
+			digest := image.Manifest.SHA256
+			buildArgv = append(buildArgv, "--oci-layout", "golang="+filepath.Join(j.dir, "oci-images", digest),
+				"--opt", "context:golang=oci-layout:golang@sha256:"+digest, "--opt", "build-arg:GOLANG_IMAGE=golang")
+		}
+	}
+	if e.hasModuleProxy() {
+		buildArgv = append(buildArgv, "--opt", "build-arg:GOPROXY_URL=file:///workspace/.shipmate-goproxy")
+	}
 	res, err := e.runner.Run(j.ctx, buildArgv, e.cfg.JobBudget)
 	j.capture(res)
 	if err != nil {
@@ -110,7 +120,8 @@ func (e *Executor) buildStage(j *job) error {
 func (e *Executor) checksStage(j *job) error {
 	p := j.preset
 	label := "shipmate.build=" + string(j.id)
-	network := "shipmate-build-" + string(j.id)
+	// 作业 ID 为 64 位十六进制，容器 DNS 标签含前后缀不得超过 63 字节。
+	network := "shipmate-build-" + string(j.id[:32])
 
 	docker := func(argv ...string) (sandbox.ExecResult, error) {
 		res, err := e.runner.Run(j.ctx, append([]string{e.cfg.DockerBinary}, argv...), e.cfg.JobBudget)
@@ -126,18 +137,25 @@ func (e *Executor) checksStage(j *job) error {
 	j.setNetwork(network)
 
 	pgName := network + "-pg"
-	password := ephemeralSecret()
+	appPassword, migratePassword := ephemeralSecret(), ephemeralSecret()
+	initPath := filepath.Join(j.dir, "roles.sql")
+	if err := os.WriteFile(initPath, []byte(contractRolesSQL), 0o444); err != nil {
+		return err
+	}
 	pgEnv := filepath.Join(j.dir, "pg.env")
 	if err := os.WriteFile(pgEnv, []byte(strings.Join([]string{
 		"POSTGRES_DB=shipmate_build",
 		"POSTGRES_USER=postgres",
-		"POSTGRES_PASSWORD=" + password,
+		"POSTGRES_PASSWORD=" + ephemeralSecret(),
+		"APP_RW_PASSWORD=" + appPassword,
+		"APP_MIGRATOR_PASSWORD=" + migratePassword,
 	}, "\n")+"\n"), 0o600); err != nil {
 		return err
 	}
 	if res, err := docker("run", "-d", "--name", pgName, "--network", network, "--pull=never", "--user", "postgres",
 		"--label", label, "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
 		"--memory", "512m", "--memory-swap", "512m", "--cpus", "1.0", "--pids-limit", "128",
+		"--mount", "type=bind,src="+initPath+",dst=/docker-entrypoint-initdb.d/10-roles.sql,ro",
 		"--env-file", pgEnv, p.PostgresRef); err != nil {
 		return err
 	} else if res.ExitCode != 0 {
@@ -148,7 +166,7 @@ func (e *Executor) checksStage(j *job) error {
 		return fmt.Errorf("postgres never became ready: %w", err)
 	}
 
-	cfgPath, passwordPath, appEnv, err := writeAppFiles(j, p, pgName, password)
+	cfgPath, err := writeAppFiles(j, p, pgName, appPassword, migratePassword)
 	if err != nil {
 		return err
 	}
@@ -159,8 +177,8 @@ func (e *Executor) checksStage(j *job) error {
 		"--cap-drop", "ALL", "--security-opt", "no-new-privileges",
 		"--memory", "512m", "--memory-swap", "512m", "--cpus", "1.0", "--pids-limit", "128",
 		"--mount", "type=bind,src=" + cfgPath + ",dst=/run/config/app.yaml,ro",
-		"--mount", "type=bind,src=" + passwordPath + ",dst=/run/secrets/db_app_password,ro",
-		"--env-file", appEnv, j.image}, renderArgs(p.MigrateArgs, j)...)
+		"--mount", "type=bind,src=" + filepath.Join(j.dir, "db_migrator_password") + ",dst=/run/secrets/db_migrator_password,ro",
+		"--env", "APP_CONFIG_FILE=/run/config/app.yaml", "--env", "DB_PASSWORD_FILE=/run/secrets/db_migrator_password", "--init", j.image}, renderArgs(p.MigrateArgs, j)...)
 	started := time.Now()
 	migrateRes, err := docker(migrateArgv...)
 	if err != nil {
@@ -178,8 +196,8 @@ func (e *Executor) checksStage(j *job) error {
 		"--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--init",
 		"--memory", "512m", "--memory-swap", "512m", "--cpus", "1.0", "--pids-limit", "128",
 		"--mount", "type=bind,src=" + cfgPath + ",dst=/run/config/app.yaml,ro",
-		"--mount", "type=bind,src=" + passwordPath + ",dst=/run/secrets/db_app_password,ro",
-		"--env-file", appEnv, j.image}, p.ServeArgs...)
+		"--mount", "type=bind,src=" + filepath.Join(j.dir, "db_app_password") + ",dst=/run/secrets/db_app_password,ro",
+		"--env", "APP_CONFIG_FILE=/run/config/app.yaml", "--env", "DB_PASSWORD_FILE=/run/secrets/db_app_password", j.image}, p.ServeArgs...)
 	if res, err := docker(appArgv...); err != nil {
 		return err
 	} else if res.ExitCode != 0 {
@@ -253,31 +271,28 @@ func (e *Executor) checksStage(j *job) error {
 	return nil
 }
 
-// writeAppFiles 只生成作业内临时数据库凭据，宿主父目录 0700；
-// 单文件挂载为只读，候选 UID 10001 只需读取，不依赖宿主 chown。
-func writeAppFiles(j *job, p Preset, pgHost, password string) (cfgPath, passwordPath, appEnv string, err error) {
-	dir := filepath.Join(j.dir, "appsec")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", "", "", err
-	}
+// 由 PostgreSQL 16 初始化入口执行。临时口令从作业私有 env 文件读取。
+const contractRolesSQL = `\getenv rw APP_RW_PASSWORD
+\getenv migrator APP_MIGRATOR_PASSWORD
+CREATE ROLE app_rw LOGIN PASSWORD :'rw';
+CREATE ROLE app_migrator LOGIN PASSWORD :'migrator';
+CREATE ROLE app_backup NOLOGIN;
+GRANT USAGE, CREATE ON SCHEMA public TO app_migrator;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC, app_rw;
+GRANT USAGE ON SCHEMA public TO app_rw, app_backup;
+`
+
+// 作业父目录 0700，仅将对应的只读单文件挂入各自容器。
+func writeAppFiles(j *job, p Preset, pgHost, appPassword, migratePassword string) (string, error) {
 	cfg := strings.NewReplacer("{{PG_HOST}}", pgHost, "{{DB_NAME}}", "shipmate_build").Replace(p.ConfigYAML)
-	cfgPath = filepath.Join(dir, "app.yaml")
-	if err := os.WriteFile(cfgPath, []byte(cfg), 0o444); err != nil {
-		return "", "", "", err
+	for name, value := range map[string]string{
+		"app.yaml": cfg, "db_app_password": appPassword, "db_migrator_password": migratePassword,
+	} {
+		if err := os.WriteFile(filepath.Join(j.dir, name), []byte(value), 0o444); err != nil {
+			return "", err
+		}
 	}
-	passwordPath = filepath.Join(dir, "contract-db-password")
-	if err := os.WriteFile(passwordPath, []byte(password), 0o444); err != nil {
-		return "", "", "", err
-	}
-	appEnv = filepath.Join(dir, "app.env")
-	env := strings.Join([]string{
-		"APP_CONFIG_FILE=/run/config/app.yaml",
-		"DB_PASSWORD_FILE=/run/secrets/db_app_password",
-	}, "\n") + "\n"
-	if err := os.WriteFile(appEnv, []byte(env), 0o600); err != nil {
-		return "", "", "", err
-	}
-	return cfgPath, passwordPath, appEnv, nil
+	return filepath.Join(j.dir, "app.yaml"), nil
 }
 
 // renderArgs 用受信值替换迁移参数占位符。

@@ -136,7 +136,7 @@ func TestPredownloadWritesOCILayoutBeforeBuild(t *testing.T) {
 	ex.cfg.Predownloads = nil
 	f := newOCIFixture(t)
 	ex.cfg.EgressProxy = f.proxy(t)
-	ex.cfg.OCIImages = []OCIImageSpec{{Manifest: f.manifest, Config: f.config, Layers: f.layers}}
+	ex.cfg.OCIImages = []OCIImageSpec{{Reference: "golang", Manifest: f.manifest, Config: f.config, Layers: f.layers}}
 	snapshot := mintSnapshot(t, ex, "sess-1", map[string]string{"Dockerfile": "FROM scratch\n"})
 	var index []byte
 	runner.onRootlesskit = func() {
@@ -154,6 +154,15 @@ func TestPredownloadWritesOCILayoutBeforeBuild(t *testing.T) {
 	if state := waitTerminal(t, ex, id); state.Status != JobSucceeded {
 		result, _ := ex.Result(context.Background(), id)
 		t.Fatalf("OCI build job failed: %+v", result)
+	}
+	bound := false
+	for _, argv := range runner.argv() {
+		if contains(argv, "--oci-layout") && contains(argv, "context:golang=oci-layout:golang@sha256:"+f.manifest.SHA256) && contains(argv, "build-arg:GOLANG_IMAGE=golang") {
+			bound = true
+		}
+	}
+	if !bound {
+		t.Fatal("verified OCI image must be bound to the offline BuildKit frontend")
 	}
 	if !strings.Contains(string(index), f.manifest.SHA256) {
 		t.Fatalf("OCI index does not reference manifest: %s", index)
@@ -180,5 +189,37 @@ func TestOCIImagesConfigRequiresProxy(t *testing.T) {
 	cfg.OCIImages = []OCIImageSpec{{Manifest: artifact, Config: artifact}}
 	if _, err := NewExecutor(cfg); err == nil {
 		t.Fatal("OCIImages without EgressProxy must be rejected")
+	}
+}
+
+func TestOfflineModuleFiles(t *testing.T) {
+	const name = "github.com/jackc/pgx/v5/@v/v5.13.0.zip"
+	const base = "https://proxy.golang.org/"
+	for _, raw := range []string{base + "../" + name, base + name + "?signature=private", "https://private.invalid/" + name, base + "other"} {
+		if modulePath(PreloadArtifact{URL: raw}) != "" {
+			t.Fatalf("unexpected file exposed: %s", raw)
+		}
+	}
+	dir := t.TempDir()
+	for _, sub := range []string{"context", "content"} {
+		if err := os.Mkdir(filepath.Join(dir, sub), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	data := []byte("fixture")
+	digest := fmt.Sprintf("%x", sha256.Sum256(data))
+	if err := os.WriteFile(filepath.Join(dir, "content", digest), data, 0400); err != nil {
+		t.Fatal(err)
+	}
+	e := &Executor{cfg: Config{Predownloads: []PreloadArtifact{{URL: base + name, SHA256: digest}}}}
+	if err := e.predownloadStage(&job{dir: dir}); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(filepath.Join(dir, "context", ".shipmate-goproxy", name))
+	if err != nil || string(body) != string(data) {
+		t.Fatalf("missing offline module: %v", err)
+	}
+	if err := e.predownloadStage(&job{dir: dir}); err == nil {
+		t.Fatal("existing proxy path must be rejected")
 	}
 }

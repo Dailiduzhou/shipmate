@@ -6,6 +6,9 @@
 !migrations/*.up.sql
 !go.mod
 !go.sum
+!.shipmate-goproxy/**/*.info
+!.shipmate-goproxy/**/*.mod
+!.shipmate-goproxy/**/*.zip
 
 # 放在目录白名单之后，覆盖目录内任意层级的秘密及备份。
 **/*_test.go

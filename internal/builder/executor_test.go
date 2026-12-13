@@ -156,7 +156,7 @@ func testPreset() Preset {
 		AppPort:                 8080,
 		ServeArgs:               []string{"/app/app", "serve"},
 		MigrateArgs:             []string{"/app/app", "migrate", "--target-version={{TARGET_VERSION}}", "--expected-tree-sha256={{TREE_SHA256}}", "--release-id={{RELEASE_ID}}"},
-		ConfigYAML:              "db:\n  host: {{PG_HOST}}\n  name: {{DB_NAME}}\n  serve_user: postgres\n  migrate_user: postgres\n",
+		ConfigYAML:              "db:\n  host: {{PG_HOST}}\n  name: {{DB_NAME}}\n  serve_user: app_rw\n  migrate_user: app_migrator\n",
 		MigrationsTargetVersion: 2,
 		MigrationsSHA256:        strings.Repeat("b", 64),
 		VersionFields:           []string{"app_id", "source_sha", "build_id"},
@@ -330,9 +330,20 @@ func TestSubmitRunsContractChecksWithHardenedFlags(t *testing.T) {
 	migrateRendered := false
 	for _, argv := range runner.argv() {
 		if contains(argv, "/app/app") && contains(argv, "migrate") {
+			if !contains(argv, "DB_PASSWORD_FILE=/run/secrets/db_migrator_password") || strings.Contains(strings.Join(argv, " "), "db_app_password") {
+				t.Fatalf("migrator must only mount its own password: %v", argv)
+			}
 			migrateRendered = contains(argv, "--target-version=2") &&
 				contains(argv, "--expected-tree-sha256="+strings.Repeat("b", 64)) &&
 				containsPrefix(argv, "--release-id=build-")
+		}
+	}
+	if !contains(appRun, "DB_PASSWORD_FILE=/run/secrets/db_app_password") || strings.Contains(strings.Join(appRun, " "), "db_migrator_password") {
+		t.Fatalf("serve must only mount its own password: %v", appRun)
+	}
+	for i, arg := range appRun {
+		if arg == "--name" && len(appRun[i+1]) > 63 {
+			t.Fatalf("name is too long for DNS: %s", appRun[i+1])
 		}
 	}
 	if !migrateRendered {

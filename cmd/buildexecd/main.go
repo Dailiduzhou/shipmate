@@ -174,8 +174,8 @@ func loadConfig(args []string) (config, error) {
   port: 5432
   name: {{DB_NAME}}
   sslmode: disable
-  serve_user: postgres
-  migrate_user: postgres
+  serve_user: app_rw
+  migrate_user: app_migrator
 `
 	cfg.preset.VersionFields = []string{"app_id", "source_sha", "build_id"}
 	cfg.preset.ReadyTimeout = 90 * time.Second

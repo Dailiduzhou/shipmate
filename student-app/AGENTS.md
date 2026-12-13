@@ -56,9 +56,9 @@
 ## 三、容器加固与三阶段权限隔离 CI
 
 1. **`Dockerfile` 与 `compose.dev.yaml`**：
-   - 不写 `# syntax=` 外部 frontend（buildexecd 的 buildkitd 运行在 `rootlesskit --net=none`，无法解析远端 frontend 镜像；内置 `dockerfile.v0` 已支持所需语法）；多阶段构建，基础镜像固定 `@sha256:digest`，编译阶段使用 `--mount=type=cache` 与可选国内源 `ARG`；
+   - 不写 `# syntax=` 外部 frontend（buildexecd 的 buildkitd 运行在 `rootlesskit --net=none`，无法解析远端 frontend 镜像；内置 `dockerfile.v0` 已支持所需语法）；多阶段构建，基础镜像固定 `@sha256:digest`，编译阶段使用 `--mount=type=cache` 与可选国内源 `ARG`，隔离构建时 `GOPROXY_URL` 指向只读挂载中的 `file:///workspace/.shipmate-goproxy`；
    - `.dockerignore` 仅放行构建所需 Go 源码、模块清单和 `.up.sql`；剔除测试及嵌套 Git/秘密/备份路径。
-   - 运行阶段剔除编译器、缓存与 `.git`，指定 `USER 10001:10001`；`compose.dev.yaml` 仅依赖无秘密 `config/example.yaml` 跑通本地 PostgreSQL 16 + `migrate` + `serve`。
+   - 运行阶段剔除编译器、缓存与 `.git`，指定 `USER 10001:10001`；`compose.dev.yaml` 仅依赖无秘密 `config/example.yaml` 跑通本地 PostgreSQL 16 + `migrate` + `serve`。开发数据库采用 trust 认证，仅使用 Compose 项目专属网络，禁止复用生产 `student-app-db`。
 2. **受保护验收测试 `tests/smoke/**`**：由 `CODEOWNERS` 保护，覆盖 HTTP 契约、业务读写与双版本迁移兼容断言。
 3. **`.github/workflows/ci.yaml` 与 `.github/workflows/image-publish.yaml`（Action 固定 40 位 SHA，默认 `permissions: { contents: read }`）**：
    - **`pr-checks`**（`pull_request`，**严禁 `pull_request_target`**）：Go 单测、`hadolint`、`gitleaks`、`migration-lint.py`、镜像试构建，以及 **N / N−1 双版本数据库迁移兼容集成测试**（临时 PG 跑 `main` 迁移与 `main` 容器 `N-1` 读写 → 在线执行当前 PR `migrate` → 复测 `N-1` 读写正常 → 并行启动候选容器 `N` 验证双版本并发读写全绿）；

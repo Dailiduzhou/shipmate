@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -76,6 +77,30 @@ func (s *hashingSink) reset() {
 	s.size = 0
 }
 
+// 仅将公开 Go 代理的规范模块文件暴露给离线编译。签名 URL 和其他私有对象留在 content。
+var moduleFile = regexp.MustCompile(`^([A-Za-z0-9_!~-][A-Za-z0-9_.!~-]*/)+@v/v[0-9][A-Za-z0-9+.-]*\.(mod|info|zip)$`)
+
+func modulePath(artifact PreloadArtifact) string {
+	u, err := url.Parse(artifact.URL)
+	if err != nil || (u.Host != "proxy.golang.org" && u.Host != "goproxy.cn") || u.RawQuery != "" || u.Fragment != "" {
+		return ""
+	}
+	name := strings.TrimPrefix(u.Path, "/")
+	if !moduleFile.MatchString(name) {
+		return ""
+	}
+	return name
+}
+
+func (e *Executor) hasModuleProxy() bool {
+	for _, artifact := range e.cfg.Predownloads {
+		if modulePath(artifact) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *Executor) predownloadStage(j *job) error {
 	if len(e.cfg.Predownloads) == 0 && len(e.cfg.OCIImages) == 0 {
 		return nil
@@ -95,6 +120,25 @@ func (e *Executor) predownloadStage(j *job) error {
 		}
 		if err := writePreloadArtifact(target, body); err != nil {
 			return err
+		}
+	}
+	if e.hasModuleProxy() {
+		dir := filepath.Join(j.dir, "context", ".shipmate-goproxy")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			return err
+		}
+		for _, artifact := range e.cfg.Predownloads {
+			name := modulePath(artifact)
+			if name == "" {
+				continue
+			}
+			dst := filepath.Join(dir, name)
+			if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+				return err
+			}
+			if err := os.Link(filepath.Join(root, artifact.SHA256), dst); err != nil {
+				return err
+			}
 		}
 	}
 	for _, image := range e.cfg.OCIImages {

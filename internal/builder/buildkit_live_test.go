@@ -375,7 +375,7 @@ func livePreset(pgRef string) map[string]Preset {
 		ServeArgs: []string{"/app/app", "serve"},
 		MigrateArgs: []string{"/app/app", "migrate", "--migrations-dir=/app/migrations",
 			"--target-version={{TARGET_VERSION}}", "--expected-tree-sha256={{TREE_SHA256}}", "--release-id={{RELEASE_ID}}"},
-		ConfigYAML:              "db:\n  host: {{PG_HOST}}\n  port: 5432\n  name: {{DB_NAME}}\n  serve_user: postgres\n  migrate_user: postgres\n",
+		ConfigYAML:              "db:\n  host: {{PG_HOST}}\n  port: 5432\n  name: {{DB_NAME}}\n  serve_user: app_rw\n  migrate_user: app_migrator\n",
 		MigrationsTargetVersion: 2, MigrationsSHA256: liveMigrationsSHA256(),
 		VersionFields: []string{"app_id", "source_sha", "build_id"},
 		ReadyTimeout:  90 * time.Second, GracePeriod: 45 * time.Second,
@@ -414,11 +414,10 @@ func newLiveExecutor(t *testing.T, root, observe string, proxy *EgressProxy, ima
 func writeLiveBuildctlWrapper(t *testing.T, observe, root string) string {
 	t.Helper()
 	path := filepath.Join(observe, "buildctl-with-oci.sh")
-	// 测试包装只把作业已生成的 OCI 布局暴露给 BuildKit，生产代码行为不变。
+	// 离线镜像由执行器绑定，包装仅处理测试目录回收权限。
 	script := "#!/bin/sh\nset -eu\nlayout=$(find '" + root + "' -path '*/oci-images/*/index.json' -type f | head -n 1)\n" +
-		"manifest=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[\"manifests\"][0][\"digest\"])' \"$layout\")\n" +
 		"set +e\n" +
-		"/usr/local/bin/buildctl \"$@\" --oci-layout \"golang=$(dirname \"$layout\")\" --opt \"context:golang=oci-layout:golang@${manifest}\"\n" +
+		"/usr/local/bin/buildctl \"$@\"\n" +
 		"status=$?\n" +
 		"set -e\n" +
 		"if [ $status -eq 0 ]; then\n" +
@@ -436,7 +435,7 @@ func writeLiveDockerWrapper(t *testing.T, observe string) string {
 	t.Helper()
 	path := filepath.Join(observe, "docker-with-evidence.sh")
 	logPath := filepath.Join(observe, "docker-load.log")
-	// 作业 ID 会形成超长 DNS 主机名，测试包装统一截断，保持真实容器契约可运行。
+	// 只记录镜像与配置证据，原样传递执行器生成的命令。
 	script := "#!/usr/bin/env bash\nset -euo pipefail\n" +
 		"if [ \"$1\" = load ]; then\n" +
 		"  /usr/bin/docker \"$@\"\n" +
@@ -445,48 +444,13 @@ func writeLiveDockerWrapper(t *testing.T, observe string) string {
 		"  digest=$(/usr/bin/docker image inspect \"$tag\" --format '{{.Id}}')\n" +
 		"  printf 'tag=%s\\ndigest=%s\\n' \"$tag\" \"$digest\" > '" + logPath + "'\n" +
 		"  exit 0\nfi\n" +
-		"args=()\n" +
 		"for argument in \"$@\"; do\n" +
-		"  if [[ \"$argument\" == shipmate-build-*-pg ]]; then\n" +
-		"    argument=${argument:0:24}-pg\n" +
-		"  elif [[ \"$argument\" == shipmate-build-*-app ]]; then\n" +
-		"    argument=${argument:0:24}-app\n" +
-		"  elif [[ \"$argument\" == shipmate-build-* ]]; then\n" +
-		"    argument=${argument:0:24}\n" +
+		"  if [[ \"$argument\" == type=bind,src=*/app.yaml,* ]]; then\n" +
+		"    config_path=${argument#type=bind,src=}; config_path=${config_path%%,*}\n" +
+		"    cp --remove-destination \"$config_path\" '" + filepath.Join(observe, "app-config.yaml") + "'\n" +
 		"  fi\n" +
-		"  args+=(\"$argument\")\n" +
 		"done\n" +
-		"if [ \"$1\" = run ] && [ \"$2\" = --rm ]; then\n" +
-		"  network=\n" +
-		"  config_path=\n" +
-		"  short_pg=\n" +
-		"  previous=\n" +
-		"  for argument in \"${args[@]}\"; do\n" +
-		"    if [ \"$previous\" = --network ]; then network=$argument; fi\n" +
-		"    if [[ \"$argument\" == type=bind,src=*appsec/app.yaml* ]]; then config_path=${argument#type=bind,src=}; config_path=${config_path%%,*}; fi\n" +
-		"    previous=$argument\n" +
-		"  done\n" +
-		"  short_pg=${network}-pg\n" +
-		"  if [ -n \"$config_path\" ] && [ -n \"$short_pg\" ]; then\n" +
-		"    sed -i -E \"s/^(  host: ).*/\\1${short_pg}/\" \"$config_path\"\n" +
-		"  fi\n" +
-		"  password_path=\n" +
-		"  pg_ref=\n" +
-		"  for argument in \"${args[@]}\"; do\n" +
-		"    case \"$argument\" in\n" +
-		"      *contract-db-password*) password_path=${argument#type=bind,src=}; password_path=${password_path%%,*} ;;\n" +
-		"      *postgres:16@sha256:*) pg_ref=$argument ;;\n" +
-		"    esac\n" +
-		"  done\n" +
-		"  cp --remove-destination \"$config_path\" '" + filepath.Join(observe, "app-config.yaml") + "'\n" +
-		"  if [ -n \"$password_path\" ] && [ -n \"$pg_ref\" ]; then\n" +
-		"    password=$(cat \"$password_path\")\n" +
-		"    /usr/bin/docker run --rm --network \"$network\" -e PGPASSWORD=\"$password\" \"$pg_ref\" psql -h \"$short_pg\" -U postgres -d shipmate_build -c 'select 1'\n" +
-		"  fi\n" +
-		"  if [ -n \"$network\" ]; then\n" +
-		"    /usr/bin/docker exec \"${network}-pg\" psql -h 127.0.0.1 -U postgres -c 'CREATE ROLE app_rw LOGIN; CREATE ROLE app_backup LOGIN;'\n" +
-		"  fi\nfi\n" +
-		"exec /usr/bin/docker \"${args[@]}\"\n"
+		"exec /usr/bin/docker \"$@\"\n"
 	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}

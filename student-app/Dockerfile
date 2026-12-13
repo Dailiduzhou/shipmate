@@ -29,12 +29,13 @@ WORKDIR /src
 # 先复制模块清单以利用缓存挂载。
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=bind,target=/workspace,ro \
     GOPROXY=${GOPROXY_URL} go mod download
 
-COPY . .
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    go build -trimpath \
+    --mount=type=bind,target=/workspace,ro \
+    go -C /workspace build -trimpath \
       -ldflags "-s -w \
         -X github.com/shipmate-demo/student-app/internal/version.appID=${APP_ID} \
         -X github.com/shipmate-demo/student-app/internal/version.sourceSHA=${SOURCE_SHA} \
@@ -49,7 +50,7 @@ LABEL org.opencontainers.image.title="student-app" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 COPY --from=build /out/app /app/app
-COPY migrations/ /app/migrations/
+COPY migrations/*.up.sql /app/migrations/
 
 USER 10001:10001
 
