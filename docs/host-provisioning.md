@@ -23,9 +23,13 @@ Deployer 复验审批链与拉取 release 资产需要只读令牌。使用 fine
 
 ```bash
 install -m 0400 -o root -g root /dev/null /etc/student-app/secrets/deployer_github_token
-# 写入令牌内容后，在 /etc/student-app/deployer.env 增加一行（0600）：
-#   STUDENT_DEPLOYER_GITHUB_TOKEN=<token>
+# 写入单行令牌后，在 /etc/student-app/deployer.env 增加以下配置
+STUDENT_DEPLOYER_GITHUB_TOKEN_FILE=/etc/student-app/secrets/deployer_github_token
 ```
+
+文件路径须为绝对路径。文件为普通文件，权限建议 `0400 root:root`。配置文件路径时移除旧的
+`STUDENT_DEPLOYER_GITHUB_TOKEN`。Deployer 在启动时读取一次，令牌内容不写入 systemd 环境。
+指定的文件缺失、为空或对组和其他用户开放时，Deployer 退出 1。
 
 未配置令牌时匿名请求可用，但 GitHub 对单 IP 限流 60 次/小时，deployer timer
 每分钟轮询一次会立刻耗尽，表现为 `ERR_MANIFEST_FETCH_FAILED`。
@@ -59,10 +63,17 @@ SHIPMATE_BACKUP_REMOTE=macbackup:/path/to/backups scripts/bootstrap.sh
 `app_repo_id`、`ops_repo_id`、`release_workflow_id`、`image_registry_prefixes`、
 `allowed_config_revisions`、`ops_scripts_sha256`（必须 pin `scripts/backup-db.sh`）。
 
+检查 `systemctl show caddy -p ExecStart` 的配置路径与 `deployer.env` 的
+`STUDENT_DEPLOYER_CADDYFILE` 一致。标准安装使用 `/etc/caddy/Caddyfile`。
+`profile.conf` 的 `external_url` 必须经过 Caddy，例如 HTTP 单机环境使用
+`http://127.0.0.1`。旧主机若已有活动槽，先核对当前反向代理端口与部署状态，再迁移配置。
+
 ## 6. 自检
 
 ```bash
-systemctl start student-deployer.service   # 期望：无 ERR_* 且 readyz 200
+student-deployer status                   # 检查当前槽位及在途事务
+# 已存在有效、经独立审批的清单时再启动，过期清单会返回 3
+systemctl start student-deployer.service
 scripts/backup-db.sh && echo backup-ok      # 期望退出 0 且产物已上传远端
 student-deployer reconcile                  # 期望 journal converged
 ```

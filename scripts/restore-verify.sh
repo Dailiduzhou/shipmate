@@ -43,7 +43,6 @@ set -euo pipefail
 DB_NAME="${STUDENT_DB_NAME:-student_app}"
 PG_IMAGE="${STUDENT_PG_IMAGE:-postgres:16}"
 IDENTITY_FILE="${AGE_IDENTITY_FILE:-}"
-SECRETS_DIR="${SECRETS_DIR:-/etc/student-app/secrets}"
 BACKUP_PATH="${RESTORE_BACKUP_PATH:-}"
 DOWNLOAD_CMD="${RESTORE_DOWNLOAD_CMD:-}"
 APP_IMAGE="${RESTORE_APP_IMAGE:-}"
@@ -187,15 +186,16 @@ main() {
   # --- 隔离空白 PostgreSQL 16 ----------------------------------------------------
   docker network create "$NET_NAME" >/dev/null
   epw="$(gen_hex 32)"
+  printf 'POSTGRES_PASSWORD=%s\n' "$epw" > "${WORK_DIR}/pg.env"
   docker run -d --name "$PG_NAME" \
     --network "$NET_NAME" \
     --restart no \
     --tmpfs /var/lib/postgresql/data:rw,size=1024m \
-    -e POSTGRES_PASSWORD="$epw" \
+    --env-file "${WORK_DIR}/pg.env" \
     "$PG_IMAGE" >/dev/null
   log "一次性备份容器已启动：${PG_NAME}（tmpfs 数据、独立网络、无任何端口发布）"
 
-  if ! wait_until 60 docker exec "$PG_NAME" pg_isready -U postgres; then
+  if ! wait_until 60 docker exec "$PG_NAME" pg_isready -h 127.0.0.1 -U postgres; then
     err "空白 PostgreSQL 60 次轮询内未就绪"; exit 1
   fi
 
@@ -220,38 +220,12 @@ main() {
   docker cp "$WORK_DIR/restore.dump" "${PG_NAME}:/tmp/restore.dump"
   docker exec "$PG_NAME" createdb -U postgres "$DB_NAME" >/dev/null
 
-  # 三权分立账号是集群级对象，不在单库 dump 内；空白实例恢复必须先按宿主
-  # secrets 建角色，否则应用以 app_rw/app_migrator 连接会报 "role does not exist"。
-  # 口令可能含 $ ` \ 等字符：SQL 用占位符 + sed 单引号转义注入，避免 shell 二次展开。
-  if [[ -s $SECRETS_DIR/db_app_password && -s $SECRETS_DIR/db_migrator_password \
-        && -s $SECRETS_DIR/db_backup_password ]]; then
-    sql_escape() { printf '%s' "$1" | sed "s/'/''/g"; }
-    cat > "$WORK_DIR/roles.sql" <<'SQL'
-DO $do$ BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_rw') THEN
-    CREATE ROLE app_rw LOGIN PASSWORD '__RW_PW__';
-  ELSE ALTER ROLE app_rw LOGIN PASSWORD '__RW_PW__'; END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_migrator') THEN
-    CREATE ROLE app_migrator LOGIN PASSWORD '__MIG_PW__';
-  ELSE ALTER ROLE app_migrator LOGIN PASSWORD '__MIG_PW__'; END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_backup') THEN
-    CREATE ROLE app_backup LOGIN PASSWORD '__BAK_PW__';
-  ELSE ALTER ROLE app_backup LOGIN PASSWORD '__BAK_PW__'; END IF;
-END $do$;
-GRANT pg_read_all_data TO app_backup;
+  # 临时恢复库只需角色名。仅在读写 Smoke 前为 app_rw 创建一次性口令。
+  docker exec -i "$PG_NAME" psql -U postgres -d postgres -X -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
+CREATE ROLE app_rw NOLOGIN;
+CREATE ROLE app_migrator NOLOGIN;
+CREATE ROLE app_backup NOLOGIN;
 SQL
-    sed -i "s|__RW_PW__|$(sql_escape "$(cat "$SECRETS_DIR/db_app_password")")|g; \
-            s|__MIG_PW__|$(sql_escape "$(cat "$SECRETS_DIR/db_migrator_password")")|g; \
-            s|__BAK_PW__|$(sql_escape "$(cat "$SECRETS_DIR/db_backup_password")")|g" "$WORK_DIR/roles.sql"
-    if ! docker exec -i "$PG_NAME" psql -U postgres -d postgres -X -v ON_ERROR_STOP=1 \
-          < "$WORK_DIR/roles.sql" >/dev/null 2>&1; then
-      err "恢复实例创建三权账号失败"
-      exit 1
-    fi
-    log "三权账号已按 secrets 在恢复实例创建（app_rw / app_migrator / app_backup）"
-  else
-    err "跳过三权账号创建：secrets 不完整，应用 Smoke 可能因 role 缺失失败"
-  fi
   t0="$(date +%s)"
   if ! docker exec "$PG_NAME" pg_restore -U postgres \
         --dbname "$DB_NAME" --no-owner --no-acl --exit-on-error \
@@ -326,14 +300,11 @@ SQL
     chmod 0444 "$app_cfg"
     log "应用配置 db.host 已指向一次性恢复实例：${PG_NAME}"
     app_pw="$(gen_hex 16)"
-    docker exec "$PG_NAME" psql -U postgres -d "$DB_NAME" -c \
-      "ALTER ROLE app_rw LOGIN PASSWORD '${app_pw}'" >/dev/null \
-      || docker exec "$PG_NAME" psql -U postgres -d "$DB_NAME" -c \
-        "CREATE ROLE app_rw LOGIN PASSWORD '${app_pw}'" >/dev/null
-    docker exec -i "$PG_NAME" psql -v ON_ERROR_STOP=1 -U postgres -d "$DB_NAME" >/dev/null <<SQL
+    docker exec -i "$PG_NAME" psql -X -v ON_ERROR_STOP=1 -U postgres -d "$DB_NAME" >/dev/null <<SQL
+ALTER ROLE app_rw LOGIN PASSWORD '${app_pw}';
+REVOKE CREATE ON SCHEMA public FROM PUBLIC, app_rw;
 GRANT USAGE ON SCHEMA public TO app_rw;
-GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO app_rw;
-GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO app_rw;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.tasks, public.smoke_probes TO app_rw;
 SQL
     printf '%s' "$app_pw" > "$WORK_DIR/db_app_password"
     chown 10001:10001 "$WORK_DIR/db_app_password"

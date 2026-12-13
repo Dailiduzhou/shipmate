@@ -369,6 +369,9 @@ func TestDEP01CandidateNotReadyAbortsBeforeSwitch(t *testing.T) {
 		t.Fatalf("target must be recycled and failed candidate torn down: %v", h.docker.downCalls)
 	}
 	final := h.reloadState(t)
+	if final.AppliedSchemaVersion != 2 {
+		t.Fatalf("traffic failure lost committed migration: %+v", final)
+	}
 	if !final.IsFailedRelease("prod-r18-1") {
 		t.Fatalf("failed release must be isolated: %+v", final)
 	}
@@ -421,6 +424,9 @@ func TestDEP02WindowFaultRollsBackWithinBudget(t *testing.T) {
 	if final.ActiveSlot != SlotBlue || final.ActiveGeneration != 17 {
 		t.Fatalf("rollback must keep N-1 active: %+v", final)
 	}
+	if final.AppliedSchemaVersion != 2 {
+		t.Fatalf("traffic failure lost committed migration: %+v", final)
+	}
 	if !final.IsFailedRelease("prod-r18-1") {
 		t.Fatal("rolled-back release must be isolated")
 	}
@@ -430,6 +436,12 @@ func TestDEP02WindowFaultRollsBackWithinBudget(t *testing.T) {
 	j := h.reloadJournal(t)
 	if j.InProgress || j.Phase != PhaseRollingBack {
 		t.Fatalf("journal must finalize rollback: %+v", j)
+	}
+	next := testManifest()
+	next.MigrationMode = releaseauth.MigrationNone
+	next.MigrationTargetVersion = 2
+	if failure := h.m.migrationGate(applyCtx(), final, j, next, true); failure != nil || h.docker.migrateCalls != 1 {
+		t.Fatalf("same-version none after rollback must skip DDL: %+v calls=%d", failure, h.docker.migrateCalls)
 	}
 }
 

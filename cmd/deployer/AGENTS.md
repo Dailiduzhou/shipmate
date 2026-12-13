@@ -36,7 +36,7 @@
 | --- | --- | --- |
 | `Validated` | 完成上述五项授权核验，锁定 `manifest_hash` 与目标非活跃槽位（`blue:18080` 或 `green:18081`） | 尚无容器/数据库变更，清理挂起 `journal` 重新轮询 |
 | `Prepared` | 校验磁盘/Inode 余量与非活跃槽位端口；占用者仅在 compose project 标签与目标槽位一致时允许回收，其他占用返回预检失败；再按精确 `@sha256:digest` 拉取候选镜像 | 清理未启动残留，安全重入 |
-| `Migrating` | `none` 模式校验无待跑迁移；`expand` 模式先执行发布前快速备份门禁（`backup-db.sh`），再以宿主固定模板 `compose.migrate.yaml` 执行 `docker compose run --rm migrator`（挂载 `db_migrator_password`），迁移返回 `0` 后立即探测线上活跃旧槽位（`N-1`）`/readyz` 与业务读写正常 | 销毁残留一次性 `migrator` 容器；查迁移结果与旧槽位健康：迁移已幂等成功且旧槽位健康则清理候选待下轮幂等推进；若迁移返回 `41–44` 错误则将该 `release_id` 记入 `failed_release_ids` 并触发独立告警 |
+| `Migrating` | `none` 模式校验无待跑迁移；`expand` 模式先执行发布前快速备份门禁（`backup-db.sh`），再以宿主固定模板 `compose.migrate.yaml` 执行 `docker compose run --rm migrator`（挂载 `db_migrator_password`），迁移返回 `0` 后先持久化 WAL 完成标志并单调推进 `applied_schema_version`，再探测线上活跃旧槽位（`N-1`）`/readyz` 与业务读写正常 | 从完成标志恢复已提交的数据库版本，流量回退保留该版本。销毁残留一次性 `migrator` 容器；查迁移结果与旧槽位健康：迁移已幂等成功且旧槽位健康则清理候选待下轮幂等推进；若迁移返回 `41–44` 错误则将该 `release_id` 记入 `failed_release_ids` 并触发独立告警 |
 | `CandidateReady` | 先回收目标槽位旧 compose project，再按固定模板 `compose.slot.yaml` 拉起候选；轮询通过 Docker healthy、宿主本地 `/readyz`、`/version`（核对 `source_sha`）与 `POST /internal/smoke`；切流前失败会清除已被消费的 previous 记账 | 核实 Caddy 当前路由仍指向旧槽位后，`docker compose down` 销毁非活跃候选槽位并隔离失败版本 |
 | `Switching` | 备份 `Caddyfile.prev` → 读取 `/etc/student-app/profile.conf`（`tls_mode=http|internal|auto`、`cors_mode=open|allowlist`、`auto` 档必需 `external_url`、`allowlist` 档必需 `cors_origins`；未知键/重复键即拒绝）渲染新 `Caddyfile`（强制含 `@internal path /internal /internal/*` → `respond @internal 403`）→ `caddy validate` → 原子替换 → `caddy reload` | 探测真实外部入口 `/version`：已指向新槽位且健康则推进至 `Switched`；否则恢复 `Caddyfile.prev` 重载并转入 `RollingBack` |
 | `Switched` | **60–120s 观察窗口**：每 5s 经真实外部入口校验 `/readyz`、公开业务读写与 `/internal/smoke` 返回 `403` | 立即探测外部入口：健康则补完剩余观察窗口并提交；若判定为候选版本故障立即转入 `RollingBack`（若判定共享 PostgreSQL 整体断连，报 `ERR_DEPENDENCY_DB_DOWN` 告警，不盲目切流） |
@@ -66,7 +66,8 @@
 | `STUDENT_DEPLOYER_CADDYFILE` / `_TEMPLATE_DIR` | Caddyfile（`.prev/.next` 同目录派生）与宿主模板目录 |
 | `STUDENT_DEPLOYER_BACKUP_SCRIPT` | 发布前快速备份脚本（默认 `/opt/student-app/scripts/backup-db.sh`，SHA256 必须已被 `host-policy.ops_scripts_sha256["scripts/backup-db.sh"]` 固化，缺失即装配失败） |
 | `STUDENT_DEPLOYER_CADDY_BIN` / `_DOCKER_BIN` | `caddy` / `docker` 二进制 |
-| `STUDENT_DEPLOYER_GITHUB_TOKEN` / `_GITHUB_API` | 只读 token 与 API BaseURL |
+| `STUDENT_DEPLOYER_GITHUB_TOKEN_FILE` | GitHub 令牌文件绝对路径，只允许属主访问。文件缺失、空值、非普通文件或多条令牌使装配失败，退出 1 |
+| `STUDENT_DEPLOYER_GITHUB_TOKEN` / `_GITHUB_API` | 内联 token 与 API BaseURL。内联 token 与文件方式互斥 |
 | `STUDENT_DEPLOYER_OBSERVE_WINDOW_SECONDS` / `_LOG_LEVEL` | 观察窗口覆盖与日志级别 |
 
 ---

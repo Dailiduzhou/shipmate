@@ -74,7 +74,7 @@ cleanup() { # EXIT 收口：非零退出必达一次独立告警（含 errexit �
   local rc=$?
   set +e
   [[ -n ${PGPASS_PATH:-} ]] && rm -f "${PGPASS_PATH}"
-  docker rm -f "${CLIENT_NAME}" >/dev/null 2>&1
+  docker rm -fv "${CLIENT_NAME}" >/dev/null 2>&1
   if [[ $rc -eq 0 ]]; then
     [[ -n ${STAGING_DIR:-} ]] && rm -rf "${STAGING_DIR}"
   else
@@ -361,7 +361,7 @@ JSON
   sm_remote_prune "$BACKUP_REMOTE" "student-app-" "$RETENTION_DAYS" \
     || sm_warn "异地保留清理未完成（下轮备份将重试）"
 
-  docker rm -f "$CLIENT_NAME" >/dev/null 2>&1 || true
+  docker rm -fv "$CLIENT_NAME" >/dev/null 2>&1 || true
   rm -rf "$STAGING_DIR" "$PGPASS_PATH"
   PGPASS_PATH=
   STAGING_DIR=

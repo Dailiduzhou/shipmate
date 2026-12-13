@@ -23,7 +23,7 @@
   4. **目录与三权分立数据库初始化**：
      - 创建 `/opt/student-app/templates`、`/opt/student-app/scripts`、`/etc/student-app/{config,profile.conf,host-policy.json,backup.env}`、`/var/lib/{student-deployer,student-backup}`；`profile.conf` 落 `tls_mode=http` + `cors_mode=open` 与空的 `external_url`/`cors_origins`，`host-policy.json` 落零值脚手架（`"0"` ID 与空清单），在管理员固化前 Deployer 一律 Fail-Closed；
      - 创建 `/etc/student-app/secrets`（固定 `0700 root:root`），生成密码学随机密码并落盘：`db_app_password`（`0400 10001:10001`）、`db_migrator_password`（`0400 10001:10001`）、`db_backup_password`（`0400 root:root`）；
-     - 创建无公网端口映射的内部网络 `student-app-db` 与 PostgreSQL 16 容器，幂等初始化三类账号：`app_rw`（仅业务表 `SELECT, INSERT, UPDATE, DELETE`，显式 `REVOKE CREATE ON SCHEMA public`）、`app_migrator`（目标 Schema DDL 与 `schema_migrations` 权限）、`app_backup`（`pg_read_all_data` 只读备份权限）；
+     - 创建无公网端口映射的内部网络 `student-app-db` 与 PostgreSQL 16 容器，幂等初始化三类账号：`app_rw`（仅业务表 `SELECT, INSERT, UPDATE, DELETE`，显式 `REVOKE CREATE ON SCHEMA public`，每次自举清理迁移账本权限和旧的默认授权，业务表按迁移逐表授权）、`app_migrator`（目标 Schema DDL 与 `schema_migrations` 权限）、`app_backup`（`pg_read_all_data` 只读备份权限）；
   4.1 **Agent 运行时输入**（自托管部署位，不新增数据库与角色）：创建 `/var/lib/student-agent-runtime`（`0700 10001:10001`）与 `/etc/student-app/agent-runtime/`；生成运行时 API Key `agent_runtime_api_key`（`0400 10001:10001`，notifier 的 `agent_engine.auth_token` 取同一文件）；模型 API Key `agent_model_api_key` 只建空占位（`0400 10001:10001`），由管理员填入；向 buildexecd `-sessions` 文件 `bx-sessions.json` 预置 `20` 条密码学随机会话令牌（`0400 10001:10001`，已存在即保持，绝不轮换）；首次安装 `agent-runtime.env`，之后由管理员维护。Broker 接入文件 `broker-ca.pem`、`broker-client-cert.pem`、`broker-client-key.pem`、`broker-admin-token`（`0400 10001:10001`）由管理员预置在同一目录。
   5. **守护与防火墙核验**：注册启用 `student-deployer.timer`（30–60s）、`student-backup.timer`（每日定时）与 `student-alerts.timer`（30s，调用 `notifier drain-deployer`）；安装并启用 `student-agent-runtime.service`（以 `SHIPMATE_AGENT_IMAGE` 指定的镜像运行 Agent 运行时；镜像引用未就绪时只安装不启用；启用后须确认服务保持运行，观察期间没有发生自动重启，否则自举以失败退出）；预置管理员提供的 `/etc/student-app/deployer.env`（私有仓读取令牌）、`notifier.json` 与可选 `notifier.env`（通过 systemd 注入通道配置）；核查 `ufw`/`iptables` 及 `DOCKER-USER` 链，确保外部仅暴露 `80`、`443` 与受限管理 `SSH`，数据库与 `:18080/:18081` 严禁公网可达。
 
@@ -39,7 +39,7 @@
 
 ### 4. `scripts/backup-db.sh` & `scripts/restore-verify.sh`（加密备份与空白恢复计时）
 - **`backup-db.sh`**：使用 `app_backup` 只读账号运行 `pg_dump --format=custom --no-owner --no-acl`，流式经 `age` 公钥加密生成 `.dump.age`，校验非空后上传至异地对象存储（保留 7–14 天），并在本地 `/var/lib/student-deployer/last-backup.json` 原子更新备份成功时间戳与 SHA256（供 Deployer 发布前 `expand` 门禁核验）；失败立即调用 `cmd/notifier` 发送独立告警。
-- **`restore-verify.sh`**：在隔离空白测试实例拉取最新 `.dump.age`，用受控恢复私钥解密导入全新 PostgreSQL 16 实例，自动校验 `schema_migrations` 最高版本、表行数完整性并拉起只读应用容器跑通读写 Smoke，输出实测 `RPO` 与 `RTO` 计时 JSON（验收红线：**RPO ≤ 24h，RTO ≤ 60min**）。
+- **`restore-verify.sh`**：在隔离空白测试实例拉取最新 `.dump.age`，用受控恢复私钥解密导入全新 PostgreSQL 16 实例，恢复库只创建同名无登录角色，Smoke 使用独立临时口令和业务表授权。自动校验 `schema_migrations` 最高版本、表行数完整性并拉起只读应用容器跑通读写 Smoke，输出实测 `RPO` 与 `RTO` 计时 JSON（验收红线：**RPO ≤ 24h，RTO ≤ 60min**）。
 - **`lib/common.sh`**：`backup-db.sh` 与主机侧脚本共用的 `sm_*` 助手（UTC 日志、`sm_fatal` 非零退出、原子写、SQL 字面量/JSON 转义、对象存储 rclone 后端、`age` 加解密流、`sm_send_alert` 告警出口），仅被 `.` 引入，不单独执行。
 
 ---

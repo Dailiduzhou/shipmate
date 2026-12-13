@@ -129,6 +129,7 @@ shipmate/                                  # 工作区根（对应控制面主�
 
 - `mcp.repo.read` 的 `paths` 与 `workspace_diff` 互斥。工作区只含 Go 源码、`go.mod`、`go.sum`、`Dockerfile`、`.dockerignore` 和正向迁移，最多 128 个普通文件，每个 ≤ 128 KiB，合计 ≤ 1 MiB。补丁预演与提交复用 Git 树校验。
 - Agent 每轮以候选文件创建新沙箱并冻结，按 `student-app` 预设构建。提交后推进 `expected_head_sha`，检查点保留任务标题、会话到期时间和预算。等待 CI 时续签原会话，只接受匹配当前提交的结果。
+- Deployer 在扩展迁移成功后先记录 WAL 完成标志，再持久化 `applied_schema_version`。启动时重放完成标志，候选失败或回退流量均保留已提交的数据库版本。
 
 ## 三、分阶段实施路线与十道硬性门禁
 

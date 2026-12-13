@@ -17,7 +17,7 @@ services:
       - dbdata:/var/lib/postgresql/data
       - ./docker/db-init:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d student_app"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d student_app"]
       interval: 2s
       timeout: 3s
       retries: 30
@@ -124,6 +124,5 @@ volumes:
 
 networks:
   appdb:
-    name: student-app-db
-    # 与生产宿主同名外部网络等价（本地由 compose 自建；生产由 bootstrap 预建外部网络）。
+    # 由 Compose 按项目隔离，避免本地 trust 数据库接入生产网络。
     driver: bridge

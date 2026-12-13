@@ -90,6 +90,9 @@ func TestReconcileMigratingBranches(t *testing.T) {
 		if rj := h.reloadJournal(t); rj.InProgress {
 			t.Fatal("journal must be finalized")
 		}
+		if got := h.reloadState(t).AppliedSchemaVersion; got != j.MigrationTargetVersion {
+			t.Fatalf("migration WAL not replayed: version=%d", got)
+		}
 		if h.docker.leftoverCalls == 0 {
 			t.Fatal("migrator leftovers must be destroyed")
 		}

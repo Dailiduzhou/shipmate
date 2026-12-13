@@ -19,7 +19,13 @@ func (m *Machine) Reconcile(ctx context.Context, st *State) (*Result, error) {
 	if err != nil {
 		return &Result{Code: releaseauth.ErrCodeStateDamaged, Message: err.Error()}, nil
 	}
-	if j == nil || !j.InProgress {
+	if j == nil {
+		return nil, nil
+	}
+	if err := m.recordMigration(st, j); err != nil {
+		return &Result{Code: releaseauth.ErrCodeStateDamaged, Message: "recover migrated schema version: " + err.Error()}, nil
+	}
+	if !j.InProgress {
 		return nil, nil
 	}
 	_ = m.Events.Emit(m.now(), j.ReleaseID, StepReconcileState, EventStatusInfo, 0, "",

@@ -67,14 +67,14 @@ docker run -d --name "$PG" --network "$NET" \
 wait_pg() {
   local i
   for i in $(seq 1 60); do
-    if docker exec "$PG" pg_isready -U postgres -d student_app >/dev/null 2>&1; then return 0; fi
+    if docker exec "$PG" pg_isready -h 127.0.0.1 -U postgres -d student_app >/dev/null 2>&1; then return 0; fi
     sleep 1
   done
   return 1
 }
 wait_pg || die "PostgreSQL 未在 60s 内就绪"
-docker exec "$PG" psql -U postgres -d student_app -v ON_ERROR_STOP=1 \
-  -c "CREATE ROLE app_rw NOLOGIN; CREATE ROLE app_backup NOLOGIN;" >/dev/null
+docker exec -i "$PG" psql -U postgres -d student_app -v ON_ERROR_STOP=1 \
+  < docker/db-init/10-roles.sql >/dev/null
 
 # 临时配置与秘密（仅本作业使用；trust 认证下值不重要，但仍不入 argv/日志）。
 mkdir -p "$WORK/config" "$WORK/secrets"
@@ -84,8 +84,8 @@ db:
   port: 5432
   name: student_app
   sslmode: disable
-  serve_user: postgres
-  migrate_user: postgres
+  serve_user: app_rw
+  migrate_user: app_migrator
 YAML
 printf 'compat-placeholder\n' > "$WORK/secrets/db_app_password"
 printf 'compat-placeholder\n' > "$WORK/secrets/db_migrator_password"
@@ -98,7 +98,7 @@ run_migrate() { # run_migrate <image> <target> <tree>
     --user 10001:10001 --read-only --tmpfs /tmp:noexec,nosuid,nodev \
     --cap-drop ALL --security-opt no-new-privileges --init \
     --mount "type=bind,src=$WORK/config/app.yaml,dst=/run/config/app.yaml,ro" \
-    --mount "type=bind,src=$WORK/secrets,dst=/run/secrets,ro" \
+    --mount "type=bind,src=$WORK/secrets/db_migrator_password,dst=/run/secrets/db_migrator_password,ro" \
     -e APP_CONFIG_FILE=/run/config/app.yaml \
     -e DB_PASSWORD_FILE=/run/secrets/db_migrator_password \
     "$image" /app/app migrate \
@@ -116,7 +116,7 @@ serve() { # serve <name> <image> <port>
     --stop-timeout 30 \
     -p "127.0.0.1:${port}:8080" \
     --mount "type=bind,src=$WORK/config/app.yaml,dst=/run/config/app.yaml,ro" \
-    --mount "type=bind,src=$WORK/secrets,dst=/run/secrets,ro" \
+    --mount "type=bind,src=$WORK/secrets/db_app_password,dst=/run/secrets/db_app_password,ro" \
     -e APP_CONFIG_FILE=/run/config/app.yaml \
     -e DB_PASSWORD_FILE=/run/secrets/db_app_password \
     "$image" /app/app serve >/dev/null
@@ -148,6 +148,9 @@ smoke "$PORT_N1"
 
 log "在线执行 N 的 expand 迁移（旧版本必须继续可读写）"
 run_migrate compat-n:local "$HEAD_TARGET" "$HEAD_TREE"
+privileged=$(docker exec "$PG" psql -U app_rw -d student_app -XAt -v ON_ERROR_STOP=1 \
+  -c "SELECT has_schema_privilege('public','CREATE') OR has_table_privilege('public.schema_migrations','INSERT,UPDATE,DELETE,TRUNCATE');")
+[[ "$privileged" == f ]] || die "app_rw 持有建表或迁移账本写权限"
 smoke "$PORT_N1"
 
 log "并行拉起 N 容器，验证双版本并发读写与跨版本可见性"

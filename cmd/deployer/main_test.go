@@ -182,3 +182,37 @@ func captureStdout(t *testing.T, fn func() int) string {
 	}
 	return string(raw)
 }
+
+func TestGitHubTokenFile(t *testing.T) {
+	t.Setenv("STUDENT_DEPLOYER_GITHUB_TOKEN", "")
+	path := filepath.Join(t.TempDir(), "credential")
+	t.Setenv("STUDENT_DEPLOYER_GITHUB_TOKEN_FILE", path)
+	reject := func() {
+		t.Helper()
+		if got, err := githubToken(); err == nil || got != "" || strings.Contains(err.Error(), "test-credential") {
+			t.Fatal("invalid file or conflicting credentials must fail without revealing token")
+		}
+	}
+	reject()
+	for _, data := range []string{"\n", "test-credential\nextra"} {
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		reject()
+	}
+	if err := os.WriteFile(path, []byte("test-credential\n"), 0400); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := githubToken(); err != nil || got != "test-credential" {
+		t.Fatal("failed to read private credential")
+	}
+	t.Setenv("STUDENT_DEPLOYER_GITHUB_TOKEN", "other")
+	reject()
+	t.Setenv("STUDENT_DEPLOYER_GITHUB_TOKEN", "")
+	if err := os.Chmod(path, 0644); err != nil {
+		t.Fatal(err)
+	}
+	reject()
+	t.Setenv("STUDENT_DEPLOYER_GITHUB_TOKEN_FILE", "")
+	reject()
+}

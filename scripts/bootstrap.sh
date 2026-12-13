@@ -628,7 +628,8 @@ EOF
         printf 'STUDENT_DEPLOYER_HOST_POLICY=%s/host-policy.json\n' "$ETC_DIR"
         printf 'STUDENT_DEPLOYER_PROFILE_CONF=%s/profile.conf\n' "$ETC_DIR"
         printf 'STUDENT_DEPLOYER_CONFIG_DIR=%s/config\n' "$ETC_DIR"
-        printf 'STUDENT_DEPLOYER_CADDYFILE=%s/config/Caddyfile\n' "$ETC_DIR"
+        # 与发行版 caddy.service 启动路径一致，重启时保留最近一次切流。
+        printf 'STUDENT_DEPLOYER_CADDYFILE=/etc/caddy/Caddyfile\n'
         printf 'STUDENT_DEPLOYER_TEMPLATE_DIR=%s/templates\n' "$OPT_DIR"
         printf 'STUDENT_DEPLOYER_CADDY_BIN=/usr/bin/caddy\n'
         printf 'STUDENT_DEPLOYER_DOCKER_BIN=/usr/bin/docker\n'
@@ -992,7 +993,7 @@ step_database() {
   bak_sq=$(sm_sql_literal "$bak_pw")
   admin_sq=$(sm_sql_literal "$admin_pw")
 
-  # 口令收敛幂等：secrets 四口令 sha256 指纹一致即视为已收敛，跳过 ALTER（避免重复变更）
+  # 口令指纹只控制 ALTER ROLE，授权在每次自举时独立收敛。
   local fp_file="$ETC_DIR/config/.pg-roles-fingerprint" fp_new
   fp_new=$(printf '%s' "${rw_pw}${mig_pw}${bak_pw}${admin_pw}" | sha256sum | awk '{print $1}')
   if [[ -s $fp_file ]] && [[ $(cat "$fp_file") == "$fp_new" ]]; then
@@ -1017,30 +1018,33 @@ ALTER ROLE postgres     WITH LOGIN PASSWORD $admin_sq;
 ALTER ROLE app_rw       WITH LOGIN PASSWORD $rw_sq;
 ALTER ROLE app_migrator WITH LOGIN PASSWORD $mig_sq;
 ALTER ROLE app_backup   WITH LOGIN PASSWORD $bak_sq;
-
--- app_migrator：目标 schema DDL 与 schema_migrations 维护权（PG15+ 默认收回 public.CREATE）
-GRANT USAGE, CREATE ON SCHEMA public TO app_migrator;
-
--- app_rw：仅业务表 DML；显式剥离 schema 级 CREATE（DATA02 权限基线）；序列 USAGE 供 IDENTITY 写入
-GRANT USAGE ON SCHEMA public TO app_rw, app_backup;
-REVOKE CREATE ON SCHEMA public FROM PUBLIC, app_rw;
-GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO app_rw;
-GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO app_rw;
-ALTER DEFAULT PRIVILEGES FOR ROLE app_migrator IN SCHEMA public
-  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO app_rw;
-ALTER DEFAULT PRIVILEGES FOR ROLE app_migrator IN SCHEMA public
-  GRANT USAGE ON SEQUENCES TO app_rw;
-ALTER DEFAULT PRIVILEGES FOR ROLE app_migrator IN SCHEMA public
-  GRANT SELECT ON TABLES TO app_backup;
-
--- app_backup：一致性只读备份基线
-GRANT pg_read_all_data TO app_backup;
 SQL
     printf '%s\n' "$fp_new" > "$fp_file.tmp.$$"
     chmod 0600 "$fp_file.tmp.$$"
     mv -f "$fp_file.tmp.$$" "$fp_file"
     mark_change "三权分立账号已收敛（app_rw / app_migrator / app_backup）"
   fi
+  docker exec -i "$DB_CONTAINER" psql -U postgres -d "$DB_NAME" -X -v ON_ERROR_STOP=1 >/dev/null <<'SQL' \
+    || sm_fatal 1 "数据库角色授权失败"
+BEGIN;
+-- app_migrator：目标 schema DDL 与 schema_migrations 维护权（PG15+ 默认收回 public.CREATE）
+GRANT USAGE, CREATE ON SCHEMA public TO app_migrator;
+
+-- 业务表由对应迁移逐表授权。清除旧版自举给迁移账本和新表的授权。
+GRANT USAGE ON SCHEMA public TO app_rw, app_backup;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC, app_rw;
+ALTER DEFAULT PRIVILEGES FOR ROLE app_migrator IN SCHEMA public
+  REVOKE SELECT, INSERT, UPDATE, DELETE ON TABLES FROM app_rw;
+ALTER DEFAULT PRIVILEGES FOR ROLE app_migrator IN SCHEMA public
+  REVOKE USAGE ON SEQUENCES FROM app_rw;
+DO $privileges$ BEGIN
+  IF to_regclass('public.schema_migrations') IS NOT NULL THEN
+    REVOKE ALL ON TABLE public.schema_migrations FROM app_rw;
+  END IF;
+END $privileges$;
+GRANT pg_read_all_data TO app_backup;
+COMMIT;
+SQL
 }
 
 docker_ps_exists() {
@@ -1401,6 +1405,22 @@ main() {
     sm_info "bootstrap 正式执行 @ $(sm_iso_now)"
   fi
 
+  # 定时备份与发布门禁共用这份脚本。升级前先检查已有宿主策略，避免覆盖获批版本。
+  if [[ -f $ETC_DIR/host-policy.json && -f $SELF_DIR/backup-db.sh ]]; then
+    python3 - "$ETC_DIR/host-policy.json" "$SELF_DIR/backup-db.sh" <<'PY' || sm_fatal 1 "备份脚本预检失败，未变更宿主"
+import hashlib
+import json
+import pathlib
+import sys
+
+policy, script = map(pathlib.Path, sys.argv[1:])
+pins = json.loads(policy.read_text(encoding="utf-8"))["ops_scripts_sha256"]
+if "scripts/backup-db.sh" in pins:
+    digest = hashlib.sha256(script.read_bytes()).hexdigest()
+    if pins["scripts/backup-db.sh"] != digest:
+        sys.exit(f"backup-db.sh SHA256 {digest} 与 host-policy.json 不符，请使用获批的脚本版本")
+PY
+  fi
   step_preflight_net
   step_preflight
   step_network

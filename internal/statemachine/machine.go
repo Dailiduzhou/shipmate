@@ -429,6 +429,15 @@ func (m *Machine) deployTransaction(ctx context.Context, st *State, res *release
 	return m.switchAndObserve(ctx, st, j, manifest)
 }
 
+// 扩展迁移独立于流量提交。先持久化完成标记，再更新版本，崩溃后可从 WAL 重放。
+func (m *Machine) recordMigration(st *State, j *Journal) error {
+	if !j.MigrationCompleted || j.MigrationMode != releaseauth.MigrationExpand || j.MigrationTargetVersion <= st.AppliedSchemaVersion {
+		return nil
+	}
+	st.AppliedSchemaVersion = j.MigrationTargetVersion
+	return st.Save(m.Paths.StateFile, m.now())
+}
+
 // migrationGate 执行 §三 Migrating 行（备份门禁 → 一次性迁移 → 旧槽位复验）。
 func (m *Machine) migrationGate(ctx context.Context, st *State, j *Journal, manifest *releaseauth.Manifest, hadActive bool) *Result {
 	if !manifest.IsExpand() {
@@ -504,6 +513,9 @@ func (m *Machine) migrationGate(ctx context.Context, st *State, j *Journal, mani
 	j.MigrationExitCode = 0
 	if err := j.Save(m.Paths.JournalFile, m.now()); err != nil {
 		return &Result{Code: releaseauth.ErrCodeStateDamaged, Message: "journal save after migration: " + err.Error()}
+	}
+	if err := m.recordMigration(st, j); err != nil {
+		return &Result{Code: releaseauth.ErrCodeStateDamaged, Message: "save migrated schema version: " + err.Error()}
 	}
 	_ = m.Events.Emit(m.now(), manifest.ReleaseID, StepRunExpandMigration, EventStatusSuccess, mDur, "",
 		fmt.Sprintf("expand migrations applied idempotently (target=%d)", manifest.MigrationTargetVersion))
@@ -781,7 +793,8 @@ func (m *Machine) commitTransaction(ctx context.Context, st *State, j *Journal) 
 		st.ActiveSourceSHA = j.TargetSourceSHA
 		st.ActiveGeneration = j.Generation
 		st.LastSuccessfulGeneration = j.Generation
-		st.AppliedSchemaVersion = j.MigrationTargetVersion
+		// 兼容旧版 Switched 日志，提交时不允许将已应用版本倒退。
+		st.AppliedSchemaVersion = max(st.AppliedSchemaVersion, j.MigrationTargetVersion)
 		st.ManualRequired = false // --force 成功部署即解除冻结
 		st.ManualRequiredReason = ""
 		if err := st.Save(m.Paths.StateFile, m.now()); err != nil {

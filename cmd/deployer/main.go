@@ -14,9 +14,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -47,6 +49,7 @@ environment overrides (生产默认路径见 --help / statemachine.DefaultPaths)
   STUDENT_DEPLOYER_CADDY_BIN     caddy 二进制（默认 caddy）
   STUDENT_DEPLOYER_DOCKER_BIN    docker 二进制（默认 docker）
   STUDENT_DEPLOYER_GITHUB_TOKEN  GitHub 只读令牌（公共仓可省略）
+  STUDENT_DEPLOYER_GITHUB_TOKEN_FILE  只读令牌文件绝对路径（与 TOKEN 互斥）
   STUDENT_DEPLOYER_GITHUB_API    GitHub API BaseURL（默认 https://api.github.com）
   STUDENT_DEPLOYER_OBSERVE_WINDOW_SECONDS  观察窗口覆盖（默认 90）
   STUDENT_DEPLOYER_LOG_LEVEL     日志级别 debug|info|warn|error（默认 info）
@@ -132,6 +135,42 @@ func run(args []string) int {
 	return res.ExitCode()
 }
 
+// 文件方式只把路径传给子进程，令牌内容仅交给 GitHub 客户端。
+func githubToken() (string, error) {
+	token := os.Getenv("STUDENT_DEPLOYER_GITHUB_TOKEN")
+	path, configured := os.LookupEnv("STUDENT_DEPLOYER_GITHUB_TOKEN_FILE")
+	if !configured {
+		return token, nil
+	}
+	if token != "" {
+		return "", errors.New("set only one of STUDENT_DEPLOYER_GITHUB_TOKEN and STUDENT_DEPLOYER_GITHUB_TOKEN_FILE")
+	}
+	if !filepath.IsAbs(path) {
+		return "", errors.New("STUDENT_DEPLOYER_GITHUB_TOKEN_FILE requires an absolute path")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("open GitHub token file: %w", err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+		return "", errors.New("GitHub token file must be a private regular file")
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return "", fmt.Errorf("read GitHub token file: %w", err)
+	}
+	token = strings.TrimSpace(string(data))
+	if token == "" || strings.ContainsAny(token, " \r\n\t") {
+		return "", errors.New("GitHub token file must contain one non-empty token")
+	}
+	return token, nil
+}
+
 // wire 装配生产依赖：host-policy、GitHub 客户端、清单源、核验器、
 // Caddy 管理器、探针、备份门禁、告警外发队列与事件日志。
 func wire(log *slog.Logger) (*statemachine.Machine, error) {
@@ -205,7 +244,11 @@ func wire(log *slog.Logger) (*statemachine.Machine, error) {
 		return nil, fmt.Errorf("load profile %s: %w", paths.ProfileConfFile, err)
 	}
 
-	gh := releaseauth.NewGHClientWithBaseURL(os.Getenv("STUDENT_DEPLOYER_GITHUB_TOKEN"), os.Getenv("STUDENT_DEPLOYER_GITHUB_API"))
+	token, err := githubToken()
+	if err != nil {
+		return nil, err
+	}
+	gh := releaseauth.NewGHClientWithBaseURL(token, os.Getenv("STUDENT_DEPLOYER_GITHUB_API"))
 	source := releaseauth.NewGitHubAssetSource(gh, policy.OpsRepoID)
 	verifier := releaseauth.NewVerifier(policy, gh, paths.ConfigDir, nil)
 
