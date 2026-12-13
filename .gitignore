@@ -1,6 +1,7 @@
 # 同舟（Shipmate）工作区忽略规则
 
 # ---- 构建产物 ----
+/buildexecd
 bin/
 dist/
 build/
@@ -60,6 +61,9 @@ docker-compose.override.yml
 docker-compose.override.yaml
 compose.override.yml
 compose.override.yaml
+
+# ---- 本地规划草稿（不入库） ----
+/docs/pivot-plan.md
 
 # ---- 编辑器与操作系统 ----
 .DS_Store

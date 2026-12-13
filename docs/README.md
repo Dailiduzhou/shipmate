@@ -6,6 +6,7 @@
 | [`acceptance-report.md`](acceptance-report.md) | 验收结论与证据边界：用例矩阵、阶段六/七、KCI 后端补验 |
 | [`kci-runtime-contract.md`](kci-runtime-contract.md) | KCI 沙箱后端契约：反向通道、执行面映射、SEC07 适用性 |
 | [`host-provisioning.md`](host-provisioning.md) | 宿主搭建与运维红线 |
+| [`dual-backend-plan.md`](dual-backend-plan.md) | 执行方案：自托管与星源云托管双后端的切换点、组件改动、实施顺序与云托管启用条件 |
 
 验收过程记录、环境拓扑、门禁逐条结算等内部材料由交付方单独保存，不随仓库公开。
 
