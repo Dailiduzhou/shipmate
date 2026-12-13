@@ -317,6 +317,7 @@ class Config:
             network=_env("SHIPMATE_DB_NETWORK", "acc-student-app-db"),
             pg_container=_env("SHIPMATE_PG_CONTAINER", "acc-student-app-postgres"),
             pg_image=_env("SHIPMATE_PG_IMAGE", "postgres:16"),
+            tools_image=_env("SHIPMATE_PG_IMAGE", "postgres:16"),
             pg_super_password=_env("SHIPMATE_PG_SUPER_PASSWORD", self._gen_stage_password()),
             registry=_env("SHIPMATE_REGISTRY", "127.0.0.1:5000"),
             app_image_name=_env("SHIPMATE_APP_IMAGE_NAME", "127.0.0.1:5000/student-app"),

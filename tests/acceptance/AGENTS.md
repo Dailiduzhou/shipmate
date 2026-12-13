@@ -45,7 +45,9 @@ python3 tests/acceptance/run.py --suite sec --case SEC08     # 单用例
   `summary.json` 会写入 `release_mode`，fixture 的 PASS 不得当作 F01 真实审批闸门的证据。
 - **宿主策略只有一处生成点** `harness/hostpolicy.py`（严格键集 + 正数 id + 真实 `scripts/backup-db.sh` sha256）；
   `make stage` 写入的 stage 模板/配置/secret（`0444`）与 `backup.env`（含 `STATE_DIR`）只服务于单机姿态，
-  生产路径由 `scripts/bootstrap.sh` 安装。
+  生产路径由 `scripts/bootstrap.sh` 安装。独立 Caddy 初始和切流配置均使用回环 HTTP，
+  SEC09/SEC10 按用例动态分配本地端口。DEP05 或 DATA01 扩展后，fixture 的
+  `none` 发布必须选取与 `applied_schema_version` 对应的镜像和迁移树。
 - **harness 自有的替身只在离线闭环用例里出现，且各自文件头写明替的是什么**：
   - `harness/fake_buildexecd.py` 是 `cmd/buildexecd` 沙箱控制面的替身进程（按文档线契约应答：sessions 文件鉴权、按会话归属、`file` 路由、内容寻址快照；只模拟固定 `find` argv，其余命令一律 `502`）。它证明的是接线、契约与零凭据泄露，**不证明隔离**——隔离只由真实守护端在 `SEC05`/`SEC07`/`SEC08` 判定。
   - `harness/agent_standin.py` 是模型传输、构建执行器与 GitHub 侧 Broker 的脚本化替身（离线无 LLM / GitHub），不属于 `DEP08` 的判定对象。

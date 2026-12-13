@@ -269,5 +269,5 @@ class _fixture_handler(BaseHTTPRequestHandler):
 
 
 def make_release_fixture(ops_repo_id: int = 424242, workflow_id: int = 7,
-                         port: int = 17871) -> ReleaseFixture:
+                         port: int = 0) -> ReleaseFixture:
     return ReleaseFixture(ops_repo_id=ops_repo_id, workflow_id=workflow_id, port=port)

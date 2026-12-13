@@ -98,6 +98,12 @@ def run_case(ctx) -> None:
                rec.exit_code == reconcile_exit,
                f"{phase} 后 reconcile 退出 {reconcile_exit}",
                f"exit={rec.exit_code} out={rec.combined()[:300]}")
+        if phase == "Migrating":
+            version = release.manifest["migration_target_version"]
+            ctx.res.require("dep05.committed_schema_recovered",
+                            sc.state().get("applied_schema_version") == version,
+                            f"恢复已提交的迁移版本 {version}",
+                            repr(sc.state().get("applied_schema_version")))
         ctx.ok(f"dep05.{phase}.wal_converged",
                not sc.journal().get("in_progress"),
                "journal 无在途事务", str(sc.journal().get("phase")))

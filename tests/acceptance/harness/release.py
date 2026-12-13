@@ -317,6 +317,17 @@ class ReleaseFactory:
         if not entry:
             raise EnvNotProvisioned(
                 f"stage candidate registry lacks scenario '{scenario}'", "SHIPMATE_STAGE_DIR")
+        # DEP05 的扩展已在切流前提交。随后 none 仅能复用与账本同版的实际镜像和迁移树。
+        if entry["migration_mode"] == "none":
+            ledger = Path(self.cfg.deployer.state_dir) / "state.json"
+            if ledger.exists():
+                version = json.loads(ledger.read_text())["applied_schema_version"]
+                if version != entry["migration_target_version"]:
+                    expanded = registry["scenarios"]["expand-volume"]
+                    if version != expanded["migration_target_version"]:
+                        raise EnvNotProvisioned(f"no staged candidate for schema version {version}")
+                    return {**expanded, "migration_mode": "none",
+                            "config_revision": entry["config_revision"]}
         return entry
 
     def _real_candidate_for(self, scenario: str) -> dict:

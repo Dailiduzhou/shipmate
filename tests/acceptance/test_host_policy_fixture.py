@@ -212,11 +212,18 @@ class FixtureReleaseModeTest(unittest.TestCase):
         self.cfg.deployer.state_dir.mkdir(parents=True, exist_ok=True)
         (self.cfg.deployer.state_dir / "state.json").write_text(
             json.dumps({"schema_version": 1, "last_successful_generation": 3,
-                        "failed_release_ids": [], "manual_required": False,
+                        "applied_schema_version": 1, "failed_release_ids": [], "manual_required": False,
                         "updated_at": "2026-01-01T00:00:00Z"}), encoding="utf-8")
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def test_negative_release_fixtures_use_independent_ports(self):
+        from harness.release_fixture import make_release_fixture
+        left, right = make_release_fixture(), make_release_fixture()
+        self.addCleanup(left.stop)
+        self.addCleanup(right.stop)
+        self.assertNotEqual(left.start(), right.start())
 
     def _get(self, url):
         with urllib.request.urlopen(url, timeout=5) as resp:

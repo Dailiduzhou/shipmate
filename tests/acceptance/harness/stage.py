@@ -26,7 +26,7 @@ from . import canary, docker_cli as dc, hostpolicy, mclient
 from .config import Config
 from .evidence import EvidenceStore
 from .process import (BackgroundProc, ProcResult, read_json, run,
-                      wait_http, wait_tcp)
+                      wait_http, wait_tcp, wait_until)
 from .report import EnvNotProvisioned
 
 BINS = ("broker", "buildexecd", "deployer", "notifier")
@@ -325,7 +325,8 @@ class Stage:
         if dc.registry_reachable(self.cfg):
             return
         run_result = dc.start_local_registry(self.cfg)
-        if not dc.registry_reachable(self.cfg, timeout=20):
+        if not run_result.ok or not wait_until(
+                lambda: dc.registry_reachable(self.cfg, timeout=1), timeout=20):
             raise EnvNotProvisioned(
                 f"cannot bring up local registry ({self.cfg.docker.registry}): "
                 f"{run_result.stderr[:200]} — configure docker daemon insecure-registries "
@@ -380,8 +381,8 @@ class Stage:
             f"CREATE ROLE app_rw LOGIN PASSWORD '{pw['app_rw']}';",
             f"CREATE ROLE app_migrator LOGIN PASSWORD '{pw['app_migrator']}';",
             f"CREATE ROLE app_backup LOGIN PASSWORD '{pw['app_backup']}';",
-            f"CREATE DATABASE {cfg.docker.app_db} OWNER app_rw;",
-            f"CREATE DATABASE {cfg.docker.smoke_fail_db} OWNER app_rw;",
+            f"CREATE DATABASE {cfg.docker.app_db} OWNER postgres;",
+            f"CREATE DATABASE {cfg.docker.smoke_fail_db} OWNER postgres;",
             f"GRANT CONNECT ON DATABASE {cfg.docker.app_db} TO app_rw, app_migrator, app_backup;",
             f"GRANT CONNECT ON DATABASE {cfg.docker.smoke_fail_db} TO app_rw;",
             "REVOKE CREATE ON SCHEMA public FROM PUBLIC;",
@@ -404,14 +405,6 @@ class Stage:
             "GRANT USAGE, CREATE ON SCHEMA public TO app_migrator;",
             "GRANT USAGE ON SCHEMA public TO app_rw, app_backup;",
             "REVOKE CREATE ON SCHEMA public FROM PUBLIC, app_rw;",
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO app_rw;",
-            "GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO app_rw;",
-            "ALTER DEFAULT PRIVILEGES FOR ROLE app_migrator IN SCHEMA public "
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO app_rw;",
-            "ALTER DEFAULT PRIVILEGES FOR ROLE app_migrator IN SCHEMA public "
-            "GRANT USAGE ON SEQUENCES TO app_rw;",
-            "ALTER DEFAULT PRIVILEGES FOR ROLE app_migrator IN SCHEMA public "
-            "GRANT SELECT ON TABLES TO app_backup;",
             "GRANT pg_read_all_data TO app_backup;",
         ]
         for stmt in grants:
@@ -528,6 +521,8 @@ class Stage:
         subs = {"/etc/student-app": str(d.conf_dir)}
         if str(self.cfg.docker.network) != "student-app-db":
             subs["name: student-app-db"] = f"name: {self.cfg.docker.network}"
+        # Caddy 的站点地址只匹配 Host。显式指定 HTTP 和 bind 才能限制监听范围。
+        subs["{{.ListenAddr}} {"] = "http://{{.ListenAddr}} {\n\tbind 127.0.0.1"
         for name in ("compose.slot.yaml", "compose.migrate.yaml", "Caddyfile.tmpl"):
             text = (source / name).read_text(encoding="utf-8")
             for old, new in subs.items():
@@ -594,7 +589,7 @@ class Stage:
         if check.ok and check.stdout.strip().endswith("1"):
             return
         created = dc.psql_superuser(
-            self.cfg, f"CREATE DATABASE {db_name} OWNER app_rw;")
+            self.cfg, f"CREATE DATABASE {db_name} OWNER postgres;")
         if not created.ok:
             raise EnvNotProvisioned(
                 f"fixture database {db_name} creation failed: {created.stderr[:200]}")
@@ -1049,25 +1044,33 @@ class Stage:
         proc.kill()
         raise EnvNotProvisioned("buildexecd did not come up: " + log[-2000:])
 
-    def start_caddy(self) -> None:
-        """独立验收 Caddy 进程：admin 2099 / 站点 19080，绝不触碰宿主 :80/2019。"""
-        if "caddy" in self.daemons:
-            return
-        if self._tcp_listening("127.0.0.1", 2099):
-            # 已由前一次 stage/用例进程拉起的独立 Caddy 尚在运行。
-            return
-        caddyfile = Path(self.cfg.deployer.conf_dir) / "Caddyfile"
-        caddyfile.parent.mkdir(parents=True, exist_ok=True)
-        # 总是写独立空白配置：确保 admin 2099 / 站点 19080，绝不读取生产
-        # 写入的旧配置（其中可能含 admin localhost:2019 / :80）。
+    def blank_caddyfile(self) -> Path:
+        """初始化和故障重置使用同一份回环 HTTP 配置，不启用自动证书或占用 80。"""
+        d = self.cfg.deployer
+        conf = Path(d.conf_dir).resolve()
+        if not conf.is_relative_to(self.cfg.stage_dir.resolve()):
+            raise EnvNotProvisioned("Caddy fixture requires a stage-owned SHIPMATE_HOST_CONF_DIR")
+        conf.mkdir(parents=True, exist_ok=True)
+        caddyfile = conf / "Caddyfile"
         caddyfile.write_text(
             "{\n"
-            f"\tadmin {self.cfg.deployer.admin_addr}\n"
+            f"\tadmin {d.admin_addr}\n"
+            "\tauto_https off\n"
             "}\n"
-            f"{self.cfg.deployer.listen_addr} {{\n"
+            f"http://{d.listen_addr} {{\n"
+            "\tbind 127.0.0.1\n"
             "\trespond 503\n"
-            "}\n",
-            encoding="utf-8")
+            "}\n", encoding="utf-8")
+        return caddyfile
+
+    def start_caddy(self) -> None:
+        """独立验收 Caddy 只在配置的管理地址尚未启动时创建。"""
+        if "caddy" in self.daemons:
+            return
+        host, port = self.cfg.deployer.admin_addr.rsplit(":", 1)
+        if self._tcp_listening(host, int(port)):
+            return
+        caddyfile = self.blank_caddyfile()
         log = Path(self.cfg.stage_dir) / "logs" / "caddy.log"
         log.parent.mkdir(parents=True, exist_ok=True)
         proc = BackgroundProc(
@@ -1076,14 +1079,14 @@ class Stage:
         self.daemons["caddy"] = proc
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
-            if self._tcp_listening("127.0.0.1", 2099):
+            if self._tcp_listening(host, int(port)):
                 return
             if not proc.is_running():
                 break
             time.sleep(0.25)
         log_text = proc.log_text()
         proc.kill()
-        raise EnvNotProvisioned("acceptance caddy did not come up on 2099: " + log_text[-1500:])
+        raise EnvNotProvisioned("acceptance caddy did not start: " + log_text[-1500:])
 
     @staticmethod
     def _tcp_listening(host: str, port: int) -> bool:

@@ -56,7 +56,7 @@ def _leg_oom(ctx) -> None:
                         "OOMKilled=true（cgroup 限额生效）",
                         json.dumps((dc.inspect_json(name) or {}).get("State", {}))[:240])
     finally:
-        dc.remove_container(name)
+        dc.remove_container(name, anonymous_volumes=True)
 
 
 def _leg_backup_failure_alert(ctx) -> None:

@@ -161,8 +161,12 @@ def run_detached(cfg: Config, name: str, image: str,
     return docker_run(cfg, *args, timeout=120)
 
 
-def remove_container(name: str, force: bool = True, timeout: int = 90) -> ProcResult:
-    args = ["rm"] + (["-f"] if force else []) + [str(name)]
+def remove_container(name: str, force: bool = True, timeout: int = 90,
+                     *, anonymous_volumes: bool = False) -> ProcResult:
+    args = ["rm"] + (["-f"] if force else [])
+    if anonymous_volumes:
+        args.append("-v")
+    args.append(str(name))
     return run(["docker", *args], timeout=timeout)
 
 

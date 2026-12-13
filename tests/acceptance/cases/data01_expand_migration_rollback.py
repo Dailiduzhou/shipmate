@@ -76,6 +76,12 @@ def run_case(ctx) -> None:
                     "active 回退 N-1", sc.state().get("active_release_id"),
                     "expand 回退只切流量，绝不执行逆向删列 SQL")
 
+    target = expand.manifest["migration_target_version"]
+    ctx.res.require("data01.schema_ledger_preserved",
+                    sc.state().get("applied_schema_version") == target,
+                    f"回退流量保留已提交版本 {target}",
+                    repr(sc.state().get("applied_schema_version")))
+
     check = dc.psql_superuser(
         ctx.cfg,
         "SELECT count(*) FROM information_schema.columns "

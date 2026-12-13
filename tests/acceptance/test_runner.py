@@ -54,6 +54,32 @@ class SuiteRunnerTest(unittest.TestCase):
         with mock.patch.object(run, "discover", return_value=modules):
             return run.run_suite(suite, [], self.out)
 
+    def test_caddy_fixture_is_plain_http_and_loopback_only(self):
+        cfg = run.Config()
+        cfg.stage_dir = Path(self.tmp.name) / "stage"
+        cfg.deployer.conf_dir = cfg.stage_dir / "conf"
+        cfg.deployer.templates_dir = cfg.stage_dir / "templates"
+        stage = run.Stage(cfg, None)
+        route = stage.blank_caddyfile().read_text()
+        self.assertIn("auto_https off", route)
+        self.assertIn("http://" + cfg.deployer.listen_addr, route)
+        self.assertIn("bind 127.0.0.1", route)
+        stage._render_stage_templates()
+        live = (cfg.deployer.templates_dir / "Caddyfile.tmpl").read_text()
+        self.assertIn("http://{{.ListenAddr}} {\n\tbind 127.0.0.1", live)
+        cfg.deployer.conf_dir = Path(self.tmp.name) / "outside"
+        with self.assertRaises(EnvNotProvisioned):
+            stage.blank_caddyfile()
+        self.assertFalse(cfg.deployer.conf_dir.exists())
+
+    def test_registry_waits_for_http_readiness_after_container_start(self):
+        cfg = run.Config()
+        cfg.stage_dir = Path(self.tmp.name)
+        with mock.patch("harness.stage.dc.registry_reachable", side_effect=[False, False, True]), \
+             mock.patch("harness.stage.dc.start_local_registry", return_value=types.SimpleNamespace(ok=True)) as start:
+            run.Stage(cfg, None).ensure_registry()
+        start.assert_called_once_with(cfg)
+
     def test_all_pass_exits_zero_and_writes_evidence(self):
         code, summary = self._run([stub_module("SEC90")])
         self.assertEqual(code, 0)

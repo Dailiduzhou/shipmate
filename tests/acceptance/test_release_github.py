@@ -70,6 +70,30 @@ class ReleaseGithubTest(unittest.TestCase):
         ]}])
         self.assertEqual(_await_pr_run(ctx, succeeded, "acme/app", "branch", "probe", timeout_s=1), 3)
 
+    def test_none_fixture_tracks_committed_schema_across_traffic_rollback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            factory = factory_for(FakeGH([]))
+            cfg = factory.cfg
+            cfg.github.release_mode = "fixture"
+            cfg.stage_dir = cfg.deployer.state_dir = Path(tmp)
+            registry = cfg.stage_dir / "manifests" / "release-requests.json"
+            registry.parent.mkdir()
+            base = {"migration_mode": "none", "migration_target_version": 2,
+                    "image": "base", "migrations_sha256": "old", "config_revision": "fault"}
+            expanded = {"migration_mode": "expand", "migration_target_version": 3,
+                        "image": "next", "migrations_sha256": "new", "config_revision": "normal"}
+            registry.write_text(json.dumps({"scenarios": {
+                "fault-write": base, "expand-volume": expanded}}))
+            ledger = cfg.stage_dir / "state.json"
+            ledger.write_text('{"applied_schema_version": 2}')
+            self.assertEqual(factory._prod_for("fault-write"), base)
+            ledger.write_text('{"applied_schema_version": 3}')
+            self.assertEqual(factory._prod_for("fault-write"),
+                             {**expanded, "migration_mode": "none", "config_revision": "fault"})
+            ledger.write_text('{"applied_schema_version": 4}')
+            with self.assertRaises(EnvNotProvisioned):
+                factory._prod_for("fault-write")
+
     def test_github_mode_uses_real_candidate_and_rejects_unknown_expand(self):
         candidate = {
             "app_id": "student-app", "source_sha": "a" * 40, "build_run_id": "123",

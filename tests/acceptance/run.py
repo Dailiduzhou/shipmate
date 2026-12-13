@@ -340,18 +340,12 @@ def setup_stage(out_dir: Path) -> int:
         stage.ensure_registry()
         stage.ensure_app_images()
         stage.stage_host_files()
+        if not (Path(cfg.deployer.conf_dir) / "Caddyfile").exists():
+            stage.blank_caddyfile()
     except EnvNotProvisioned as exc:
         print(json.dumps({"stage": "unprovisioned", "reason": str(exc)},
                          ensure_ascii=False, indent=2))
         return 77
-    # Caddy needs a current config to reload into on the first switch. This
-    # placeholder has no reverse_proxy, so resolveActiveSlot() correctly sees
-    # a blank deployment plane; `make stage` does not start Caddy itself.
-    caddyfile = Path(cfg.deployer.conf_dir) / "Caddyfile"
-    if not caddyfile.exists():
-        caddyfile.parent.mkdir(parents=True, exist_ok=True)
-        caddyfile.write_text(":80 {\n\trespond 503\n}\n", encoding="utf-8")
-        caddyfile.chmod(0o644)
     (cfg.stage_dir / "host").mkdir(parents=True, exist_ok=True)
     print(json.dumps({
         "stage": "ok",
