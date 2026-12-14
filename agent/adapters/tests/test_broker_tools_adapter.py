@@ -19,7 +19,7 @@ from agent.adapters.broker_tools_adapter import (
     BrokerBuildExecutor,
     BrokerToolsAdapter,
 )
-from agent.adapters.ports import BuildOutcome, CiStatus, PolicyProtectedPath
+from agent.adapters.ports import BuildOutcome, CiStatus, PatchRejected, PolicyProtectedPath
 
 SNAPSHOT = "a" * 64
 PR_HEAD = "c" * 40
@@ -60,6 +60,30 @@ class BrokerToolsAdapterTest(unittest.TestCase):
 
         self.assertEqual(self.broker.repo_read(["go.mod"]), {"go.mod": b"module x\n"})
         self.assertEqual(self.mcp.calls, [{"name": "repo.read", "arguments": {"paths": ["go.mod"]}}])
+
+    def test_workspace_rejects_invalid_patch_without_upstream_detail(self):
+        self.mcp.script("repo.read", BrokerReadError(400, "ERR_REQUEST_INVALID",
+                                                     {"detail": "upstream text"}))
+        with self.assertRaises(PatchRejected) as caught:
+            self.broker.workspace("bad diff")
+
+        self.assertEqual(caught.exception.code, "ERR_REQUEST_INVALID")
+        self.assertEqual(caught.exception.detail, "Broker 拒绝工作区补丁（HTTP 400 ERR_REQUEST_INVALID）")
+        self.assertEqual(str(caught.exception), caught.exception.detail)
+
+    def test_workspace_protected_path_takes_precedence_over_http_400(self):
+        self.mcp.script("repo.read", BrokerReadError(400, "ERR_POLICY_PROTECTED_PATH"))
+        with self.assertRaises(PolicyProtectedPath):
+            self.broker.workspace("protected diff")
+
+    def test_workspace_initial_read_and_platform_errors_are_not_patch_rejections(self):
+        for status in (0, 400, 401, 403, 500, 502):
+            with self.subTest(status=status):
+                self.mcp.script("repo.read", BrokerReadError(status, "ERR_REPO_READ_FAILED"))
+                with self.assertRaises(BrokerActionError) as caught:
+                    self.broker.workspace("" if status == 400 else "diff")
+                self.assertEqual((caught.exception.status, caught.exception.code),
+                                 (status, "ERR_REPO_READ_FAILED"))
 
     def test_proposal_submit_returns_the_managed_pr(self):
         self.mcp.script("proposal.submit", {"branch": "agent/sess-1", "head_sha": PR_HEAD,

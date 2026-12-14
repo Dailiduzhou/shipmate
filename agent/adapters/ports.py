@@ -142,6 +142,15 @@ class BudgetExhausted(RuntimeError):
     """硬性预算账本耗尽（CI 自修轮数 / sandbox.build 次数 / 墙钟 / Token）。"""
 
 
+class PatchRejected(ValueError):
+    """Broker 拒绝工作区补丁，模型可在剩余步数内修正。"""
+
+    def __init__(self, code: str, detail: str):
+        super().__init__(detail)
+        self.code = code
+        self.detail = detail
+
+
 class PolicyProtectedPath(RuntimeError):
     """Broker ``ERR_POLICY_PROTECTED_PATH``：触碰受保护控制路径。
 
@@ -156,5 +165,6 @@ class PolicyProtectedPath(RuntimeError):
 __all__ = [
     "ExecResult", "SandboxProvider", "ToolCall", "BuildOutcome", "ProposalSubmitResult",
     "CiStatus", "ModelTurn", "ModelMessage", "ModelClient", "BuildExecutor",
-    "BrokerClient", "TraceSink", "ToolSchemaError", "BudgetExhausted", "PolicyProtectedPath",
+    "BrokerClient", "TraceSink", "ToolSchemaError", "BudgetExhausted", "PatchRejected",
+    "PolicyProtectedPath",
 ]

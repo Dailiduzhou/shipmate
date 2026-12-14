@@ -19,6 +19,7 @@ from agent.adapters.broker_mcp_adapter import BrokerMCPAdapter, BrokerReadError
 from agent.adapters.ports import (
     BuildOutcome,
     CiStatus,
+    PatchRejected,
     PolicyProtectedPath,
     ProposalSubmitResult,
 )
@@ -178,6 +179,8 @@ class BrokerToolsAdapter:
         except BrokerActionError as exc:
             if exc.code == _PROTECTED_PATH:
                 raise PolicyProtectedPath([]) from None
+            if diff and exc.status == 400:
+                raise PatchRejected(exc.code, f"Broker 拒绝工作区补丁（HTTP 400 {exc.code}）") from None
             raise
         return self._files(result)
 

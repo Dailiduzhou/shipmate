@@ -12,10 +12,12 @@
 
 from __future__ import annotations
 
+import re
 from typing import Callable
 
 from agent.adapters.ports import (
     ModelMessage,
+    PatchRejected,
     PolicyProtectedPath,
     ToolSchemaError,
 )
@@ -174,11 +176,87 @@ def _read_files_for_model(state: State, ports, arguments: dict) -> str:
     return "\n\n".join(parts)
 
 
+_HUNK_HEADER = re.compile(r"@@ -([0-9]{1,19})(?:,([0-9]{1,19}))? \+([0-9]{1,19})(?:,([0-9]{1,19}))? @@")
+
+
+def _diagnose_diff(diff: str, workspace: dict[str, bytes]) -> str:
+    """仅在 Broker 拒绝后定位首个常见错误，不回显补丁或工作区正文。"""
+    lines = [line.removesuffix("\r") for line in diff.removesuffix("\n").split("\n")]
+    i = 0
+    while i < len(lines):
+        if not lines[i].startswith("diff --git a/") or " b/" not in lines[i]:
+            return f"补丁第 {i + 1} 行缺少文件分节头 diff --git a/<path> b/<path>。"
+        i += 1
+        metadata = i
+        while i < len(lines) and lines[i].startswith(("index ", "new file mode ", "deleted file mode ")):
+            i += 1
+        modes = lines[metadata:i]
+        if i >= len(lines) or not lines[i].startswith("--- "):
+            return "缺少 --- a/<path>（新增文件用 --- /dev/null）。"
+        if i + 1 >= len(lines) or not lines[i + 1].startswith("+++ "):
+            return "缺少 +++ b/<path>（删除文件用 +++ /dev/null）。"
+        old, new = (line[4:].partition("\t")[0] for line in lines[i:i + 2])
+        if old != "/dev/null" and not old.startswith("a/"):
+            return "--- 路径缺少 a/ 前缀。"
+        if new != "/dev/null" and not new.startswith("b/"):
+            return "+++ 路径缺少 b/ 前缀。"
+        added, deleted = old == "/dev/null", new == "/dev/null"
+        path = new[2:] if added else old[2:]
+        if not path or not path.isprintable() or len(path.encode("utf-8")) > 512:
+            return "请使用非空、可打印且不超过 512 字节的仓库相对路径。"
+        label = sanitize(path)
+        if not added and path not in workspace:
+            return f"工作区中不存在 {label}，请核对路径；新增文件用 new file mode 100644 和 --- /dev/null。"
+        if not added and not deleted and path != new[2:]:
+            return f"{label} 的 --- 与 +++ 路径不一致。"
+        base = workspace.get(path, b"").decode("utf-8", "replace").split("\n")
+        if base[-1] == "":
+            base.pop()
+        i += 2
+        if i >= len(lines) or not lines[i].startswith("@@"):
+            return f"{label} 缺少 hunk 头 @@ -old_start,old_count +new_start,new_count @@。"
+        while i < len(lines) and lines[i].startswith("@@"):
+            header = _HUNK_HEADER.match(lines[i])
+            if not header:
+                return f"{label} 补丁第 {i + 1} 行 hunk 头格式错误，应为 @@ -old_start,old_count +new_start,new_count @@。"
+            start, old_count, _, new_count = map(int, header.groups("1"))
+            hunk_line = i + 1
+            i += 1
+            old_lines = []
+            new_seen = 0
+            while i < len(lines) and lines[i].startswith((" ", "-", "+", "\\ No newline")):
+                body = lines[i]
+                if body.startswith("--- ") and len(old_lines) == old_count and new_seen == new_count:
+                    return f"补丁第 {i + 1} 行前缺少文件分节头 diff --git a/<path> b/<path>。"
+                if body[0] in " -":
+                    old_lines.append(body[1:])
+                if body[0] in " +":
+                    new_seen += 1
+                i += 1
+            if (len(old_lines), new_seen) != (old_count, new_count):
+                return (f"{label} 补丁第 {hunk_line} 行的 hunk 行数不匹配，"
+                        f"声明 old_count={old_count}, new_count={new_count}，"
+                        f"实际 old_count={len(old_lines)}, new_count={new_seen}。上下文行两侧都计数。")
+            if not added and old_count == 0:
+                return f"{label} 的 @@ -{start},0 是无上下文的纯插入，请保留至少一行以空格开头的原文并重算行数。"
+            if added and old_lines:
+                return f"{label} 新增文件的 hunk 只能包含 + 行，旧侧应为 -0,0。"
+            if start == 0 and old_lines:
+                return f"{label} 的旧侧起始行号应从 1 开始。"
+            for number, text in enumerate(old_lines, start):
+                if number > len(base) or base[number - 1] != text:
+                    return f"{label} 第 {number} 行上下文或删除行与工作区不匹配，请用 repo.read 核对原文和起始行号。"
+        if added and "new file mode 100644" not in modes:
+            return f"{label} 新增文件需在 diff --git 后添加 new file mode 100644。"
+        if deleted and "deleted file mode 100644" not in modes:
+            return f"{label} 删除文件需在 diff --git 后添加 deleted file mode 100644。"
+    return "请核对文件路径、100644 文件模式、hunk 起始行和末行换行标记。"
+
+
 def node_propose(state: State, ports, config: BudgetConfig) -> State:
     """implement_changes：模型先按需读取仓库文件，再产出 Unified Diff，写入沙箱并冻结不可变快照。
 
-    每一步模型调用要么给出 shell 补丁（本节点到此为止），要么只发起 repo.read
-    （执行后把文件内容回传给模型，继续下一步）。模型调用次数与 Token 都计入预算。
+    文件读取和补丁预演失败的诊断在下一步回传给模型。模型调用次数与 Token 都计入预算。
     """
     if state.workspace is None:
         try:
@@ -195,11 +273,19 @@ def node_propose(state: State, ports, config: BudgetConfig) -> State:
                      "\"paths\": [...]}）读取，一次调用列出所有要读的路径（最多 16 个）。"
                      "读完再调用 shell，参数格式固定为 {\"unified_diff\": \"<补丁>\"}："
                      "补丁相对于当前工作区（自修时为受管 PR 最新提交），构建失败重试须重新给出完整 unified diff，多个文件的改动写在同一个补丁里；"
-                     "不要传其他参数，也不要用 shell 执行命令。提交补丁后不再有读取机会。"
+                     "不要传其他参数，也不要用 shell 执行命令。"
+                     "\n使用标准 git diff，每个文件分节必须以 diff --git a/<path> b/<path> 开头，"
+                     "随后依次写 --- a/<path> 和 +++ b/<path>。"
+                     "新增文件在分节头后加 new file mode 100644，旧路径行写 --- /dev/null；"
+                     "删除文件加 deleted file mode 100644，新路径行写 +++ /dev/null。"
+                     "\n每个 hunk 必须写 @@ -old_start,old_count +new_start,new_count @@，"
+                     "行数与正文严格一致（旧侧计空格和 - 行，新侧计空格和 + 行）。"
+                     "修改已有文件时每个 hunk 至少保留一行未改原文，行首加一个空格，禁止 @@ -l,0 的无上下文插入。"
+                     "仅允许 100644 普通 UTF-8 文本，禁止二进制、模式变更、符号链接和受保护路径。"
                      f"\n\n# Skill 规程（只读）\n{skills}"),
         ModelMessage("user", _context_text(state)),
     ]
-    diffs, steps = [], 0
+    steps = 0
     while True:
         steps += 1
         if steps > MAX_PROPOSE_STEPS:
@@ -216,7 +302,23 @@ def node_propose(state: State, ports, config: BudgetConfig) -> State:
         shell = [call for call in calls if call.name == "shell"]
         if shell and all(isinstance(call.arguments.get("unified_diff"), str)
                          and call.arguments["unified_diff"].strip() for call in shell):
-            diffs.extend(call.arguments["unified_diff"] for call in shell)
+            diff = "\n".join(call.arguments["unified_diff"] for call in shell)
+            try:
+                candidate = ports.broker.workspace(diff)
+            except PolicyProtectedPath as exc:
+                return escalate(state, PROTECTED_PATH, detail="构建补丁涉及受保护路径",
+                                protected_paths=list(exc.protected_paths))
+            except PatchRejected as exc:
+                if steps >= MAX_PROPOSE_STEPS:
+                    return escalate(state, PROPOSAL_ABORTED, detail=f"补丁多次未通过 Broker 校验：{exc.code}")
+                diagnosis = _diagnose_diff(diff, state.workspace)
+                messages.append(ModelMessage("assistant", "提交 shell 补丁"))
+                messages.append(ModelMessage("user", f"# 工具返回\nBroker 拒绝补丁（{sanitize(exc.code)}）。"
+                                             f"{diagnosis}\n请重新提交相对当前工作区的完整 git diff。"))
+                continue
+            except Exception as exc:
+                return escalate(state, PLATFORM_UNAVAILABLE, detail=f"准备构建快照失败：{type(exc).__name__}")
+            state.proposed_diff = diff
             break
         results = []
         try:
@@ -242,15 +344,9 @@ def node_propose(state: State, ports, config: BudgetConfig) -> State:
             results = [f"工具调用未被接受：{exc}"]
         messages.append(ModelMessage("assistant", "调用工具"))
         messages.append(ModelMessage("user", "# 工具返回\n" + "\n\n".join(results)))
-    diff = diffs[0] if len(diffs) == 1 else "\n".join(diffs)
-    state.proposed_diff = diff
     try:
-        candidate = ports.broker.workspace(diff)
         ports.sandbox.replace_workspace(candidate)
         state.snapshot_id = ports.sandbox.export_snapshot()
-    except PolicyProtectedPath as exc:
-        return escalate(state, PROTECTED_PATH, detail="构建补丁涉及受保护路径",
-                        protected_paths=list(exc.protected_paths))
     except Exception as exc:
         return escalate(state, PLATFORM_UNAVAILABLE, detail=f"准备构建快照失败：{type(exc).__name__}")
     state.append_trace({

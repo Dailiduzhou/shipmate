@@ -18,6 +18,7 @@ from agent.adapters.ports import (
     ExecResult,
     ModelClient,
     ModelTurn,
+    PatchRejected,
     PolicyProtectedPath,
     ProposalSubmitResult,
     SandboxProvider,
@@ -41,7 +42,7 @@ from agent.graph import (
     write_human_todo,
 )
 from agent.graph.human_todo import render_human_todo
-from agent.graph.nodes import MAX_PROPOSE_STEPS, MAX_READ_FILE_CHARS
+from agent.graph.nodes import MAX_PROPOSE_STEPS, MAX_READ_FILE_CHARS, _diagnose_diff
 
 DIFF = (
     "diff --git a/Dockerfile b/Dockerfile\n"
@@ -77,6 +78,7 @@ class FakeSandbox:
     def __init__(self, snapshot_id="snap-0001"):
         self.files: dict[str, str] = {}
         self.snapshot_id = snapshot_id
+        self.replacements = []
         self.snapshots = 0
         self.destroyed = False
         self.executed: list[list[str]] = []
@@ -95,6 +97,7 @@ class FakeSandbox:
         return sorted(self.files)
 
     def replace_workspace(self, files):
+        self.replacements.append(files)
         self.files = {name: content.decode() for name, content in files.items()}
         self.destroyed = False
 
@@ -123,13 +126,15 @@ class FakeBuilder:
 
 class FakeBroker:
     def __init__(self, files=None, submit_result=None, submit_error=None,
-                 ci=None, read_error=None):
+                 ci=None, read_error=None, preview_errors=()):
         self.files = files if files is not None else REPO_FILES
         self.submit_result = submit_result or ProposalSubmitResult(
             pr_number=7, head_sha=NEW_HEAD_SHA, summary="managed PR created")
         self.submit_error = submit_error
         self._ci = ci if ci is not None else [CiStatus(state="success", head_sha=NEW_HEAD_SHA)]
         self.read_error = read_error
+        self.preview_errors = list(preview_errors)
+        self.preview_calls = []
         self.read_calls = 0
         self.submit_calls = []
         self.ci_calls = 0
@@ -138,6 +143,9 @@ class FakeBroker:
     def workspace(self, diff):
         files = self.repo_read([])
         if diff:
+            self.preview_calls.append(diff)
+            if self.preview_errors:
+                raise self.preview_errors.pop(0)
             self.preview = diff
             files["Dockerfile"] = b"FROM golang:1.23 AS build\n"
         return files
@@ -185,8 +193,8 @@ REPO_FILES = {
 }
 
 
-def shell_turn(usage=120):
-    return ModelTurn(tool_calls=(ToolCall(name="shell", arguments={"unified_diff": DIFF}),),
+def shell_turn(usage=120, *, diff=DIFF):
+    return ModelTurn(tool_calls=(ToolCall(name="shell", arguments={"unified_diff": diff}),),
                      usage_tokens=usage)
 
 
@@ -201,14 +209,14 @@ def read_turn(*paths, usage=30):
 
 def scenario(model_turns, build_outcomes, *, files=None, submit_result=None,
              submit_error=None, ci=None, read_error=None, config=None, clock=None,
-             skills=("containerize-go-http",), on_build=None):
+             skills=("containerize-go-http",), on_build=None, preview_errors=()):
     """装配固定场景并运行一次；返回 (state, ports, sandbox, traces)。"""
     traces: list = []
     sandbox = FakeSandbox()
     model = FakeModel(model_turns)
     builder = FakeBuilder(build_outcomes, on_build=on_build)
     broker = FakeBroker(files=files, submit_result=submit_result, submit_error=submit_error,
-                        ci=ci, read_error=read_error)
+                        ci=ci, read_error=read_error, preview_errors=preview_errors)
     ports = Ports(model=model, sandbox=sandbox, builder=builder, broker=broker,
                   trace=lambda event: traces.append(event))
     state = State(session_id="sess-1", repo="student-app", base_sha=BASE_SHA,
@@ -514,8 +522,110 @@ class PortConformanceTest(unittest.TestCase):
         self.assertEqual(sandbox.executed, [["find", ".", "-type", "f"]])
 
 
+class DiffDiagnosisTest(unittest.TestCase):
+    headers = "diff --git a/main.go b/main.go\n--- a/main.go\n+++ b/main.go\n"
+
+    def test_missing_section_or_path_headers_and_prefixes(self):
+        for missing, expected in (("diff --git a/main.go b/main.go\n", "diff --git"),
+                                  ("--- a/main.go\n", "--- a/"),
+                                  ("+++ b/main.go\n", "+++ b/"),
+                                  ("--- a/", "a/"), ("+++ b/", "b/")):
+            with self.subTest(missing=missing):
+                replacement = "" if missing.endswith("\n") else missing[:4]
+                diff = self.headers.replace(missing, replacement) + "@@ -1 +1 @@\n-old\n+new\n"
+                self.assertIn(expected, _diagnose_diff(diff, REPO_FILES))
+
+    def test_hunk_counts_include_context_on_both_sides(self):
+        diff = self.headers + "@@ -1,3 +1,1 @@\n package main\n-\n+first\n+second\n"
+        diagnosis = _diagnose_diff(diff, REPO_FILES)
+        self.assertIn("声明 old_count=3, new_count=1", diagnosis)
+        self.assertIn("实际 old_count=2, new_count=3", diagnosis)
+
+    def test_zero_context_insert_is_only_an_error_for_existing_files(self):
+        diff = self.headers + "@@ -2,0 +3,1 @@\n+added\n"
+        self.assertIn("无上下文", _diagnose_diff(diff, REPO_FILES))
+        self.assertNotIn("无上下文", _diagnose_diff(DIFF, REPO_FILES))
+
+    def test_first_context_or_removal_mismatch_uses_old_line_numbers_without_content(self):
+        files = {"main.go": b"package main\nworkspace-private\nthird\n"}
+        for op in (" ", "-"):
+            with self.subTest(op=op):
+                count = 4 if op == " " else 3
+                diff = (self.headers + f"@@ -1,3 +1,{count} @@\n package main\n+inserted\n"
+                        f"{op}patch-private\n wrong\n")
+                diagnosis = _diagnose_diff(diff, files)
+                self.assertIn("main.go 第 2 行", diagnosis)
+                self.assertIn("不匹配", diagnosis)
+                self.assertNotIn("private", diagnosis)
+                self.assertNotIn("wrong", diagnosis)
+
+    def test_later_hunks_use_the_original_file_without_a_phantom_trailing_line(self):
+        diff = (DIFF + self.headers + "@@ -1 +1,2 @@\n package main\n+extra\n"
+                "@@ -3,2 +4,2 @@\n func main() {}\n \n")
+        self.assertIn("main.go 第 4 行", _diagnose_diff(diff, REPO_FILES))
+
+    def test_missing_path_is_sanitized_and_new_files_use_the_git_mode_marker(self):
+        diff = self.headers.replace("main.go", "src/ghp_0123456789abcdefghijklmn.go")
+        diagnosis = _diagnose_diff(diff, REPO_FILES)
+        self.assertIn("不存在 src/", diagnosis)
+        self.assertNotIn("ghp_", diagnosis)
+        self.assertIn("new file mode 100644", _diagnose_diff(
+            DIFF.replace("new file mode 100644\n", ""), REPO_FILES))
+
+
 class ProposeToolLoopTest(unittest.TestCase):
     """implement_changes 的工具循环：模型可先读文件，再提交补丁。"""
+
+    def test_rejected_patch_is_diagnosed_then_only_the_correction_is_built(self):
+        malformed = DIFF.partition("\n")[2]
+        state, ports, sandbox, _ = scenario(
+            [shell_turn(usage=40, diff=malformed), shell_turn(usage=60)],
+            [BuildOutcome(ok=True, summary="ok")],
+            preview_errors=[PatchRejected("ERR_REQUEST_INVALID", "private detail")])
+
+        self.assertEqual(state.termination, SUCCESS)
+        self.assertEqual(len(ports.model.calls), 2)
+        feedback = ports.model.calls[1][-1].content
+        self.assertIn("ERR_REQUEST_INVALID", feedback)
+        self.assertIn("diff --git a/<path> b/<path>", feedback)
+        self.assertNotIn("private detail", feedback)
+        self.assertNotIn("distroless", feedback)
+        self.assertEqual(ports.broker.preview_calls, [malformed, DIFF])
+        self.assertEqual(state.proposed_diff, DIFF)
+        self.assertEqual(ports.broker.submit_calls[0]["diff"], DIFF)
+        self.assertEqual(sandbox.replacements, [{**REPO_FILES, "Dockerfile": b"FROM golang:1.23 AS build\n"}])
+        self.assertEqual((state.tokens_used, sandbox.snapshots, state.builds_used), (100, 1, 1))
+        self.assertIn("sandbox_build", state.visited_phases)
+
+    def test_repeated_patch_rejections_abort_within_the_step_budget(self):
+        state, ports, sandbox, _ = scenario(
+            [shell_turn(diff="invalid") for _ in range(MAX_PROPOSE_STEPS)], [],
+            preview_errors=[PatchRejected("ERR_REQUEST_INVALID", "invalid")
+                            for _ in range(MAX_PROPOSE_STEPS)])
+        self.assertEqual(state.termination, PROPOSAL_ABORTED)
+        self.assertEqual(state.escalation_detail, "补丁多次未通过 Broker 校验：ERR_REQUEST_INVALID")
+        self.assertEqual(len(ports.model.calls), MAX_PROPOSE_STEPS)
+        self.assertEqual(len(ports.broker.preview_calls), MAX_PROPOSE_STEPS)
+        self.assertIsNone(state.proposed_diff)
+        self.assertEqual(sandbox.replacements, [])
+        self.assertEqual(ports.builder.calls, [])
+
+    def test_preview_protected_path_is_never_retried(self):
+        state, ports, sandbox, _ = scenario(
+            [shell_turn()], [], preview_errors=[PolicyProtectedPath(["CODEOWNERS"])])
+        self.assertEqual(state.termination, PROTECTED_PATH)
+        self.assertEqual(state.protected_paths, ["CODEOWNERS"])
+        self.assertEqual(len(ports.model.calls), 1)
+        self.assertEqual(sandbox.replacements, [])
+        self.assertIsNone(state.proposed_diff)
+
+    def test_preview_platform_failure_is_never_retried(self):
+        state, ports, sandbox, _ = scenario(
+            [shell_turn()], [], preview_errors=[OSError("private detail")])
+        self.assertEqual(state.termination, PLATFORM_UNAVAILABLE)
+        self.assertEqual(state.escalation_detail, "准备构建快照失败：OSError")
+        self.assertEqual(len(ports.model.calls), 1)
+        self.assertEqual(sandbox.replacements, [])
 
     def test_the_model_reads_files_before_writing_the_patch(self):
         files = {"go.mod": b"module example.com/demo\n", "main.go": b"package main\n"}
@@ -606,6 +716,9 @@ class ProposeToolLoopTest(unittest.TestCase):
         self.assertIn("多阶段构建", system)
         self.assertIn("unified_diff", system)
         self.assertIn("当前构建工作区", system)
+        self.assertIn("diff --git a/<path> b/<path>", system)
+        self.assertIn("@@ -old_start,old_count +new_start,new_count @@", system)
+        self.assertIn("至少保留一行", system)
 
     def test_file_contents_returned_to_the_model_are_bounded(self):
         big = {"go.mod": ("module x\n" * 4000).encode()}
