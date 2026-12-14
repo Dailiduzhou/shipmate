@@ -5,6 +5,32 @@
 
 ---
 
+## 初学者快速上手（`shipmate` CLI）
+
+用 [Python 入门示例](examples/python-starter/) 体验从契约检查到发布。先准备两个独立的 GitHub 仓库，把下面的仓库名换成自己的。在项目根目录执行。
+
+```bash
+set -euo pipefail
+go build -o shipmate ./cmd/shipmate
+export PATH="$PWD:$PATH"
+export APP_REPO=your-org/python-starter OPS_REPO=your-org/python-ops
+shipmate doctor
+shipmate init --dir examples/python-starter --app-repo "$APP_REPO" --ops-repo "$OPS_REPO" --profile web-stateless --mode team
+```
+
+按 [示例说明](examples/python-starter/README.md) 和生成的 `shipmate-init/NEXT_STEPS.md` 安装工作流、绑定仓库 ID、配置宿主。开发机通过 `GITHUB_TOKEN` 或 `--token-file` 访问 GitHub，通过 `SHIPMATE_RUNTIME_URL` 和 `SHIPMATE_RUNTIME_API_KEY_FILE` 访问 Agent。单人项目将初始化和发布命令中的 `--mode team` 都改成 `--mode solo`。
+
+```bash
+set -euo pipefail
+shipmate deploy --app-repo "$APP_REPO" --preset web-generic --title "补齐容器化和健康检查契约"
+# 审查并合并应用 PR，等待 main 的 image-publish.yaml 成功后再发起发布。
+shipmate release --app-repo "$APP_REPO" --ops-repo "$OPS_REPO" --mode team
+```
+
+`team` 由独立审查人合并发布 PR，再批准 `production` 环境。`solo` 输入 `DEPLOY` 确认合并。生产机上执行 `shipmate status` 查看健康状态和回滚目标，需要切回上一版时运行 `shipmate rollback` 并输入 `ROLLBACK`。
+
+---
+
 ## 一、端到端系统拓扑
 
 ```mermaid
