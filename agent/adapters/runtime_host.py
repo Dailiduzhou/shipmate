@@ -7,10 +7,11 @@
     SHIPMATE_AGENT_SERVICES=unix|https      沙箱通道与会话登记通道
 
 任一取值不在枚举内，或所选后端需要的文件与变量缺失，进程拒绝启动并退出 ``2``，不回退到
-另一个后端。进程只监听回环地址；两个入口都以运行时 API Key 鉴权：
+另一个后端。进程只监听回环地址，各入口均以运行时 API Key 鉴权。
 
     POST /v1/responses   notifier 的唤醒请求 → 读会话记录 → ``GraphRuntime.resume`` → 写回
     POST /v1/tasks       取一条未用的会话令牌 → ``GraphRuntime.run`` → 写回 → 向 notifier 登记
+    GET  /v1/tasks[/{session_id}]  查询任务列表或单个任务的状态与脱敏 Trace
 
 模型密钥、buildexecd 令牌与 Broker 令牌只存在于本进程内的适配器。
 """
@@ -59,6 +60,8 @@ from agent.adapters.shell_adapter import ShellAdapter, UnixHTTPConnection, agent
 from agent.adapters.trace_adapter import TraceAdapter
 from agent.graph import CI_PENDING, SUCCESS, GraphRuntime, Ports, State
 from agent.graph.human_todo import escalate, render_human_todo
+from agent.graph.nodes import BUILD_PRESET
+from agent.graph.sanitize import sanitize
 from agent.graph.state import PLATFORM_UNAVAILABLE, BudgetConfig
 
 AGENT_SERVICE_MODES = ("unix", "https")
@@ -67,6 +70,7 @@ _LOG = logging.getLogger("shipmate.agent.runtime")
 
 _ENV_LISTEN = "SHIPMATE_LISTEN"
 _ENV_STATE_DIR = "SHIPMATE_STATE_DIR"
+_ENV_BUILD_PRESET = "SHIPMATE_BUILD_PRESET"
 _ENV_MODE = "SHIPMATE_AGENT_SERVICES"
 _ENV_BUILDEXECD_URL = "SHIPMATE_BUILDEXECD_URL"
 _ENV_NOTIFIER_URL = "SHIPMATE_NOTIFIER_URL"
@@ -88,9 +92,17 @@ _ENV_MODEL_API_KEY = "OPENAI_API_KEY"
 _LOOPBACK = frozenset({"127.0.0.1", "localhost", "::1"})
 _SHA40 = re.compile(r"[0-9a-f]{40}\Z")
 _SESSION_ID = re.compile(r"[A-Za-z0-9._-]{1,128}\Z")
+_PRESET = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+_API_KEY_TEXT = re.compile(r"\b(?:ak|sk)-[A-Za-z0-9_-]{16,}")
 _LISTEN_RE = re.compile(r"(127\.0\.0\.1|localhost|\[::1\]):([0-9]{1,5})\Z")
 _TASK_KEYS = frozenset({"repo", "base_sha", "expected_head_sha", "title", "repo_id",
                         "repo_full_name", "ci_workflow_ids"})
+_TRACE_FIELDS = frozenset({
+    "node", "files", "language_stack", "framework", "contract_gaps", "required_env_keys",
+    "diff_bytes", "snapshot_id", "tokens_used", "build_index", "ok", "error_kind", "summary",
+    "pr_number", "head_sha", "state", "workflow_permission_error", "rounds_used", "termination",
+    "sandbox_destroyed", "branch", "delivery_id", "run_id",
+})
 
 
 class RuntimeConfigError(ValueError):
@@ -166,10 +178,14 @@ class RuntimeConfig:
     broker_admin_url: str
     broker_admin_token: str
     broker_snapshot_dir: str
+    build_preset: str = BUILD_PRESET
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> "RuntimeConfig":
         env = os.environ if environ is None else environ
+        preset = env.get(_ENV_BUILD_PRESET, BUILD_PRESET)
+        if not isinstance(preset, str) or not _PRESET.fullmatch(preset):
+            raise RuntimeConfigError(f"{_ENV_BUILD_PRESET} must match {_PRESET.pattern}")
         listen = _required(env, _ENV_LISTEN)
         if not _LISTEN_RE.fullmatch(listen):
             raise RuntimeConfigError(
@@ -222,6 +238,7 @@ class RuntimeConfig:
             broker_admin_url=_required(env, _ENV_BROKER_ADMIN_URL),
             broker_admin_token=admin_token,
             broker_snapshot_dir=snapshot_dir,
+            build_preset=preset,
         )
 
 
@@ -279,7 +296,8 @@ class RuntimeHost:
         self._sandbox_for = sandbox_for or self._default_sandbox
         self._repo_for = repo_for or self._default_repo
         self._claim = threading.Lock()
-        self._inflight: set[str] = set()
+        self._inflight: dict[str, str] = {}  # session_id → repo，首次写回前供列表查询
+        self._credentials = (config.api_key, config.broker_admin_token, *config.buildexecd_sessions.values())
         self._stop = threading.Event()
         self._session_locks = {sid: threading.Lock() for sid in config.buildexecd_sessions}
         self._resume_entry = ResumeEntry(self._resume, token=config.api_key)
@@ -327,7 +345,7 @@ class RuntimeHost:
     # ---- 会话推进
     def _drive(self, state: State, token: str, wake: Mapping[str, Any] | None) -> State:
         ports, trace = self._ports(state, token)
-        runtime = GraphRuntime(ports, skills=("containerize-go-http", "fix-ci-failure"))
+        runtime = GraphRuntime(ports)
         try:
             state = runtime.resume(state, wake) if wake is not None else runtime.run(state)
             self._store.save(state.session_id, state.to_record())
@@ -425,12 +443,12 @@ class RuntimeHost:
                 except Exception as exc:
                     _LOG.error("CI status check %s failed: %s", session_id, type(exc).__name__)
 
-    def _claim_session(self) -> tuple[str, str]:
+    def _claim_session(self, repo: str) -> tuple[str, str]:
         with self._claim:
             for session_id in sorted(self.config.buildexecd_sessions):
                 if session_id in self._inflight or self._store.exists(session_id):
                     continue
-                self._inflight.add(session_id)
+                self._inflight[session_id] = repo
                 return session_id, self.config.buildexecd_sessions[session_id]
         raise SessionPoolExhausted()
 
@@ -439,12 +457,14 @@ class RuntimeHost:
         if problem:
             raise WakeEntryRejected(400, problem)
         try:
-            session_id, token = self._claim_session()
+            session_id, token = self._claim_session(body["repo"])
         except SessionPoolExhausted:
             return 503, {"error": "ERR_SESSION_POOL_EXHAUSTED"}
         state = State(session_id=session_id, repo=body["repo"], base_sha=body["base_sha"],
                       expected_head_sha=body["expected_head_sha"], title=body["title"],
                       context={"session_deadline": int(time.time()) + SESSION_TTL_SECONDS,
+                               "build_preset": body.get("build_preset", self.config.build_preset),
+                               "auto_skills": True,
                                "notifier_registration": {
                                    "repo_id": body["repo_id"], "repo_full_name": body["repo_full_name"],
                                    "ci_workflow_ids": list(body["ci_workflow_ids"])}})
@@ -460,7 +480,75 @@ class RuntimeHost:
             _LOG.error("task %s failed: %s", state.session_id, type(exc).__name__)
         finally:
             with self._claim:
-                self._inflight.discard(state.session_id)
+                del self._inflight[state.session_id]
+
+    # ---- 只读任务查询
+    def _public_value(self, value: Any, fields: tuple[str, ...] | frozenset[str] = ()) -> Any:
+        """仅公开指定的记录字段。文本沿用图的脱敏规则，并移除本机持有的令牌。"""
+        if isinstance(value, list):
+            return [self._public_value(item, fields) for item in value]
+        if isinstance(value, dict):
+            return {k: self._public_value(v) for k, v in value.items() if k in fields}
+        if isinstance(value, str):
+            if "diff --git " in value or "proposed_diff" in value or "\n@@ -" in value:
+                return "<redacted:diff>"
+            for credential in self._credentials:
+                value = value.replace(credential, "<redacted:credential>")
+            return _API_KEY_TEXT.sub("<redacted:api-key>", sanitize(value))
+        return value
+
+    def _summary(self, sid: str, record: dict) -> dict:
+        termination = record["termination"]
+        return {
+            "session_id": sid,
+            "status": CI_PENDING if termination == CI_PENDING else "completed",
+            "termination": self._public_value(termination),
+            "proposal": self._public_value(record.get("proposal"), ("pr_number", "head_sha")),
+        }
+
+    def _list_tasks(self) -> list[dict]:
+        with self._claim:
+            running = self._inflight.copy()
+        tasks = {sid: {"session_id": sid, "status": "running", "termination": None,
+                       "repo": self._public_value(repo), "proposal": None}
+                 for sid, repo in running.items()}
+        # 写回先于释放令牌，同一会话以已落盘的记录为准。
+        for record in self._store.summaries():
+            sid = record["session_id"]
+            tasks[sid] = {**self._summary(sid, record), "repo": self._public_value(record["repo"])}
+        return [tasks[sid] for sid in sorted(tasks)]
+
+    def _running_trace(self, sid: str) -> list[dict]:
+        path = self.config.state_dir / "traces" / f"{sid}.jsonl"
+        try:
+            with path.open("rb") as lines:
+                # TraceAdapter 以换行结束每条事件，写入中的尾行留到下次查询。
+                return [json.loads(line) for line in lines if line.endswith(b"\n")]
+        except FileNotFoundError:
+            return []
+
+    def _task_status(self, sid: str) -> dict:
+        with self._claim:
+            running = sid in self._inflight
+        try:
+            record = self._store.load(sid)
+        except SessionRecordMissing:
+            if not running:
+                raise WakeEntryRejected(404, "unknown_session") from None
+            return {"session_id": sid, "status": "running", "phase": "running", "termination": None,
+                    "trace": self._public_value(self._running_trace(sid), _TRACE_FIELDS)}
+        return {
+            **self._summary(sid, record),
+            "phase": self._public_value(record["phase"]),
+            "escalation_detail": self._public_value(record.get("escalation_detail")),
+            "builds_used": self._public_value(record.get("builds_used", 0)),
+            "rounds_used": self._public_value(record.get("rounds_used", 0)),
+            "tokens_used": self._public_value(record.get("tokens_used", 0)),
+            "ci_results": self._public_value(record.get("ci_results", []),
+                                             ("state", "head_sha", "workflow_permission_error")),
+            "human_todo_md": self._public_value(record.get("human_todo_md")),
+            "trace": self._public_value(record.get("trace", []), _TRACE_FIELDS),
+        }
 
     # ---- HTTP 入口
     def __call__(self, environ, start_response):
@@ -468,8 +556,8 @@ class RuntimeHost:
         try:
             if path == self._resume_entry.path:
                 return self._resume_entry(environ, start_response)
-            if path == TASKS_PATH:
-                status, payload = self._handle_task(environ)
+            if path == TASKS_PATH or path.startswith(TASKS_PATH + "/"):
+                status, payload = self._handle_task(environ, path)
             else:
                 raise WakeEntryRejected(404, "unexpected_path")
         except WakeEntryRejected as rejected:
@@ -479,11 +567,19 @@ class RuntimeHost:
             status, payload = 500, {"error": "internal_error"}
         return _respond(start_response, status, payload)
 
-    def _handle_task(self, environ) -> tuple[int, dict[str, Any]]:
-        if environ.get("REQUEST_METHOD") != "POST":
+    def _handle_task(self, environ, path: str) -> tuple[int, dict[str, Any]]:
+        method = environ.get("REQUEST_METHOD")
+        if method != "GET" and not (method == "POST" and path == TASKS_PATH):
             raise WakeEntryRejected(405, "method_not_allowed")
         authenticate(environ.get("HTTP_AUTHORIZATION"), self.config.api_key)
-        return self._task(read_json_body(environ, MAX_BODY_BYTES))
+        if method == "POST":
+            return self._task(read_json_body(environ, MAX_BODY_BYTES))
+        if path == TASKS_PATH:
+            return 200, {"tasks": self._list_tasks()}
+        sid = path.removeprefix(TASKS_PATH + "/")
+        if not _SESSION_ID.fullmatch(sid) or sid in (".", ".."):
+            raise WakeEntryRejected(400, "invalid_session_id")
+        return 200, self._task_status(sid)
 
     def close(self) -> None:
         self._stop.set()
@@ -510,8 +606,12 @@ def task_request_problem(body: Any) -> str:
     """返回任务请求体为何不符合契约；恰为其形状时返回空串。"""
     if not isinstance(body, dict):
         return "body is not a JSON object"
-    if frozenset(body) != _TASK_KEYS:
+    if body.keys() - {"build_preset"} != _TASK_KEYS:
         return "unexpected top-level keys"
+    if "build_preset" in body:
+        preset = body["build_preset"]
+        if not isinstance(preset, str) or not _PRESET.fullmatch(preset):
+            return f"build_preset must match {_PRESET.pattern}"
     for name in ("repo", "title", "repo_full_name"):
         if not isinstance(body[name], str) or not body[name]:
             return f"{name} must be a non-empty string"

@@ -1,4 +1,4 @@
-"""首版固化只读 Skill（agent/AGENTS.md §三.3）：纯文本规程，注册即校验。"""
+"""内置只读 Skill（agent/AGENTS.md §三.3）：纯文本规程，注册即校验。"""
 
 from __future__ import annotations
 
@@ -38,6 +38,20 @@ _CONTAINERIZE_CONTENT = (
 )
 
 
+_WEB_CONTRACT = (
+    "1. 保留并加固已有 Dockerfile。采用多阶段构建，禁止外部 Dockerfile 前端，"
+    "在首个 FROM 前声明 {image_arg}@sha256:<64位十六进制摘要>，"
+    "各阶段通过该参数引用已核验的镜像，禁止使用占位摘要。{build}\n"
+    "2. 运行阶段设置 USER 10001:10001，运行容器启用 read_only rootfs、"
+    "/tmp tmpfs（noexec,nosuid,nodev）、cap_drop ALL、no-new-privileges 和 init。\n"
+    "3. 监听 0.0.0.0:8080。GET /livez 存活返回 200，GET /readyz 就绪返回 200，"
+    "未就绪返回 503。GET /version 仅返回由构建或环境元数据提供的 JSON 字段 "
+    "app_id、source_sha、build_id。\n"
+    "4. 收到 SIGTERM 立即将 /readyz 切为 503，排空在途请求后以退出码 0 结束。\n"
+    "5. 环境变量只列键名，禁止在响应、补丁、日志或注释中泄露真实秘密值。\n"
+)
+
+
 _FIX_CI_PARAMS = {
     "type": "object",
     "properties": {
@@ -65,13 +79,33 @@ _FIX_CI_CONTENT = (
 
 
 def builtin_skills() -> tuple[Skill, ...]:
-    """首版两个只读 Skill（注册即校验，任一非法即抛错）。"""
+    """内置只读 Skill（注册即校验，任一非法即抛错）。"""
     return (
         Skill(
             name="containerize-go-http",
             description="Go HTTP 应用容器化与生产契约改造（多阶段加固、三探针、SIGTERM、expand 迁移）",
             parameters=_CONTAINERIZE_PARAMS,
             content=_CONTAINERIZE_CONTENT,
+            read_only=True,
+        ),
+        Skill(
+            name="containerize-python-web",
+            description="Python HTTP 应用容器化与生产契约加固（FastAPI、Flask、标准库）",
+            parameters=_CONTAINERIZE_PARAMS,
+            content="规程：containerize-python-web（只读，FastAPI / Flask / stdlib）\n"
+                    + _WEB_CONTRACT.format(
+                        image_arg="ARG PYTHON_IMAGE=python:3.12-slim",
+                        build="构建阶段安装依赖，运行阶段只复制应用和运行依赖，禁写字节码缓存。"),
+            read_only=True,
+        ),
+        Skill(
+            name="containerize-node-web",
+            description="Node.js / TypeScript HTTP 应用容器化与生产契约加固（Express、Nest、Next、http）",
+            parameters=_CONTAINERIZE_PARAMS,
+            content="规程：containerize-node-web（只读，Node.js / TypeScript，Express / Nest / Next / http）\n"
+                    + _WEB_CONTRACT.format(
+                        image_arg="ARG NODE_IMAGE=node:22-alpine",
+                        build="按锁文件安装依赖并编译，运行阶段只复制运行产物和生产依赖。"),
             read_only=True,
         ),
         Skill(

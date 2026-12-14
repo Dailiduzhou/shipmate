@@ -45,6 +45,7 @@ class SessionStore(Protocol):
     def load(self, session_id: str) -> dict[str, Any]: ...
     def save(self, session_id: str, record: Mapping[str, Any]) -> None: ...
     def exists(self, session_id: str) -> bool: ...
+    def summaries(self) -> list[dict[str, Any]]: ...
 
 
 def _decode_record(raw: Any) -> dict[str, Any]:
@@ -102,6 +103,13 @@ class SqliteSessionStore:
 
     def exists(self, session_id: str) -> bool:
         return bool(self._run(f"SELECT 1 FROM {_TABLE} WHERE session_id = ?", session_id))
+
+    def summaries(self) -> list[dict[str, Any]]:
+        rows = self._run(
+            "SELECT json_object('session_id', session_id, 'repo', json_extract(record, '$.repo'), "
+            "'termination', json_extract(record, '$.termination'), "
+            f"'proposal', json_extract(record, '$.proposal')) FROM {_TABLE}")
+        return [_decode_record(row[0]) for row in rows]
 
 
 # ---- PostgreSQL v3 线协议（仅标准库）----
@@ -369,6 +377,12 @@ class PostgresSessionStore:
     def exists(self, session_id: str) -> bool:
         return bool(_PgWire(self._dsn).run(
             f"SELECT 1 FROM {_TABLE} WHERE session_id = $1", (session_id,)))
+
+    def summaries(self) -> list[dict[str, Any]]:
+        rows = _PgWire(self._dsn).run(
+            "SELECT json_build_object('session_id', session_id, 'repo', record->'repo', "
+            f"'termination', record->'termination', 'proposal', record->'proposal') FROM {_TABLE}", ())
+        return [_decode_record(row[0]) for row in rows]
 
 
 def session_store_from_env(*, environ: Mapping[str, str] | None = None) -> SessionStore:

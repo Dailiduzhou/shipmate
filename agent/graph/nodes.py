@@ -48,6 +48,14 @@ PHASE_CI_READ = "ci_read"
 
 BUILD_PRESET = "student-app"
 BUILD_TIMEOUT_S = 15 * 60
+_LANGUAGE_SKILLS = {
+    "go": "containerize-go-http",
+    "python": "containerize-python-web",
+    "nodejs": "containerize-node-web",
+    "node": "containerize-node-web",
+    "javascript": "containerize-node-web",
+    "typescript": "containerize-node-web",
+}
 # implement_changes 内「读文件 → 写补丁」的模型调用上限与单次读取的输出上限
 MAX_PROPOSE_STEPS = 10
 MAX_READ_PATHS = 16
@@ -136,6 +144,13 @@ def node_analyze(state: State, ports, config: BudgetConfig) -> State:
     except Exception as exc:
         return escalate(state, ANALYSIS_FAILED,
                         detail=f"确定性静态分析失败（输入越界/非 UTF-8）：{exc}")
+    if state.context.get("auto_skills"):
+        skills = []
+        for language in state.analysis["language_stack"]:
+            skill = _LANGUAGE_SKILLS.get(language)
+            if skill and skill not in skills:
+                skills.append(skill)
+        state.context["skills"] = (skills or [_LANGUAGE_SKILLS["go"]]) + ["fix-ci-failure"]
     state.context["analysis"] = render(state.analysis)
     state.context["repo_files_count"] = len(files)
     state.context["repo_files"] = sorted(files)
@@ -365,8 +380,9 @@ def node_sandbox_build(state: State, ports, config: BudgetConfig) -> State:
     timeout = min(BUILD_TIMEOUT_S, config.max_wallclock_s - state.elapsed_s)
     if timeout <= 0:
         return escalate(state, BUDGET_EXHAUSTED, detail="构建前墙钟预算已耗尽")
+    preset = str(state.context.get("build_preset") or BUILD_PRESET)
     try:
-        outcome = ports.builder.build(state.snapshot_id, BUILD_PRESET, timeout)
+        outcome = ports.builder.build(state.snapshot_id, preset, timeout)
     except Exception as exc:
         return escalate(state, PLATFORM_UNAVAILABLE, detail=f"构建调用失败：{type(exc).__name__}")
     state.build_results.append({

@@ -36,7 +36,9 @@ def skill(**overrides) -> Skill:
 class BuiltinSkillsTest(unittest.TestCase):
     def test_default_registry_is_sorted_and_readonly(self):
         registry = build_default_registry()
-        self.assertEqual(registry.names(), ("containerize-go-http", "fix-ci-failure"))
+        self.assertEqual(registry.names(), (
+            "containerize-go-http", "containerize-node-web", "containerize-python-web", "fix-ci-failure",
+        ))
         for item in registry.list():
             self.assertTrue(item.read_only, f"{item.name} must be read-only")
             self.assertTrue(item.content.strip())
@@ -46,7 +48,21 @@ class BuiltinSkillsTest(unittest.TestCase):
     def test_builtin_parameters_are_valid_json_schema(self):
         for item in builtin_skills():
             with self.subTest(skill=item.name):
+                validate_skill(item)
                 validate_skill_parameters(item.parameters)
+
+    def test_web_skills_pin_images_and_require_the_http_contract(self):
+        registry = build_default_registry()
+        for name, image in (("containerize-python-web", "ARG PYTHON_IMAGE=python:3.12-slim"),
+                            ("containerize-node-web", "ARG NODE_IMAGE=node:22-alpine")):
+            content = registry.get(name).content
+            with self.subTest(skill=name):
+                self.assertIn(image + "@sha256:", content)
+                self.assertNotIn("# syntax=", content)
+                for term in ("USER 10001:10001", "read_only", "/tmp tmpfs", "cap_drop ALL",
+                             "no-new-privileges", "init", "0.0.0.0:8080", "GET /livez", "GET /readyz",
+                             "GET /version", "app_id", "source_sha", "build_id", "SIGTERM", "503"):
+                    self.assertIn(term, content)
 
 
 class RegistrationTest(unittest.TestCase):

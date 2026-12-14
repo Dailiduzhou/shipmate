@@ -98,7 +98,8 @@ class GraphRuntime:
         """执行状态机直至终止；返回最终 Checkpoint 状态（含 human-todo 与 Trace）。"""
         state = state or State()
         state.started_mono = self.clock()
-        state.context["skills"] = list(self._skills)
+        if not state.context.get("auto_skills"):
+            state.context["skills"] = list(self._skills)
         self._sandbox_destroyed = False
         return self._finish(state)
 

@@ -13,6 +13,7 @@ import json
 import os
 import sqlite3
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -254,7 +255,7 @@ class RuntimeHostTest(unittest.TestCase):
             (dict(body={**TASK, "ci_workflow_ids": [7, 7]}), 400,
              "ci_workflow_ids must be distinct positive integers"),
             (dict(body=b"{not json"), 400, "malformed JSON"),
-            (dict(body=TASK, method="GET"), 405, "method_not_allowed"),
+            (dict(body=TASK, method="PUT"), 405, "method_not_allowed"),
             (dict(body=wake(), path=DEFAULT_PATH), 404, "unknown_session"),
             (dict(body=wake(session_id="sess-9"), path=DEFAULT_PATH), 404, "unknown_session"),
             (dict(body={}, path="/v1/other"), 404, "unexpected_path"),
@@ -282,7 +283,7 @@ class RuntimeHostTest(unittest.TestCase):
         self.assertEqual(status, 202, "a session whose record was never written can be claimed again")
 
 
-class RuntimeConfigTest(unittest.TestCase):
+class _RuntimeFixture(unittest.TestCase):
     def setUp(self):
         self.work = tempfile.TemporaryDirectory()
         self.addCleanup(self.work.cleanup)
@@ -307,6 +308,139 @@ class RuntimeConfigTest(unittest.TestCase):
             "SHIPMATE_BUILDEXECD_URL": "unix:///run/shipmate/buildexecd.sock",
             "SHIPMATE_NOTIFIER_URL": "http://127.0.0.1:18090",
         }
+
+
+class TaskStatusTest(_RuntimeFixture):
+    """直接调用 WSGI 入口，用真实 SQLite 和 JSONL 验证任务查询。"""
+
+    def setUp(self):
+        super().setUp()
+        self.config = RuntimeConfig.from_env({**self.base, "SHIPMATE_BUILD_PRESET": "web-generic"})
+        self.store = SqliteSessionStore(self.config.state_dir / SQLITE_FILENAME)
+        self.bindings = Bindings(PENDING, FAILURE, CiStatus(state="success", head_sha=SECOND_HEAD_SHA),
+                                 heads=(PR_HEAD_SHA, SECOND_HEAD_SHA))
+        self.bindings.broker.files = {"main.py": b"import http.server\n"}
+        self.host = RuntimeHost(self.config, self.store, self.bindings.model,
+                                sandbox_for=self.bindings.sandbox_for, repo_for=self.bindings.repo_for)
+        self.bearer = "Bearer " + self.config.api_key
+        self.notifier = self.enterContext(mock.patch.object(self.host, "_sync_notifier"))
+
+    def request(self, path="/v1/tasks", *, method="GET", body=None, bearer=None):
+        raw = json.dumps(body).encode() if body is not None else b""
+        env = {"PATH_INFO": path, "REQUEST_METHOD": method, "CONTENT_LENGTH": str(len(raw)),
+               "wsgi.input": io.BytesIO(raw), "HTTP_AUTHORIZATION": self.bearer if bearer is None else bearer}
+        response = mock.Mock()
+        data = b"".join(self.host(env, response))
+        status, headers = response.call_args.args
+        self.assertEqual(dict(headers)["Cache-Control"], "no-store")
+        return int(status.split()[0]), json.loads(data)
+
+    def test_read_routes_require_auth_and_reject_invalid_requests(self):
+        for path in ("/v1/tasks", "/v1/tasks/sess-1"):
+            for bearer in ("", "Bearer wrong"):
+                self.assertEqual(self.request(path, bearer=bearer), (401, {"error": "unauthorized"}))
+            self.assertEqual(self.request(path, method="DELETE")[0], 405)
+        self.assertEqual(self.request("/v1/tasks/sess-1", method="POST", body=TASK)[0], 405)
+        for sid in ("", "..", "../x", "a/b", "a b", "a" * 129):
+            self.assertEqual(self.request("/v1/tasks/" + sid)[0], 400)
+        self.assertEqual(self.request("/v1/tasks/sess-1"), (404, {"error": "unknown_session"}))
+        self.assertEqual(self.request(), (200, {"tasks": []}))
+        self.notifier.assert_not_called()
+
+    def test_bad_preset_or_unknown_keys_never_claim_a_session(self):
+        for preset in (None, 1, False, [], "", "-test", "WEB", "a/b", "x" * 65, "web\n"):
+            with self.subTest(preset=preset):
+                self.assertEqual(self.request(method="POST", body={**TASK, "build_preset": preset})[0], 400)
+        valid = {**TASK, "build_preset": "web-generic"}
+        for body in ({**valid, "auto_skills": False}, {k: v for k, v in valid.items() if k != "repo"}):
+            self.assertEqual(self.request(method="POST", body=body), (400, {"error": "unexpected top-level keys"}))
+        self.assertEqual(self.request(), (200, {"tasks": []}))
+
+    def test_preset_override_and_auto_skills_survive_resume(self):
+        with mock.patch.object(threading.Thread, "start", threading.Thread.run):
+            code, response = self.request(method="POST", body={**TASK, "build_preset": "web_custom"})
+        self.assertEqual((code, response), (202, {"session_id": "sess-1", "status": "accepted"}))
+        saved = self.store.load("sess-1")
+        self.assertTrue(saved["context"]["auto_skills"])
+        self.assertEqual(saved["context"]["build_preset"], "web_custom")
+        self.assertEqual(saved["context"]["skills"], ["containerize-python-web", "fix-ci-failure"])
+        path = "/v1/tasks/sess-1"
+        code, pending = self.request(path)
+        self.assertEqual((code, pending["status"]), (200, "ci_pending"))
+        for key in ("phase", "termination", "escalation_detail", "builds_used", "rounds_used", "tokens_used",
+                    "proposal", "ci_results", "human_todo_md", "trace"):
+            self.assertEqual(pending[key], saved[key])
+        self.assertEqual(self.store.load("sess-1"), saved)
+        self.assertEqual(self.request(), (200, {"tasks": [{
+            "session_id": "sess-1", "repo": TASK["repo"], "status": "ci_pending",
+            "termination": "ci_pending", "proposal": saved["proposal"]}]}))
+        self.assertEqual(self.request(DEFAULT_PATH, method="POST", body=wake())[0], 200)
+        code, completed = self.request(path)
+        self.assertEqual((code, completed["status"], completed["termination"]), (200, "completed", "success"))
+        self.assertEqual(completed["proposal"], {"pr_number": 7, "head_sha": SECOND_HEAD_SHA})
+        self.assertEqual(completed["trace"][-1]["node"], "finalize")
+        self.assertEqual([call[1] for call in self.bindings.builder.calls], ["web_custom", "web_custom"])
+        self.assertIn("containerize-python-web", self.bindings.model.calls[1][0].content)
+        self.assertEqual(self.notifier.call_count, 2)
+
+    def test_running_trace_and_sorted_list_include_archived_sessions(self):
+        self.store.save("archived", {"repo": "old", "termination": "success", "phase": "ci_read"})
+        with mock.patch.object(threading.Thread, "start", autospec=True) as start:
+            self.assertEqual(self.request(method="POST", body=TASK)[0], 202)
+        path = "/v1/tasks/sess-1"
+        running = {"session_id": "sess-1", "status": "running", "phase": "running",
+                   "termination": None, "trace": []}
+        self.assertEqual(self.request(path), (200, running))
+        self.assertEqual(self.request(), (200, {"tasks": [
+            {"session_id": "archived", "status": "completed", "termination": "success",
+             "repo": "old", "proposal": None},
+            {"session_id": "sess-1", "status": "running", "termination": None,
+             "repo": TASK["repo"], "proposal": None},
+        ]}))
+        trace = self.config.state_dir / "traces" / "sess-1.jsonl"
+        trace.parent.mkdir()
+        trace.write_bytes(b'{"node":"analyze","session_token":"hidden","proposed_diff":"private"}\n{"node":')
+        self.assertEqual(self.request(path), (200, {**running, "trace": [{"node": "analyze"}]}))
+        self.assertFalse(self.store.exists("sess-1"))
+        trace.unlink()
+        during_sync = []
+        self.notifier.side_effect = lambda state: during_sync.append((self.request(), self.request(path)))
+        start.call_args.args[0].run()
+        self.assertEqual(self.bindings.builder.calls[0][1], "web-generic")
+        self.assertEqual(self.request(path)[1]["status"], "ci_pending")
+        self.assertEqual(during_sync, [(self.request(), self.request(path))])
+
+    def test_status_excludes_credentials_diff_and_private_record_fields(self):
+        hidden = {"token": "private-token", "proposed_diff": "private-patch"}
+        proposal = {"pr_number": 7, "head_sha": PR_HEAD_SHA}
+        self.store.save("sess-1", {
+            **hidden, "context": {"secret": "private-context"}, "phase": "ci_read", "termination": "success",
+            "repo": "demo " + self.config.api_key, "proposal": {**proposal, **hidden},
+            "escalation_detail": self.config.broker_admin_token,
+            "human_todo_md": "password=private-password\nsk-private-model-key-12345678",
+            "ci_results": [{"state": "success", **hidden}],
+            "trace": [{"node": "sandbox_build", "summary": self.config.buildexecd_sessions["sess-1"], **hidden},
+                      {"node": "propose", "summary": "diff --git a/path b/path\n+private-line"}],
+        })
+        for path in ("/v1/tasks", "/v1/tasks/sess-1"):
+            code, data = self.request(path)
+            self.assertEqual(code, 200)
+            raw = json.dumps(data)
+            for value in ("private-", "proposed_diff", "diff --git", self.config.api_key,
+                          self.config.broker_admin_token, self.config.buildexecd_sessions["sess-1"]):
+                self.assertNotIn(value, raw)
+            self.assertEqual((data["tasks"][0] if "tasks" in data else data)["proposal"], proposal)
+
+
+class RuntimeConfigTest(_RuntimeFixture):
+    def test_preset_defaults_and_exact_grammar(self):
+        self.assertEqual(RuntimeConfig.from_env(self.base).build_preset, "student-app")
+        for preset in ("web-generic", "0", "a" * 64, "web_generic-1"):
+            config = RuntimeConfig.from_env({**self.base, "SHIPMATE_BUILD_PRESET": preset})
+            self.assertEqual(config.build_preset, preset)
+        for preset in ("", " ", "web ", "_bad", "WEB", "../web", "a" * 65, "web\n"):
+            with self.subTest(preset=preset), self.assertRaisesRegex(RuntimeConfigError, "SHIPMATE_BUILD_PRESET"):
+                RuntimeConfig.from_env({**self.base, "SHIPMATE_BUILD_PRESET": preset})
 
     def test_each_backend_is_selected_by_its_own_variable(self):
         config = RuntimeConfig.from_env(self.base)

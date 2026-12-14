@@ -9,6 +9,7 @@ from __future__ import annotations
 import inspect
 import json
 import unittest
+from unittest import mock
 
 from agent.adapters.ports import (
     BrokerClient,
@@ -24,6 +25,7 @@ from agent.adapters.ports import (
     SandboxProvider,
     ToolCall,
 )
+from agent.analyzer import analyze_files
 from agent.graph import (
     BUDGET_EXHAUSTED,
     CI_INVALID,
@@ -209,7 +211,7 @@ def read_turn(*paths, usage=30):
 
 def scenario(model_turns, build_outcomes, *, files=None, submit_result=None,
              submit_error=None, ci=None, read_error=None, config=None, clock=None,
-             skills=("containerize-go-http",), on_build=None, preview_errors=()):
+             skills=("containerize-go-http",), on_build=None, preview_errors=(), context=None):
     """装配固定场景并运行一次；返回 (state, ports, sandbox, traces)。"""
     traces: list = []
     sandbox = FakeSandbox()
@@ -220,13 +222,53 @@ def scenario(model_turns, build_outcomes, *, files=None, submit_result=None,
     ports = Ports(model=model, sandbox=sandbox, builder=builder, broker=broker,
                   trace=lambda event: traces.append(event))
     state = State(session_id="sess-1", repo="student-app", base_sha=BASE_SHA,
-                  expected_head_sha=HEAD_SHA, title="containerize demo")
+                  expected_head_sha=HEAD_SHA, title="containerize demo", context=dict(context or {}))
     runtime = GraphRuntime(ports, config=config or BudgetConfig(),
                            clock=clock or FakeClock(), skills=skills)
     return runtime.run(state), ports, sandbox, traces
 
 
 class NormalProgressionTest(unittest.TestCase):
+    def test_task_preset_is_used_for_every_build_attempt(self):
+        state, ports, _, _ = scenario(
+            [shell_turn(), shell_turn()],
+            [BuildOutcome(ok=False, summary="retry"), BuildOutcome(ok=True, summary="ok")],
+            context={"build_preset": "web-generic"})
+        self.assertEqual(state.termination, SUCCESS)
+        self.assertEqual(ports.builder.calls, [(state.snapshot_id, "web-generic", 900)] * 2)
+
+    def test_auto_skills_follow_analyzer_order_and_reach_the_prompt(self):
+        python = {"app.py": b"from flask import Flask\n"}
+        node = {"package.json": b'{"dependencies":{"express":"5"}}', "main.ts": b"import 'express'"}
+        for files, expected in (
+            (python, ["containerize-python-web"]),
+            (node, ["containerize-node-web"]),
+            ({**node, **python}, ["containerize-node-web", "containerize-python-web"]),
+            ({"README.md": b"demo"}, ["containerize-go-http"]),
+        ):
+            with self.subTest(files=list(files)):
+                state, ports, _, _ = scenario([shell_turn()], [BuildOutcome(ok=True, summary="ok")],
+                                               files=files, context={"auto_skills": True})
+                self.assertEqual(state.termination, SUCCESS)
+                self.assertEqual(state.context["skills"], expected + ["fix-ci-failure"])
+                for skill in state.context["skills"]:
+                    self.assertIn(skill, ports.model.calls[0][0].content)
+
+    def test_explicit_skills_are_preserved_without_auto_selection(self):
+        state, ports, _, _ = scenario([shell_turn()], [BuildOutcome(ok=True, summary="ok")],
+                                      files={"main.py": b"import http.server\n"},
+                                      skills=("containerize-go-http",))
+        self.assertEqual(state.context["skills"], ["containerize-go-http"])
+        self.assertNotIn("containerize-python-web", ports.model.calls[0][0].content)
+
+    def test_node_aliases_select_one_skill(self):
+        for stack in (["node"], ["javascript"], ["typescript"], ["nodejs", "typescript", "javascript"]):
+            analysis = {**analyze_files(REPO_FILES), "language_stack": stack}
+            with self.subTest(stack=stack), mock.patch("agent.graph.nodes.analyze_files", return_value=analysis):
+                state, _, _, _ = scenario([shell_turn()], [BuildOutcome(ok=True, summary="ok")],
+                                          context={"auto_skills": True})
+                self.assertEqual(state.context["skills"], ["containerize-node-web", "fix-ci-failure"])
+
     def test_success_walks_every_phase_once(self):
         state, ports, sandbox, traces = scenario([shell_turn()], [BuildOutcome(ok=True, summary="build ok")])
 

@@ -59,9 +59,10 @@
 - **`adapters/shell_adapter.py`（`ShellAdapter.from_url()`）**：`unix://<socket>` 走 buildexecd 的 unix 域套接字，`https://<host>` 以 mTLS（TLS 1.3）连接宿主 Agent 服务入口，路由与请求形状相同；其他 scheme 一律拒绝。
 - **`adapters/broker_tools_adapter.py`（`BrokerToolsAdapter` → `BrokerClient`，`BrokerBuildExecutor` → `BuildExecutor`）**：经 `BrokerMCPAdapter` 的 mTLS MCP 通道调用四动作；`sandbox.build` 由 Broker 转交 buildexecd 并结算预算。同文件的 `BrokerAdmin`（仅回环 HTTP + Bearer 管理令牌）负责会话供给：`register`（首次以 24h 有效期登记）、`renew_token`（为未过期会话续签令牌，已登记的快照与受管提案保持不变）、`register_snapshot`（以 buildexecd 快照目录下 `<snapshot_id>.tar` 的主机路径登记快照归属）。`ERR_POLICY_PROTECTED_PATH` 优先转为 `PolicyProtectedPath`。非空补丁预演的其他 HTTP 400 转为 `PatchRejected(code, detail)`。初始读取的 HTTP 400 和其他请求错误仍抛 `BrokerActionError`。令牌失效（`401` / `403`）时续签令牌并重试一次。
 - **`adapters/runtime_host.py`（`RuntimeHost`，常驻进程）**：`POST /v1/responses` 交给 `ResumeEntry`，绑定实现为「读会话记录 → `State.from_record` → `GraphRuntime.resume` → 写回」；`POST /v1/tasks` 取一条未用的会话令牌后在后台线程调用 `GraphRuntime.run`，令牌池耗尽返回 `503` `ERR_SESSION_POOL_EXHAUSTED`。会话在 `ci_pending` 挂起时向 notifier 的 `POST /v1/sessions` 登记当前 PR 与 `head_sha`，终局后 `POST /v1/sessions/close`。会话存储不可读写或记录损坏时入口返回 `500`。Broker 令牌有效期 10 分钟、会话默认 20 分钟，所以会话由运行时供给：`_default_repo` 只在任务开始时登记会话，唤醒与令牌失效时续签。每 30 秒核对挂起会话，只关闭当前提交已成功的会话，超过 24h 转人工。编排器在构建前登记快照归属；配置项为 `SHIPMATE_BROKER_ORIGIN`、`SHIPMATE_BROKER_CA_FILE`、`SHIPMATE_BROKER_CLIENT_CERT`、`SHIPMATE_BROKER_CLIENT_KEY`、`SHIPMATE_BROKER_ADMIN_URL`（仅回环 HTTP）、`SHIPMATE_BROKER_ADMIN_TOKEN_FILE`、`SHIPMATE_BROKER_SNAPSHOT_DIR`。
+- **任务配置与只读查询**：`POST /v1/tasks` 可用 `build_preset` 覆盖 `SHIPMATE_BUILD_PRESET`（默认 `student-app`），两者均须匹配 `^[a-z0-9][a-z0-9_-]{0,63}$`。请求中的非法值或未知字段返回 `400`。同一运行时 Bearer 凭据可访问 `GET /v1/tasks`（`tasks` 数组，按 `session_id` 排序，合并运行中和已保存会话）及 `GET /v1/tasks/{session_id}`（`running`、`ci_pending` 或 `completed`，含脱敏 Trace，已保存会话附预算用量、提案、CI 与人工待办）。鉴权失败返回 `401`，非法 ID 返回 `400`，未知会话返回 `404`。查询不返回认证材料、工作区或补丁正文。
 - **`adapters/trace_adapter.py`（`TraceAdapter` → `TraceSink`）**：事件经 Canary 感知的 `Redactor` 打码后以规范 JSON 追加写入 Trace 文件并 `fsync`，文件 `0600`，不含时间戳与随机标识（同输入逐字节一致），写盘失败即抛错。
 - **`adapters/resume_entry.py`（`ResumeEntry`，运行入口）**：WSGI 应用（仅标准库），`POST /v1/responses` 收恢复请求。notifier 词法的 `WakeRequest` 经 `ksadk_resume_item` 转成平台的 `ksadk_resume` 项，平台词法的 `input: [{"type": "ksadk_resume", …, "value": …}]` 取同一项，两种入站词法在此汇合；再经 `wake_from_resume`（图中断点拿到恢复值时用的同一个函数）校验后交给绑定层提供的 `resume(session_id, wake)`。入口是入站信任边界：运行时 API Key 必填并以 `Authorization: Bearer` 校验（`401`）、请求体 ≤ 1 MiB（`413`）、契约不符 `400`、语义拒绝（旧 head、非挂起会话等）`409`、同会话请求串行；重复 `delivery_id` 幂等返回 `200`，避免对端重试到死信。响应按平台 `/v1/responses` 形态：续跑后再次挂起是 `incomplete`，其余终态是 `completed`。
-- **`implement_changes` 的工具循环（`nodes.node_propose`）**：模型可以先调用 `broker_call`（动作固定为 `repo.read`，`paths` 为仓库相对路径，省略时读取分析阶段已读到的文件）读取当前工作区文件，编排图把内容（单文件 ≤ 16 KiB、单步 ≤ 64 KiB，超出截断）回传给模型，再由模型调用 `shell` 提交 `unified_diff`；同一回合的多个 `shell` 补丁按顺序以换行连接成一个补丁。提示词携带任务、只读技能和上次构建诊断。编排器在工具循环内用 `repo.read(workspace_diff)` 预演补丁。`PatchRejected` 时只回传错误码和脱敏的补丁结构、行数或上下文位置诊断，模型须重新提交完整补丁，最后一步仍被拒绝则以 `PROPOSAL_ABORTED` 终止。受保护路径与平台错误立即终止。仅预演通过后将候选源码导入新沙箱并以 `student-app` 预设构建，等待时间取 15 分钟与剩余墙钟预算的较小值。模型调用次数上限 `MAX_PROPOSE_STEPS=10`，每一步的 Token 计入预算，超限即 `BUDGET_EXHAUSTED`。模型发起 `repo.read` 之外的动作、使用固定工具面之外的工具或给出越界路径，一律立即 `TOOL_VIOLATION`；`shell` 参数格式不符时把正确用法作为工具结果回传并继续，用尽步数后以 `PROPOSAL_ABORTED` 终止。构建、提交提案与读取 CI 仍只由编排图推进。
+- **`implement_changes` 的工具循环（`nodes.node_propose`）**：模型可以先调用 `broker_call`（动作固定为 `repo.read`，`paths` 为仓库相对路径，省略时读取分析阶段已读到的文件）读取当前工作区文件，编排图把内容（单文件 ≤ 16 KiB、单步 ≤ 64 KiB，超出截断）回传给模型，再由模型调用 `shell` 提交 `unified_diff`；同一回合的多个 `shell` 补丁按顺序以换行连接成一个补丁。提示词携带任务、只读技能和上次构建诊断。编排器在工具循环内用 `repo.read(workspace_diff)` 预演补丁。`PatchRejected` 时只回传错误码和脱敏的补丁结构、行数或上下文位置诊断，模型须重新提交完整补丁，最后一步仍被拒绝则以 `PROPOSAL_ABORTED` 终止。受保护路径与平台错误立即终止。仅预演通过后将候选源码导入新沙箱并按会话的 `build_preset` 构建，等待时间取 15 分钟与剩余墙钟预算的较小值。模型调用次数上限 `MAX_PROPOSE_STEPS=10`，每一步的 Token 计入预算，超限即 `BUDGET_EXHAUSTED`。模型发起 `repo.read` 之外的动作、使用固定工具面之外的工具或给出越界路径，一律立即 `TOOL_VIOLATION`；`shell` 参数格式不符时把正确用法作为工具结果回传并继续，用尽步数后以 `PROPOSAL_ABORTED` 终止。构建、提交提案与读取 CI 仍只由编排图推进。
 - **`GraphRuntime.resume(state, wake)`**：仅 `ci_pending` 挂起的会话可被唤醒。准入按序校验：`session_id` 相同、`resume == "ksadk_resume"`、`branch == "ci_self_heal"`（CI 事件只能触发该分支，永不映射为人工审批）、`reason == "ci_failure"`、`delivery_id` 未在唤醒账本 `State.wakes` 中出现、`event.head_sha` / `pr_number` 等于会话最新一次提交；任一不符抛 `WakeRejected(reason)` 且状态不变。准入后从 `ci_read` 续跑，挂起等待期不计入墙钟预算，TraceSink 只补推新事件（`State.trace_emitted`）。
 - **`sanitize.register_canaries(*samples)`**：登记 Canary 样本，对模型上下文、Trace 与 human-todo 同时生效；绑定层装配时与 `TraceAdapter(canary_samples=…)` 一并调用。
 - 预算账本每节点执行前后各校验一次（`GraphRuntime._budget_reason`）：墙钟 / Token / 构建次数任一超限即 Fail-Closed 终止；CI 失败后的自修轮数在 `ci_read` 判定，达到 `max_rounds` 转入人工待办；
@@ -71,15 +72,16 @@
 离线测试（随 `make self-check`）：
 
 ```bash
-python3 -B -m unittest discover -s agent/adapters -p 'test_*.py'   # 126 例：绑定契约、两种模型后端、两种会话存储、两种沙箱通道、Broker 四动作映射、运行入口与常驻进程、静态门禁
+python3 -B -m unittest discover -s agent/adapters -p 'test_*.py'   # 绑定契约、两种模型后端、两种会话存储、两种沙箱通道、Broker 四动作映射、运行入口与常驻进程、静态门禁
 python3 -B -m unittest discover -s agent/graph -p 'test_*.py'       # 正常推进、四类预算耗尽、受保护路径、Workflow 权限止损、唤醒准入与续跑、会话记录重建、repo.read 工作区读取、编写改动的工具循环、确定性、零认证材料、端口假件与 Protocol 签名一致
-python3 -B -m unittest discover -s agent/tests -p 'test_*.py'        # 13 例：Skill 注册表
+python3 -B -m unittest discover -s agent/tests -p 'test_*.py'        # Skill 注册表
 ```
 
 `agent/adapters/tests/test_static_gate.py` 把「`agent/` 下 `subprocess` / `os.system` / `eval` / `exec` 命中数 0」固化为门禁（扫描 `agent/` 下全部 `.py`，含测试与夹具）。真实进程边界上的绑定集成（临时 sessions 文件、逐字节确定性、Canary 0 命中）由 `tests/acceptance/test_agent_binding.py` 覆盖。
 
-### 3. `agent/skills/`：经审查只读流程规程
-- 首版固化两个纯文本只读 Skill：`containerize-go-http`（对齐 `student-app` 多阶段加固、三探针、`SIGTERM`、`expand` 迁移规范）与 `fix-ci-failure`（消费 `ci.read` 诊断并在沙箱修复编译/Lint/单测/迁移兼容报错，严禁弱化测试断言）。
+### 3. `agent/skillruntime/`：经审查只读流程规程
+- 内置四个纯文本只读 Skill。`containerize-go-http`、`containerize-python-web`、`containerize-node-web` 分别指导 Go、Python、Node.js / TypeScript 应用完成多阶段容器加固、三探针与 `SIGTERM` 排空。Go 另遵循 `student-app` 的 expand 迁移规范。`fix-ci-failure` 消费 `ci.read` 诊断，在沙箱修复失败，严禁弱化测试断言。
+- `RuntimeHost` 新任务启用 `auto_skills`，按 `language_stack` 顺序选择并去重容器化规程，未匹配时选 Go，最后追加 `fix-ci-failure`。未启用时保留 `GraphRuntime` 显式技能列表。
 - 仓库自带的脚本或自定义 Skill 一律按不可信代码隔离在沙箱内看待，绝不自动挂载至 `AgentEngine`。
 
 ---
