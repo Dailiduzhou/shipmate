@@ -54,6 +54,7 @@ type config struct {
 	egressListen           string
 	egressAllowedHosts     hostListFlag
 	egressMaxResponseBytes int64
+	egressTimeout          time.Duration
 	predownloads           predownloadFlag
 	predownloadFiles       hostListFlag
 	ociImageFiles          hostListFlag
@@ -85,7 +86,7 @@ func (c *config) fillDefaults() {
 	}
 	c.sandbox.fillDefaults()
 	if c.egressMaxResponseBytes <= 0 {
-		c.egressMaxResponseBytes = 256 << 20
+		c.egressMaxResponseBytes = 64 << 20
 	}
 }
 
@@ -150,6 +151,7 @@ func loadConfig(args []string) (config, error) {
 	fs.Var(&cfg.egressAllowedHosts, "egress-allow-host", "allowed package source hostname (repeatable)")
 	// 宿主内存仅 ~1.9G，256MiB 单响应风险过大；64MiB 为受限内存宿主默认。
 	fs.Int64Var(&cfg.egressMaxResponseBytes, "egress-max-response-bytes", 64<<20, "maximum proxied response size")
+	fs.DurationVar(&cfg.egressTimeout, "egress-timeout", 5*time.Minute, "timeout for each upstream predownload request")
 	fs.Var(&cfg.predownloadFiles, "predownload-file", "predownload JSON spec path (repeatable)")
 	fs.Var(&cfg.ociImageFiles, "oci-image", "OCI image JSON spec path (repeatable)")
 	if err := fs.Parse(args); err != nil {

@@ -186,6 +186,9 @@ func NewExecutor(cfg Config) (*Executor, error) {
 	if err := os.MkdirAll(filepath.Join(cfg.RootDir, "jobs"), 0o700); err != nil {
 		return nil, fmt.Errorf("builder: create jobs root: %w", err)
 	}
+	if err := ensurePreloadCacheDir(cfg.PreloadCacheDir); err != nil {
+		return nil, fmt.Errorf("builder: prepare preload cache: %w", err)
+	}
 	return &Executor{cfg: cfg, store: store, runner: ExecRunner{},
 		jobs: map[JobID]*job{}, byKey: map[string]JobID{}}, nil
 }

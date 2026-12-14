@@ -223,3 +223,139 @@ func TestOfflineModuleFiles(t *testing.T) {
 		t.Fatal("existing proxy path must be rejected")
 	}
 }
+
+func checkCachedArtifact(t *testing.T, cachePath, target string, want []byte) {
+	t.Helper()
+	info, err := os.Lstat(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobInfo, err := os.Lstat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm() != 0o400 || !os.SameFile(info, jobInfo) {
+		t.Fatalf("expected read-only cache hard link: %v %v", info, jobInfo)
+	}
+	if body, err := os.ReadFile(target); err != nil || string(body) != string(want) {
+		t.Fatalf("unexpected target %q: %v", body, err)
+	}
+}
+
+func TestPredownloadVerifiedCache(t *testing.T) {
+	const name = "example.org/pkg/@v/v1.0.0.mod"
+	body := []byte("module example.org/pkg\n")
+	artifact := PreloadArtifact{URL: "https://proxy.golang.org/" + name, SHA256: fmt.Sprintf("%x", sha256.Sum256(body))}
+	upstream := &stubRegistryTransport{responses: map[string]stubRegistryResponse{
+		"/" + name: {status: http.StatusOK, body: body},
+	}}
+	cfg := DefaultConfig(t.TempDir())
+	if cfg.PreloadCacheDir != filepath.Join(cfg.RootDir, "preload-cache") {
+		t.Fatalf("cache dir = %q", cfg.PreloadCacheDir)
+	}
+	proxy, err := NewEgressProxy(EgressProxyConfig{
+		AllowedHosts: []string{"proxy.golang.org"}, MaxResponseBytes: 1024, Transport: upstream,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.EgressProxy = proxy
+	cfg.Predownloads = []PreloadArtifact{artifact}
+	cachePath := filepath.Join(cfg.PreloadCacheDir, artifact.SHA256)
+	run := func(wantCalls int32) {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.Mkdir(filepath.Join(dir, "context"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		e := &Executor{cfg: cfg}
+		if err := e.predownloadStage(&job{dir: dir, ctx: context.Background()}); err != nil {
+			t.Fatal(err)
+		}
+		if got := upstream.calls.Swap(0); got != wantCalls {
+			t.Fatalf("upstream calls = %d, want %d", got, wantCalls)
+		}
+		checkCachedArtifact(t, cachePath, filepath.Join(dir, "content", artifact.SHA256), body)
+		checkCachedArtifact(t, cachePath, filepath.Join(dir, "context", ".shipmate-goproxy", name), body)
+	}
+	run(1)
+	run(0)
+	if info, err := os.Stat(cfg.PreloadCacheDir); err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("cache permissions = %v, %v", info, err)
+	}
+	if err := writePreloadArtifact(cachePath, []byte(strings.Repeat("x", len(body)))); err != nil {
+		t.Fatal(err)
+	}
+	run(1)
+	run(0)
+	valid := filepath.Join(t.TempDir(), "valid")
+	if err := os.Rename(cachePath, valid); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(valid, cachePath); err != nil {
+		t.Fatal(err)
+	}
+	run(1)
+	if err := os.Remove(cachePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(cachePath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	run(1)
+}
+
+func TestPredownloadIncompleteStreamIsNotCached(t *testing.T) {
+	cfg := DefaultConfig(t.TempDir())
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte("abc")))
+	cfg.Predownloads = []PreloadArtifact{{URL: "https://mirror.example/pkg", SHA256: digest}}
+	proxy, err := NewEgressProxy(EgressProxyConfig{
+		AllowedHosts: []string{"mirror.example"}, MaxResponseBytes: 1024,
+		Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			resp := httptest.NewRecorder()
+			resp.Header().Set("Content-Length", "6")
+			_, _ = resp.WriteString("abc")
+			return resp.Result(), nil
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.EgressProxy = proxy
+	e := &Executor{cfg: cfg}
+	dir := t.TempDir()
+	if err := e.predownloadStage(&job{dir: dir, ctx: context.Background()}); err == nil || !strings.Contains(err.Error(), "transfer failed") {
+		t.Fatalf("short read error = %v", err)
+	}
+	for _, path := range []string{cfg.PreloadCacheDir, filepath.Join(dir, "content")} {
+		if entries, err := os.ReadDir(path); err != nil || len(entries) != 0 {
+			t.Fatalf("partial files in %s: %v %v", path, entries, err)
+		}
+	}
+}
+
+func TestPreloadCopyUsesVerifiedFileAfterReplacement(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "entry")
+	if err := writePreloadArtifact(path, []byte("original")); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := writePreloadArtifact(path, []byte("replaced")); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(dir, "target")
+	if err := linkOrCopyPreload(f, target); err != nil {
+		t.Fatal(err)
+	}
+	if body, err := os.ReadFile(target); err != nil || string(body) != "original" {
+		t.Fatalf("copied replacement: %q %v", body, err)
+	}
+	if info, err := os.Stat(target); err != nil || info.Mode().Perm() != 0o400 {
+		t.Fatalf("copy mode: %v %v", info, err)
+	}
+}

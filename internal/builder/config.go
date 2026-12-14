@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"regexp"
 	"time"
 
@@ -61,15 +62,17 @@ type Config struct {
 	// Prober 对候选容器内部端点执行黑盒探测。
 	Prober Prober
 	// Predownloads 是构建前写入作业私有 content store 的受信对象。
-	Predownloads []PreloadArtifact
-	OCIImages    []OCIImageSpec
-	EgressProxy  *EgressProxy
+	Predownloads    []PreloadArtifact
+	PreloadCacheDir string // 空值禁用跨作业缓存
+	OCIImages       []OCIImageSpec
+	EgressProxy     *EgressProxy
 }
 
 // DefaultConfig 只填工程常量；Presets 与 Prober 必须由调用方显式提供。
 func DefaultConfig(rootDir string) Config {
 	return Config{
 		RootDir:              rootDir,
+		PreloadCacheDir:      filepath.Join(rootDir, "preload-cache"),
 		JobBudget:            sandbox.DefaultExecBudget(),
 		JobDeadline:          30 * time.Minute,
 		SnapshotLimits:       sandbox.DefaultArchiveLimits(),

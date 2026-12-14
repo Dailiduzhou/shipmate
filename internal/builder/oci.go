@@ -94,10 +94,27 @@ func RequiredJSON(obj map[string]json.RawMessage, key string) (json.RawMessage, 
 	return raw, nil
 }
 
+func validateOptionalAnnotations(obj map[string]json.RawMessage) error {
+	raw, ok := obj["annotations"]
+	if !ok || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return nil
+	}
+	var annotations map[string]string
+	if err := json.Unmarshal(raw, &annotations); err != nil {
+		return fmt.Errorf("annotations must be a string map")
+	}
+	return nil
+}
+
 func parseOCIDescriptor(data []byte) (ociDescriptor, error) {
 	var out ociDescriptor
-	obj, err := DecodeExactObject(data, map[string]bool{"mediaType": true, "digest": true, "size": true})
+	obj, err := DecodeExactObject(data, map[string]bool{
+		"mediaType": true, "digest": true, "size": true, "annotations": true,
+	})
 	if err != nil {
+		return out, err
+	}
+	if err := validateOptionalAnnotations(obj); err != nil {
 		return out, err
 	}
 	for _, field := range []struct {
@@ -128,9 +145,12 @@ func parseOCIDescriptor(data []byte) (ociDescriptor, error) {
 func parseOCIManifest(data []byte) (ociManifestDocument, error) {
 	var out ociManifestDocument
 	root, err := DecodeExactObject(data, map[string]bool{
-		"schemaVersion": true, "mediaType": true, "config": true, "layers": true,
+		"schemaVersion": true, "mediaType": true, "config": true, "layers": true, "annotations": true,
 	})
 	if err != nil {
+		return out, err
+	}
+	if err := validateOptionalAnnotations(root); err != nil {
 		return out, err
 	}
 	rawVersion, err := RequiredJSON(root, "schemaVersion")
@@ -174,11 +194,13 @@ func parseOCIManifest(data []byte) (ociManifestDocument, error) {
 }
 
 // WriteOCIImageLayout 下载并核验全部对象后写入标准 OCI Image Layout。
-// manifest 本体保留在内存做绑定校验；config 与 layers 流式落盘（边写边
-// 校验 sha256 与 manifest 声明的 size），全部通过后才同设备 rename 写入
-// 布局目录。下载、校验或绑定失败时 staging 清理、布局目录零残留；该目录
-// 不是 BuildKit 的元数据数据库，后续导入必须显式执行。
 func WriteOCIImageLayout(ctx context.Context, dir string, spec OCIImageSpec, proxy *EgressProxy) error {
+	return WriteOCIImageLayoutWithCache(ctx, dir, spec, proxy, "")
+}
+
+// WriteOCIImageLayoutWithCache 复用已校验的对象，每次重新解析清单并校验绑定。
+// 所有对象在布局目录内暂存，校验通过后再发布 blobs/sha256。
+func WriteOCIImageLayoutWithCache(ctx context.Context, dir string, spec OCIImageSpec, proxy *EgressProxy, cacheDir string) error {
 	if proxy == nil {
 		return fmt.Errorf("%w: EgressProxy is required for OCI download", ErrInvalidSpec)
 	}
@@ -189,7 +211,29 @@ func WriteOCIImageLayout(ctx context.Context, dir string, spec OCIImageSpec, pro
 			return err
 		}
 	}
-	manifestBody, err := fetchRegistryArtifact(ctx, proxy, spec.Manifest)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	if len(entries) != 0 {
+		return fmt.Errorf("%w: OCI layout directory must be empty", sandbox.ErrStateConflict)
+	}
+	if err := ensurePreloadCacheDir(cacheDir); err != nil {
+		return err
+	}
+	staging, err := stagingDir(dir)
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(staging)
+	manifestPath := filepath.Join(staging, spec.Manifest.SHA256)
+	if err := materializePreload(ctx, proxy, spec.Manifest, -1, manifestPath, cacheDir, true); err != nil {
+		return err
+	}
+	manifestBody, err := os.ReadFile(manifestPath)
 	if err != nil {
 		return err
 	}
@@ -211,16 +255,6 @@ func WriteOCIImageLayout(ctx context.Context, dir string, spec OCIImageSpec, pro
 			return fmt.Errorf("oci layer sha256:%s has unsupported mediaType", spec.Layers[i].SHA256)
 		}
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return err
-	}
-	if len(entries) != 0 {
-		return fmt.Errorf("%w: OCI layout directory must be empty", sandbox.ErrStateConflict)
-	}
 	blobs := []struct {
 		artifact PreloadArtifact
 		size     int64
@@ -233,18 +267,19 @@ func WriteOCIImageLayout(ctx context.Context, dir string, spec OCIImageSpec, pro
 			size     int64
 		}{spec.Layers[i], layer.Size})
 	}
-	staging, err := stagingDir(dir)
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(staging)
-	staged := make([]string, 0, len(blobs))
+	staged := map[string]int64{spec.Manifest.SHA256: int64(len(manifestBody))}
 	for _, blob := range blobs {
-		path, err := streamPreloadArtifactToFile(ctx, proxy, blob.artifact, blob.size, staging)
-		if err != nil {
+		digest := blob.artifact.SHA256
+		if size, ok := staged[digest]; ok {
+			if size != blob.size {
+				return fmt.Errorf("oci size mismatch for sha256:%s", digest)
+			}
+			continue
+		}
+		if err := materializePreload(ctx, proxy, blob.artifact, blob.size, filepath.Join(staging, digest), cacheDir, true); err != nil {
 			return err
 		}
-		staged = append(staged, path)
+		staged[digest] = blob.size
 	}
 	if manifest.Config.Digest != "sha256:"+spec.Config.SHA256 {
 		return fmt.Errorf("oci config binding mismatch for sha256:%s", spec.Config.SHA256)
@@ -255,15 +290,10 @@ func WriteOCIImageLayout(ctx context.Context, dir string, spec OCIImageSpec, pro
 		}
 	}
 	blobDir := filepath.Join(dir, "blobs", "sha256")
-	if err := os.MkdirAll(blobDir, 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(blobDir), 0o700); err != nil {
 		return err
 	}
-	for i, blob := range blobs {
-		if err := os.Rename(staged[i], filepath.Join(blobDir, blob.artifact.SHA256)); err != nil {
-			return err
-		}
-	}
-	if err := writePreloadArtifact(filepath.Join(blobDir, spec.Manifest.SHA256), manifestBody); err != nil {
+	if err := os.Rename(staging, blobDir); err != nil {
 		return err
 	}
 	if err := writePreloadArtifact(filepath.Join(dir, "oci-layout"),

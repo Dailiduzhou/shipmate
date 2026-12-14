@@ -13,6 +13,7 @@ import (
 type EgressProxyConfig struct {
 	AllowedHosts     []string
 	MaxResponseBytes int64
+	Timeout          time.Duration
 	// AllowHTTP 仅供本地无秘密回环测试；生产预下载使用 HTTPS。
 	AllowHTTP bool
 	// ForwardAuthorization 仅用于受信 Registry 流程生成的 Bearer token。
@@ -52,6 +53,9 @@ func NewEgressProxy(cfg EgressProxyConfig) (*EgressProxy, error) {
 	if transport == nil {
 		transport = RestrictedTransport()
 	}
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = 30 * time.Second
+	}
 	proxy := &EgressProxy{
 		allowed:         allowed,
 		max:             cfg.MaxResponseBytes,
@@ -61,7 +65,7 @@ func NewEgressProxy(cfg EgressProxyConfig) (*EgressProxy, error) {
 	}
 	proxy.client = &http.Client{
 		Transport: transport,
-		Timeout:   30 * time.Second,
+		Timeout:   cfg.Timeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if !proxy.followRedirects {
 				return http.ErrUseLastResponse
@@ -92,22 +96,29 @@ func (p *EgressProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.serveConnect(w, r)
 		return
 	}
+	if err := p.serveRequest(w, r); err != nil {
+		// 响应头已发送，断开连接以标记传输中断。
+		panic(http.ErrAbortHandler)
+	}
+}
+
+func (p *EgressProxy) serveRequest(w http.ResponseWriter, r *http.Request) error {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "ERR_EGRESS_METHOD", http.StatusMethodNotAllowed)
-		return
+		return nil
 	}
 	if _, ok := p.allowed[strings.ToLower(r.URL.Hostname())]; !ok {
 		http.Error(w, "ERR_EGRESS_DENIED", http.StatusForbidden)
-		return
+		return nil
 	}
 	if r.URL.User != nil || (r.URL.Scheme != "https" && !(p.http && r.URL.Scheme == "http")) {
 		http.Error(w, "ERR_EGRESS_DENIED", http.StatusForbidden)
-		return
+		return nil
 	}
 	out, err := http.NewRequestWithContext(r.Context(), r.Method, r.URL.String(), nil)
 	if err != nil {
 		http.Error(w, "ERR_EGRESS_UPSTREAM", http.StatusBadGateway)
-		return
+		return nil
 	}
 	out.Header.Set("User-Agent", "shipmate-predownloader/1.0")
 	if p.forwardAuth {
@@ -116,34 +127,46 @@ func (p *EgressProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	resp, err := p.client.Do(out)
 	if err != nil {
 		http.Error(w, "ERR_EGRESS_UPSTREAM", http.StatusBadGateway)
-		return
+		return nil
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		http.Error(w, "ERR_EGRESS_REDIRECT", http.StatusBadGateway)
-		return
+		return nil
 	}
 	if resp.ContentLength > p.max {
 		http.Error(w, "ERR_EGRESS_TOO_LARGE", http.StatusBadGateway)
-		return
+		return nil
+	}
+	if r.Method == http.MethodHead {
+		copyEndToEndHeaders(w.Header(), resp.Header)
+		w.WriteHeader(resp.StatusCode)
+		return nil
+	}
+	if resp.ContentLength >= 0 {
+		copyEndToEndHeaders(w.Header(), resp.Header)
+		w.Header().Set("Content-Length", fmt.Sprint(resp.ContentLength))
+		w.WriteHeader(resp.StatusCode)
+		n, err := io.Copy(w, io.LimitReader(resp.Body, resp.ContentLength))
+		if err == nil && n != resp.ContentLength {
+			return io.ErrUnexpectedEOF
+		}
+		return err
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, p.max+1))
 	if err != nil {
 		http.Error(w, "ERR_EGRESS_UPSTREAM", http.StatusBadGateway)
-		return
+		return nil
 	}
 	if int64(len(body)) > p.max {
 		http.Error(w, "ERR_EGRESS_TOO_LARGE", http.StatusBadGateway)
-		return
+		return nil
 	}
 	copyEndToEndHeaders(w.Header(), resp.Header)
-	if r.Method == http.MethodGet {
-		w.Header().Set("Content-Length", fmt.Sprint(len(body)))
-	}
+	w.Header().Set("Content-Length", fmt.Sprint(len(body)))
 	w.WriteHeader(resp.StatusCode)
-	if r.Method == http.MethodGet {
-		_, _ = w.Write(body)
-	}
+	_, err = w.Write(body)
+	return err
 }
 
 // serveConnect 实现白名单 CONNECT 隧道：仅允许目标主机名在 allowlist 内、

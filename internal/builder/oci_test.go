@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -30,10 +31,12 @@ type stubRegistryResponse struct {
 }
 
 type stubRegistryTransport struct {
+	calls     atomic.Int32
 	responses map[string]stubRegistryResponse
 }
 
 func (s *stubRegistryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	s.calls.Add(1)
 	resp, ok := s.responses[req.URL.Path]
 	if !ok {
 		return &http.Response{
@@ -294,5 +297,163 @@ func TestWriteOCIImageLayoutRejectsSizeMismatch(t *testing.T) {
 	entries, _ := os.ReadDir(dir)
 	if len(entries) != 0 {
 		t.Fatalf("size mismatch produced layout files: %v", entries)
+	}
+}
+
+func TestWriteOCIImageLayoutVerifiedCache(t *testing.T) {
+	f := newOCIFixture(t)
+	proxy := f.proxy(t)
+	upstream := proxy.client.Transport.(*stubRegistryTransport)
+	cache := filepath.Join(t.TempDir(), "cache")
+	spec := OCIImageSpec{Manifest: f.manifest, Config: f.config, Layers: f.layers}
+	objects := map[string]PreloadArtifact{"manifest": f.manifest, "config": f.config, "layer1": f.layers[0], "layer2": f.layers[1]}
+	run := func(wantCalls int32) {
+		t.Helper()
+		dir := t.TempDir()
+		if err := WriteOCIImageLayoutWithCache(context.Background(), dir, spec, proxy, cache); err != nil {
+			t.Fatal(err)
+		}
+		if got := upstream.calls.Swap(0); got != wantCalls {
+			t.Fatalf("upstream calls = %d, want %d", got, wantCalls)
+		}
+		for name, artifact := range objects {
+			target := filepath.Join(dir, "blobs", "sha256", artifact.SHA256)
+			checkCachedArtifact(t, filepath.Join(cache, artifact.SHA256), target, f.contents[name])
+		}
+	}
+	run(4)
+	run(0)
+	for name, artifact := range objects {
+		bad := bytes.Repeat([]byte("x"), len(f.contents[name]))
+		if err := writePreloadArtifact(filepath.Join(cache, artifact.SHA256), bad); err != nil {
+			t.Fatal(err)
+		}
+		run(1)
+	}
+	run(0)
+
+	// 两层长度相同且均已缓存，交换顺序仍须拒绝。
+	spec.Layers = []PreloadArtifact{f.layers[1], f.layers[0]}
+	dir := t.TempDir()
+	err := WriteOCIImageLayoutWithCache(context.Background(), dir, spec, proxy, cache)
+	if err == nil || !strings.Contains(err.Error(), "binding mismatch") || upstream.calls.Load() != 0 {
+		t.Fatalf("cached layer binding: err=%v requests=%d", err, upstream.calls.Load())
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatalf("invalid layout left files: %v %v", entries, err)
+	}
+}
+
+func TestWriteOCIImageLayoutCachedSizeMismatch(t *testing.T) {
+	f := newOCIFixture(t)
+	marker := fmt.Sprintf(`"size":%d`, len(f.contents["layer1"]))
+	f.contents["manifest"] = bytes.Replace(f.contents["manifest"], []byte(marker), []byte(`"size":99`), 1)
+	f.manifest.SHA256 = fmt.Sprintf("%x", sha256.Sum256(f.contents["manifest"]))
+	proxy := f.proxy(t)
+	cache := t.TempDir()
+	for name, artifact := range map[string]PreloadArtifact{"manifest": f.manifest, "config": f.config, "layer1": f.layers[0]} {
+		if err := writePreloadArtifact(filepath.Join(cache, artifact.SHA256), f.contents[name]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	spec := OCIImageSpec{Manifest: f.manifest, Config: f.config, Layers: f.layers}
+	err := WriteOCIImageLayoutWithCache(context.Background(), t.TempDir(), spec, proxy, cache)
+	if err == nil || !strings.Contains(err.Error(), "size mismatch") {
+		t.Fatalf("cached size mismatch accepted: %v", err)
+	}
+	if calls := proxy.client.Transport.(*stubRegistryTransport).calls.Load(); calls != 1 {
+		t.Fatalf("expected one refetch, got %d", calls)
+	}
+	if _, err := os.Lstat(filepath.Join(cache, f.layers[0].SHA256)); !os.IsNotExist(err) {
+		t.Fatalf("wrong-sized layer remained cached: %v", err)
+	}
+}
+
+func TestConcurrentOCIPreloadCache(t *testing.T) {
+	f := newOCIFixture(t)
+	proxy := f.proxy(t)
+	cache := filepath.Join(t.TempDir(), "cache")
+	image := OCIImageSpec{Manifest: f.manifest, Config: f.config, Layers: f.layers}
+	e := &Executor{cfg: Config{PreloadCacheDir: cache, OCIImages: []OCIImageSpec{image}, EgressProxy: proxy}}
+	run := func(t *testing.T) {
+		t.Helper()
+		dir := t.TempDir()
+		if err := e.predownloadStage(&job{ctx: context.Background(), dir: dir}); err != nil {
+			t.Fatal(err)
+		}
+		for _, artifact := range append([]PreloadArtifact{f.manifest, f.config}, f.layers...) {
+			path := filepath.Join(dir, "oci-images", f.manifest.SHA256, "blobs", "sha256", artifact.SHA256)
+			data, err := os.ReadFile(path)
+			if err != nil || fmt.Sprintf("%x", sha256.Sum256(data)) != artifact.SHA256 {
+				t.Fatalf("invalid job blob %s: %v", artifact.SHA256, err)
+			}
+		}
+	}
+	t.Run("publish", func(t *testing.T) {
+		for i := 0; i < 4; i++ {
+			t.Run("job", func(t *testing.T) {
+				t.Parallel()
+				run(t)
+			})
+		}
+	})
+	if entries, err := os.ReadDir(cache); err != nil || len(entries) != 4 {
+		t.Fatalf("published entries: %v %v", entries, err)
+	}
+	upstream := proxy.client.Transport.(*stubRegistryTransport)
+	upstream.calls.Store(0)
+	run(t)
+	if got := upstream.calls.Load(); got != 0 {
+		t.Fatalf("warm job made %d requests", got)
+	}
+}
+
+func TestOCIPreloadCacheCrossDevice(t *testing.T) {
+	cache, err := os.MkdirTemp(alternateDeviceDir(t), "shipmate-cache-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(cache)
+	f := newOCIFixture(t)
+	proxy := f.proxy(t)
+	spec := OCIImageSpec{Manifest: f.manifest, Config: f.config, Layers: f.layers}
+	for i := 0; i < 2; i++ {
+		dir := t.TempDir()
+		if err := WriteOCIImageLayoutWithCache(context.Background(), dir, spec, proxy, cache); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "blobs", "sha256", f.layers[0].SHA256)
+		if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o400 {
+			t.Fatalf("copied layer mode: %v %v", info, err)
+		}
+		if data, err := os.ReadFile(path); err != nil || !bytes.Equal(data, f.contents["layer1"]) {
+			t.Fatalf("copied layer: %q %v", data, err)
+		}
+	}
+	if got := proxy.client.Transport.(*stubRegistryTransport).calls.Load(); got != 4 {
+		t.Fatalf("two jobs made %d requests, want 4", got)
+	}
+}
+
+func TestParseOCIManifestAnnotations(t *testing.T) {
+	valid := []byte(`{
+		"schemaVersion": 2,
+		"mediaType": "application/vnd.oci.image.manifest.v1+json",
+		"config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": "sha256:aaa", "size": 10},
+		"layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": "sha256:bbb", "size": 20, "annotations": {"k": "v"}}],
+		"annotations": {"org.opencontainers.image.version": "1.27.4-alpine"}
+	}`)
+	if _, err := parseOCIManifest(valid); err != nil {
+		t.Fatalf("standard OCI annotations must be accepted: %v", err)
+	}
+	invalid := []byte(`{
+		"schemaVersion": 2,
+		"mediaType": "application/vnd.oci.image.manifest.v1+json",
+		"config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": "sha256:aaa", "size": 10},
+		"layers": [],
+		"annotations": {"bad": 123}
+	}`)
+	if _, err := parseOCIManifest(invalid); err == nil {
+		t.Fatalf("non-string annotations must be rejected")
 	}
 }

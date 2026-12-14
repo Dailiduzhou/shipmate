@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Dailiduzhou/shipmate/internal/builder"
 )
@@ -184,15 +185,15 @@ func TestValidateEgress(t *testing.T) {
 	for name, cfg := range map[string]config{
 		"missing listener":             {egressAllowedHosts: hostListFlag{"proxy.golang.org"}},
 		"predownload without listener": {predownloads: predownloadFlag{{URL: "https://example.com/mod", SHA256: "a"}}},
-		"missing host":                 {egressListen: "127.0.0.1:0", egressMaxResponseBytes: 1024},
-		"public listener":              {egressListen: "0.0.0.0:8080", egressAllowedHosts: hostListFlag{"proxy.golang.org"}, egressMaxResponseBytes: 1024},
-		"hostname listener":            {egressListen: "localhost:8080", egressAllowedHosts: hostListFlag{"proxy.golang.org"}, egressMaxResponseBytes: 1024},
+		"missing host":                 {egressListen: "127.0.0.1:0", egressMaxResponseBytes: 1024, egressTimeout: time.Minute},
+		"public listener":              {egressListen: "0.0.0.0:8080", egressAllowedHosts: hostListFlag{"proxy.golang.org"}, egressMaxResponseBytes: 1024, egressTimeout: time.Minute},
+		"hostname listener":            {egressListen: "localhost:8080", egressAllowedHosts: hostListFlag{"proxy.golang.org"}, egressMaxResponseBytes: 1024, egressTimeout: time.Minute},
 	} {
 		if err := cfg.validateEgress(); err == nil {
 			t.Errorf("%s was accepted", name)
 		}
 	}
-	valid := config{egressListen: "127.0.0.1:0", egressAllowedHosts: hostListFlag{"proxy.golang.org"}, egressMaxResponseBytes: 1024}
+	valid := config{egressListen: "127.0.0.1:0", egressAllowedHosts: hostListFlag{"proxy.golang.org"}, egressMaxResponseBytes: 1024, egressTimeout: time.Minute}
 	if err := valid.validateEgress(); err != nil {
 		t.Fatalf("valid loopback config rejected: %v", err)
 	}
@@ -291,5 +292,38 @@ func TestBuildexecdEgressProxyLoopbackIntegration(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("non-allowlisted host was not rejected: %d", resp.StatusCode)
+	}
+}
+
+func TestEgressTimeoutFlag(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  time.Duration
+	}{
+		{"", 5 * time.Minute},
+		{"90s", 90 * time.Second},
+		{"0", 0},
+		{"-1s", -time.Second},
+	} {
+		args := []string{"-egress-listen", "127.0.0.1:0", "-egress-allow-host", "proxy.golang.org"}
+		if tc.value != "" {
+			args = append(args, "-egress-timeout", tc.value)
+		}
+		cfg, err := loadConfig(args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.fillDefaults()
+		if cfg.egressMaxResponseBytes != 64<<20 || cfg.egressTimeout != tc.want {
+			t.Fatalf("flag %q: max=%d timeout=%s", tc.value, cfg.egressMaxResponseBytes, cfg.egressTimeout)
+		}
+		err = cfg.validateEgress()
+		if tc.want <= 0 {
+			if err == nil || !strings.Contains(err.Error(), "egress-timeout") {
+				t.Fatalf("flag %q: want timeout error, got %v", tc.value, err)
+			}
+		} else if err != nil {
+			t.Fatalf("flag %q: %v", tc.value, err)
+		}
 	}
 }

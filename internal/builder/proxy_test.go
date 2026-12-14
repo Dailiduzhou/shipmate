@@ -285,3 +285,90 @@ func TestDeniedIPBoundaries(t *testing.T) {
 		}
 	}
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return fn(req)
+}
+
+type readFunc func([]byte) (int, error)
+
+func (fn readFunc) Read(p []byte) (int, error) { return fn(p) }
+
+func TestEgressProxyStreamsKnownLength(t *testing.T) {
+	rec := httptest.NewRecorder()
+	body := io.MultiReader(strings.NewReader("abc"), readFunc(func(p []byte) (int, error) {
+		if rec.Body.String() != "abc" {
+			t.Fatal("first chunk was buffered until the second read")
+		}
+		return copy(p, "def"), io.EOF
+	}))
+	proxy, err := NewEgressProxy(EgressProxyConfig{
+		AllowedHosts: []string{"mirror.example"}, MaxResponseBytes: 6,
+		Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusPartialContent, ContentLength: 6,
+				Header: http.Header{"Etag": {"fixture"}}, Body: io.NopCloser(body),
+			}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://mirror.example/blob", nil))
+	if rec.Code != http.StatusPartialContent || rec.Header().Get("Content-Length") != "6" ||
+		rec.Header().Get("Etag") != "fixture" || rec.Body.String() != "abcdef" {
+		t.Fatalf("streamed response = %d %v %q", rec.Code, rec.Header(), rec.Body.String())
+	}
+}
+
+func TestEgressProxyUnknownLengthLimit(t *testing.T) {
+	proxy, err := NewEgressProxy(EgressProxyConfig{
+		AllowedHosts: []string{"mirror.example"}, MaxResponseBytes: 4,
+		Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			upstream := httptest.NewRecorder()
+			upstream.Header().Set("Etag", "fixture")
+			upstream.Flush()
+			_, _ = upstream.WriteString("12345")
+			return upstream.Result(), nil
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://mirror.example/blob", nil))
+	if rec.Code != http.StatusBadGateway || rec.Body.String() != "ERR_EGRESS_TOO_LARGE\n" || rec.Header().Get("Etag") != "" {
+		t.Fatalf("oversize response = %d %v %q", rec.Code, rec.Header(), rec.Body.String())
+	}
+}
+
+func TestEgressProxyTimeout(t *testing.T) {
+	for _, d := range []time.Duration{0, -time.Second, 25 * time.Millisecond} {
+		proxy, err := NewEgressProxy(EgressProxyConfig{
+			AllowedHosts: []string{"mirror.example"}, MaxResponseBytes: 1024, Timeout: d,
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d <= 0 {
+			if proxy.client.Timeout != 30*time.Second {
+				t.Fatalf("default timeout = %s", proxy.client.Timeout)
+			}
+			continue
+		}
+		if proxy.client.Timeout != d {
+			t.Fatalf("timeout = %s, want %s", proxy.client.Timeout, d)
+		}
+		rec := httptest.NewRecorder()
+		proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://mirror.example/slow", nil))
+		if rec.Code != http.StatusBadGateway || rec.Body.String() != "ERR_EGRESS_UPSTREAM\n" {
+			t.Fatalf("timeout response = %d %q", rec.Code, rec.Body.String())
+		}
+	}
+}

@@ -66,9 +66,10 @@ type BuildExecutor interface {
    - `reference=golang` 的 OCI 布局按清单摘要绑定至 BuildKit 的 `golang` 上下文。受信预下载清单中来自 `proxy.golang.org` 或 `goproxy.cn` 的公开 Go 模块文件（`.info`、`.mod`、`.zip`）经摘要校验后放入保留路径 `.shipmate-goproxy`，通过只读挂载离线编译。清单须包含构建依赖的模块文件，以及 `go.sum` 中历史版本的 `.mod` 文件。
    - 临时 PostgreSQL 为每个作业生成独立口令，迁移和服务分别只挂载 `app_migrator` 和 `app_rw` 对应文件。容器名仅使用作业 ID 前 32 位，审计与回收标签使用完整 ID。
    - 若需预下载新增语言依赖，仅在独立无秘密预下载阶段经 `buildexecd` 内置受控正向代理访问白名单包源（限制域名、方法 `GET/HEAD`、响应大小上限，禁跨域重定向），并在 `net.Dialer.Control` 层对 DNS 解析后的最终目标 IP 强制阻断：
-     - 代理由 `-egress-listen` 指定回环 IP 字面量监听，`-egress-allow-host` 逐项配置精确域名，`-egress-max-response-bytes` 限制完整响应；缺项或监听非回环地址时启动失败。客户端使用 absolute-form GET/HEAD，CONNECT 等其他方法一律拒绝。
+     - 代理由 `-egress-listen` 指定回环 IP 字面量监听，`-egress-allow-host` 逐项配置精确域名，`-egress-max-response-bytes` 限制单次响应大小（默认 64 MiB）。缺项或监听非回环地址时启动失败。客户端使用 absolute-form GET/HEAD。`-egress-timeout` 限制预下载与监听代理的单次上游请求时长（含响应体，默认 `5m`，须大于零）。已知长度的 GET 直接流式转发，未知长度的响应在限额内缓冲后转发。
      - `-predownload-file <path>` 从 0600 JSON 文件读取构建前预下载对象（`[{"url": ..., "sha256": ...}]`），URL 与凭据不经过 argv，Executor 经同一代理校验摘要后以 `0400` 原子写入作业私有 `jobs/<id>/content/<digest>`；普通依赖文件与 OCI 镜像 content store 分属不同格式，摘要错误在启动 buildkitd 前失败。
      - `-oci-image <path>` 声明 OCI 镜像 JSON 配置（`manifest`、`config`、`layers`、可选 `reference`），每项含 `url` 与 `sha256`；buildexecd 装配时将配置传给 Executor，在 rootlesskit 启动前生成 `jobs/<id>/oci-images/<manifest digest>/` 标准布局。Executor 内部代理支持 Registry Bearer 与仅白名单主机的重定向；监听代理的认证转发和重定向默认关闭。
+     - 预下载文件、OCI manifest、config 和各层共用 `<state>/builder/preload-cache/<sha256>`（目录 `0700`，文件 `0400`）。每次复用前校验普通文件、完整 SHA256 与清单声明的大小，失效即删除重取并原子发布。命中后硬链接到作业目录，跨设备时原子复制。每次构建均核验 OCI 清单与对象绑定。
      - **IPv4 阻断网段**：`127.0.0.0/8`、`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`169.254.0.0/16`（含云元数据 `169.254.169.254`）、`100.64.0.0/10`；
      - **IPv6 阻断网段**：`::1/128`、`fc00::/7`、`fe80::/10` 及 IPv4-mapped IPv6 私网地址。
 2. **配额与孤儿清理**：

@@ -49,6 +49,9 @@ func (c *config) validateEgress() error {
 	if c.egressMaxResponseBytes <= 0 {
 		return errors.New("egress-max-response-bytes must be positive")
 	}
+	if c.egressTimeout <= 0 {
+		return errors.New("egress-timeout must be positive")
+	}
 	host, _, err := net.SplitHostPort(c.egressListen)
 	if err != nil {
 		return fmt.Errorf("egress-listen must be host:port: %w", err)
@@ -222,8 +225,11 @@ func builderExecutorConfig(cfg config, store *sandbox.SnapshotStore) (builder.Co
 	exCfg.Prober = builder.HTTPProber{}
 	if len(cfg.predownloads) > 0 || len(cfg.ociImages) > 0 {
 		proxy, err := builder.NewEgressProxy(builder.EgressProxyConfig{
-			AllowedHosts: cfg.egressAllowedHosts, MaxResponseBytes: cfg.egressMaxResponseBytes,
-			ForwardAuthorization: true, FollowRedirects: true,
+			AllowedHosts:         cfg.egressAllowedHosts,
+			MaxResponseBytes:     cfg.egressMaxResponseBytes,
+			Timeout:              cfg.egressTimeout,
+			ForwardAuthorization: true,
+			FollowRedirects:      true,
 		})
 		if err != nil {
 			return exCfg, err
@@ -245,6 +251,7 @@ func (s *server) startEgress(ctx context.Context) (func(), error) {
 	proxy, err := builder.NewEgressProxy(builder.EgressProxyConfig{
 		AllowedHosts:     s.cfg.egressAllowedHosts,
 		MaxResponseBytes: s.cfg.egressMaxResponseBytes,
+		Timeout:          s.cfg.egressTimeout,
 		AllowHTTP:        s.egressAllowHTTP,
 		Transport:        s.egressTransport,
 	})
