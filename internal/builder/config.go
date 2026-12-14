@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/Dailiduzhou/shipmate/internal/sandbox"
@@ -26,7 +27,9 @@ const (
 type Preset struct {
 	Name                    string
 	Platform                string   // 例如 linux/amd64
-	PostgresRef             string   // 必须含 @sha256: 摘要
+	Stateless               bool     // 无数据库、配置文件或迁移
+	SmokePath               string   // 空值在 PostgreSQL 模式使用 /internal/smoke，无状态模式跳过
+	PostgresRef             string   // PostgreSQL 模式必须含 @sha256: 摘要
 	AppPort                 int      // 应用容器监听端口
 	ServeArgs               []string // 例如 ["/app/app","serve"]
 	MigrateArgs             []string // 支持 {{TARGET_VERSION}}/{{TREE_SHA256}}/{{RELEASE_ID}}
@@ -140,24 +143,34 @@ func (p Preset) validate() error {
 	switch {
 	case p.Platform == "":
 		return errors.New("Platform is required")
-	case !digestRefRe.MatchString(p.PostgresRef):
-		return errors.New("PostgresRef must be digest-pinned (@sha256:...)")
 	case p.AppPort <= 0 || p.AppPort > 65535:
 		return errors.New("AppPort must be 1..65535")
-	case len(p.ServeArgs) == 0:
-		return errors.New("ServeArgs is required")
-	case p.ConfigYAML == "":
-		return errors.New("ConfigYAML is required")
 	case len(p.VersionFields) == 0:
 		return errors.New("VersionFields is required")
-	case !sha256Re.MatchString(p.MigrationsSHA256):
-		return errors.New("MigrationsSHA256 must be 64 lowercase hex")
-	case p.MigrationsTargetVersion < 0:
-		return errors.New("MigrationsTargetVersion must be >= 0")
 	case p.ReadyTimeout <= 0:
 		return errors.New("ReadyTimeout must be positive")
 	case p.GracePeriod <= 0:
 		return errors.New("GracePeriod must be positive")
+	case p.SmokePath != "" && !strings.HasPrefix(p.SmokePath, "/"):
+		return errors.New("SmokePath must start with /")
+	}
+	if p.Stateless {
+		if p.PostgresRef != "" || len(p.MigrateArgs) > 0 {
+			return errors.New("stateless preset forbids PostgresRef and MigrateArgs")
+		}
+		return nil
+	}
+	switch {
+	case !digestRefRe.MatchString(p.PostgresRef):
+		return errors.New("PostgresRef must be digest-pinned (@sha256:...)")
+	case len(p.ServeArgs) == 0:
+		return errors.New("ServeArgs is required")
+	case p.ConfigYAML == "":
+		return errors.New("ConfigYAML is required")
+	case !sha256Re.MatchString(p.MigrationsSHA256):
+		return errors.New("MigrationsSHA256 must be 64 lowercase hex")
+	case p.MigrationsTargetVersion < 0:
+		return errors.New("MigrationsTargetVersion must be >= 0")
 	}
 	return nil
 }

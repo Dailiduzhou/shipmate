@@ -49,11 +49,11 @@ type BuildExecutor interface {
 ```
 
 - **架构止损规则**：阶段一实测 KCI 独立构建实例无特权 BuildKit 构建；若 KCI 容器环境不支持无特权构建，直接切换为**专用非生产构建节点上的临时轻量 VM**，**严禁挂载宿主机 `/var/run/docker.sock` 或开启 `--privileged`**。
-- **契约黑盒验证流**：试构建镜像成功后，在构建环境隔离内网拉起临时 PostgreSQL 16 与候选容器，依次实测：
+- **契约黑盒验证流**：`-preset-mode` 仅接受 `postgres`（默认）和 `stateless`。两者均在 Docker `--internal` 网络运行候选容器。`postgres` 启动临时 PostgreSQL 16 并执行下列全部检查。`stateless` 禁用数据库和迁移参数，不写入或挂载配置及口令，使用镜像 CMD/ENTRYPOINT，跳过第 1 项，仅在显式配置 `-smoke-path` 时执行第 4 项。
   1. 一次性 `/app/app migrate` 退出码 `0`；
   2. 容器 `user=10001:10001` 且根文件系统只读；
   3. `GET /livez` (`200`)、`GET /readyz` (`200`)、`GET /version`（字段齐全且无敏感环境变量回显）；
-  4. `POST /internal/smoke` 真实数据库增查删事务通过；
+  4. `POST` 到 `-smoke-path`（非空须以 `/` 开头）并验证 `200`，PostgreSQL 模式默认请求 `/internal/smoke` 验证数据库增查删事务；
   5. 发送 `SIGTERM` 后 `/readyz` 立即翻转为 `503` 并在宽限期内 `0` 码优雅退出。
 - **产物边界**：`BuildExecutor` 镜像仅用于反馈测试结论，不推送生产仓库；正式候选镜像统一由 `student-app:main` CI 独立重建。
 
@@ -63,7 +63,8 @@ type BuildExecutor interface {
 
 1. **两阶段网络隔离**：
    - Linux 构建节点安装 `rootlesskit`、BuildKit 与 Docker，并为 buildexecd 的非特权账号配置 user namespace、subuid 与 subgid。每个作业以 `rootlesskit --net=none --port-driver=none --pidns` 启动独立 `buildkitd`；OCI worker 的 `host` 指该无网命名空间，不是宿主网络。基础镜像和依赖须预置，试构建缓存与 `main` 发布缓存不混用。
-   - `reference=golang` 的 OCI 布局按清单摘要绑定至 BuildKit 的 `golang` 上下文。受信预下载清单中来自 `proxy.golang.org` 或 `goproxy.cn` 的公开 Go 模块文件（`.info`、`.mod`、`.zip`）经摘要校验后放入保留路径 `.shipmate-goproxy`，通过只读挂载离线编译。清单须包含构建依赖的模块文件，以及 `go.sum` 中历史版本的 `.mod` 文件。
+   - OCI 镜像的 `reference` 匹配 `^[a-z][a-z0-9_-]{0,31}$` 时，按清单摘要绑定到同名 BuildKit 上下文，并传入大写名称加 `_IMAGE` 的构建参数（`-` 转为 `_`），如 `GOLANG_IMAGE=golang`、`PYTHON_IMAGE=python`、`NODE_IMAGE=node`。
+   - 受信预下载清单中来自 `proxy.golang.org` 或 `goproxy.cn` 的公开 Go 模块文件（`.info`、`.mod`、`.zip`）经摘要校验后放入保留路径 `.shipmate-goproxy`，通过只读挂载离线编译。清单须包含构建依赖的模块文件，以及 `go.sum` 中历史版本的 `.mod` 文件。
    - 临时 PostgreSQL 为每个作业生成独立口令，迁移和服务分别只挂载 `app_migrator` 和 `app_rw` 对应文件。容器名仅使用作业 ID 前 32 位，审计与回收标签使用完整 ID。
    - 若需预下载新增语言依赖，仅在独立无秘密预下载阶段经 `buildexecd` 内置受控正向代理访问白名单包源（限制域名、方法 `GET/HEAD`、响应大小上限，禁跨域重定向），并在 `net.Dialer.Control` 层对 DNS 解析后的最终目标 IP 强制阻断：
      - 代理由 `-egress-listen` 指定回环 IP 字面量监听，`-egress-allow-host` 逐项配置精确域名，`-egress-max-response-bytes` 限制单次响应大小（默认 64 MiB）。缺项或监听非回环地址时启动失败。客户端使用 absolute-form GET/HEAD。`-egress-timeout` 限制预下载与监听代理的单次上游请求时长（含响应体，默认 `5m`，须大于零）。已知长度的 GET 直接流式转发，未知长度的响应在限额内缓冲后转发。

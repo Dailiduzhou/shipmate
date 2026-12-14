@@ -461,3 +461,38 @@ func TestMissingSessionsFileFailsStartup(t *testing.T) {
 		t.Fatal("missing sessions file must fail startup")
 	}
 }
+
+func TestPresetModeFlags(t *testing.T) {
+	dir := t.TempDir()
+	args := []string{"-sessions", filepath.Join(dir, "sessions.json"), "-sandbox-root", dir, "-sandbox-template", "default=" + dir}
+	cfg, err := loadConfig(append(args, "-preset-mode", "stateless", "-preset", "web", "-app-port", "9000", "-smoke-path", "/check"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.validate(); err != nil {
+		t.Fatal(err)
+	}
+	p := cfg.preset
+	if !p.Stateless || p.Name != "web" || p.AppPort != 9000 || p.Platform != "linux/amd64" || p.SmokePath != "/check" ||
+		p.ReadyTimeout != 90*time.Second || p.GracePeriod != 45*time.Second || strings.Join(p.VersionFields, ",") != "app_id,source_sha,build_id" ||
+		p.PostgresRef != "" || len(p.ServeArgs) != 0 || len(p.MigrateArgs) != 0 || p.ConfigYAML != "" || p.MigrationsSHA256 != "" {
+		t.Fatalf("stateless preset: %+v", p)
+	}
+	cfg, err = loadConfig(args)
+	if err != nil || cfg.presetMode != "postgres" || cfg.preset.Stateless || cfg.preset.SmokePath != "" || cfg.preset.Name != "student-app" ||
+		len(cfg.preset.MigrateArgs) == 0 || cfg.preset.ConfigYAML == "" || strings.Join(cfg.preset.ServeArgs, " ") != "/app/app serve" {
+		t.Fatalf("default preset: %+v, %v", cfg.preset, err)
+	}
+	for _, mode := range []string{"", "mysql", "Stateless"} {
+		cfg, err := loadConfig(append(args, "-preset-mode", mode))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cfg.validate(); err == nil || !strings.Contains(err.Error(), "preset-mode") {
+			t.Errorf("mode %q: %v", mode, err)
+		}
+	}
+	if _, err := loadConfig(append(args, "-preset-mode", "stateless", "-postgres-ref", "postgres:16")); err == nil {
+		t.Fatal("stateless mode accepted a PostgreSQL image")
+	}
+}

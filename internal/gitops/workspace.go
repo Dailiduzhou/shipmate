@@ -13,8 +13,30 @@ import (
 	"github.com/Dailiduzhou/shipmate/internal/redact"
 )
 
-// Go 工作区仅导出源码、构建清单和正向迁移。仓库配置、密钥和 Git 元数据不进归档。
-var workspacePath = regexp.MustCompile(`^(Dockerfile|\.dockerignore|go\.(mod|sum)|([a-zA-Z0-9_-]+/)*[a-zA-Z0-9_.-]+\.go|migrations/[a-zA-Z0-9_-]+\.up\.sql)$`)
+// 仅导出根构建清单、源码、Web 资源和正向迁移。
+const workspaceFileStem = `([a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-][a-zA-Z0-9_.-]*`
+
+var workspacePath = regexp.MustCompile(`^(` + workspaceFileStem + `\.(go|py|js|mjs|cjs|ts)|` +
+	`templates/` + workspaceFileStem + `\.html|static/` + workspaceFileStem + `\.(css|html)|` +
+	`migrations/[a-zA-Z0-9_-]+\.up\.sql)$`)
+
+func allowedWorkspacePath(name string) bool {
+	switch name {
+	case "Dockerfile", ".dockerignore", "go.mod", "go.sum", "requirements.txt", "pyproject.toml",
+		"package.json", "package-lock.json", "tsconfig.json":
+		return true
+	}
+	if !workspacePath.MatchString(name) {
+		return false
+	}
+	for _, segment := range strings.Split(name, "/") {
+		switch segment {
+		case "node_modules", "venv", ".venv", "__pycache__", "secrets", ".git", ".github":
+			return false
+		}
+	}
+	return true
+}
 
 // Workspace 在会话绑定的提交上只读预演，与 Submit 共用补丁解析和树复验。
 func (s *Submitter) Workspace(ctx context.Context, head, diff string) (map[string][]byte, error) {
@@ -30,7 +52,7 @@ func (s *Submitter) Workspace(ctx context.Context, head, diff string) (map[strin
 	if err != nil {
 		return nil, err
 	}
-	files := make(map[string][]byte)
+	updated := make(map[string][]byte)
 	if diff != "" {
 		candidate, resolved, perr := s.resolveTree(ctx, tree, changes)
 		if perr != nil {
@@ -38,33 +60,31 @@ func (s *Submitter) Workspace(ctx context.Context, head, diff string) (map[strin
 		}
 		tree = candidate
 		for _, rc := range resolved {
-			if workspacePath.MatchString(rc.Path) {
-				files[rc.Path] = rc.Content
-			}
+			updated[rc.Path] = rc.Content
 		}
 	}
-	total, count := 0, 0
+	files := make(map[string][]byte)
+	total := 0
 	for name, entry := range tree {
-		if !workspacePath.MatchString(name) {
+		if !allowedWorkspacePath(name) {
 			continue
 		}
-		count++
-		if entry.Mode != normalFileMode || count > 128 || len(name) > 512 || strings.HasPrefix(name, "secrets/") {
+		if entry.Mode != normalFileMode || len(files) >= 128 || len(name) > 512 {
 			return nil, errRead
 		}
-		data, ok := files[name]
+		data, ok := updated[name]
 		if !ok {
 			blob, fetchErr := s.fetchBlob(ctx, entry.SHA)
 			if fetchErr != nil {
 				return nil, fetchErr
 			}
 			data = blob
-			files[name] = blob
 		}
 		total += len(data)
 		if len(data) > MaxReadFile || total > MaxReadTotal || !safeWorkspaceFile(name, data) {
 			return nil, errRead
 		}
+		files[name] = data
 	}
 	return files, nil
 }

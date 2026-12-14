@@ -8,12 +8,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Dailiduzhou/shipmate/internal/sandbox"
 )
+
+var namedImageRef = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
 
 // buildStage 在 RootlessKit 的无网络命名空间中启动私有 BuildKit，
 // 把 Docker exporter 的归档导入本机构建节点，不推送镜像。
@@ -82,11 +85,16 @@ func (e *Executor) buildStage(j *job) error {
 		"--local", "dockerfile=" + contextDir,
 		"--output", "type=docker,name=" + j.image + ",dest=" + archive}
 	for _, image := range e.cfg.OCIImages {
-		if image.Reference == "golang" {
-			digest := image.Manifest.SHA256
-			buildArgv = append(buildArgv, "--oci-layout", "golang="+filepath.Join(j.dir, "oci-images", digest),
-				"--opt", "context:golang=oci-layout:golang@sha256:"+digest, "--opt", "build-arg:GOLANG_IMAGE=golang")
+		ref := image.Reference
+		if !namedImageRef.MatchString(ref) {
+			continue
 		}
+		digest := image.Manifest.SHA256
+		arg := strings.ToUpper(strings.ReplaceAll(ref, "-", "_")) + "_IMAGE"
+		buildArgv = append(buildArgv,
+			"--oci-layout", ref+"="+filepath.Join(j.dir, "oci-images", digest),
+			"--opt", "context:"+ref+"=oci-layout:"+ref+"@sha256:"+digest,
+			"--opt", "build-arg:"+arg+"="+ref)
 	}
 	if e.hasModuleProxy() {
 		buildArgv = append(buildArgv, "--opt", "build-arg:GOPROXY_URL=file:///workspace/.shipmate-goproxy")
@@ -116,7 +124,7 @@ func (e *Executor) buildStage(j *job) error {
 	return nil
 }
 
-// checksStage：临时库 + 一次性迁移 + 候选容器启动 + 契约黑盒验证 + SIGTERM 收敛。
+// checksStage 在隔离内网按预设准备依赖，随后执行相同的候选容器契约检查。
 func (e *Executor) checksStage(j *job) error {
 	p := j.preset
 	label := "shipmate.build=" + string(j.id)
@@ -136,68 +144,23 @@ func (e *Executor) checksStage(j *job) error {
 	}
 	j.setNetwork(network)
 
-	pgName := network + "-pg"
-	appPassword, migratePassword := ephemeralSecret(), ephemeralSecret()
-	initPath := filepath.Join(j.dir, "roles.sql")
-	if err := os.WriteFile(initPath, []byte(contractRolesSQL), 0o444); err != nil {
-		return err
-	}
-	pgEnv := filepath.Join(j.dir, "pg.env")
-	if err := os.WriteFile(pgEnv, []byte(strings.Join([]string{
-		"POSTGRES_DB=shipmate_build",
-		"POSTGRES_USER=postgres",
-		"POSTGRES_PASSWORD=" + ephemeralSecret(),
-		"APP_RW_PASSWORD=" + appPassword,
-		"APP_MIGRATOR_PASSWORD=" + migratePassword,
-	}, "\n")+"\n"), 0o600); err != nil {
-		return err
-	}
-	if res, err := docker("run", "-d", "--name", pgName, "--network", network, "--pull=never", "--user", "postgres",
-		"--label", label, "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-		"--memory", "512m", "--memory-swap", "512m", "--cpus", "1.0", "--pids-limit", "128",
-		"--mount", "type=bind,src="+initPath+",dst=/docker-entrypoint-initdb.d/10-roles.sql,ro",
-		"--env-file", pgEnv, p.PostgresRef); err != nil {
-		return err
-	} else if res.ExitCode != 0 {
-		return fmt.Errorf("start postgres: exit %d", res.ExitCode)
-	}
-	j.setPostgres(pgName)
-	if err := e.execUntil(j, docker, pgName, []string{"pg_isready", "-h", "127.0.0.1", "-U", "postgres"}, p.ReadyTimeout); err != nil {
-		return fmt.Errorf("postgres never became ready: %w", err)
-	}
-
-	cfgPath, err := writeAppFiles(j, p, pgName, appPassword, migratePassword)
-	if err != nil {
-		return err
-	}
-
-	// 一次性迁移（先于应用启动，与生产 expand 顺序一致）。
-	migrateArgv := append([]string{"run", "--rm", "--pull=never", "--network", network, "--label", label,
-		"--user", "10001:10001", "--read-only", "--tmpfs", "/tmp:noexec,nosuid,nodev",
-		"--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-		"--memory", "512m", "--memory-swap", "512m", "--cpus", "1.0", "--pids-limit", "128",
-		"--mount", "type=bind,src=" + cfgPath + ",dst=/run/config/app.yaml,ro",
-		"--mount", "type=bind,src=" + filepath.Join(j.dir, "db_migrator_password") + ",dst=/run/secrets/db_migrator_password,ro",
-		"--env", "APP_CONFIG_FILE=/run/config/app.yaml", "--env", "DB_PASSWORD_FILE=/run/secrets/db_migrator_password", "--init", j.image}, renderArgs(p.MigrateArgs, j)...)
-	started := time.Now()
-	migrateRes, err := docker(migrateArgv...)
-	if err != nil {
-		return err
-	}
-	if migrateRes.ExitCode != 0 {
-		j.addCheck(CheckMigrate, false, "exit 0", "exit "+strconv.Itoa(migrateRes.ExitCode), started)
-		return fmt.Errorf("migrate exited %d", migrateRes.ExitCode)
-	}
-	j.addCheck(CheckMigrate, true, "exit 0", "exit 0", started)
-
 	appName := network + "-app"
-	appArgv := append([]string{"run", "-d", "--pull=never", "--name", appName, "--network", network, "--label", label,
+	appArgv := []string{"run", "-d", "--pull=never", "--name", appName, "--network", network, "--label", label,
 		"--user", "10001:10001", "--read-only", "--tmpfs", "/tmp:noexec,nosuid,nodev",
 		"--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--init",
-		"--memory", "512m", "--memory-swap", "512m", "--cpus", "1.0", "--pids-limit", "128",
-		"--mount", "type=bind,src=" + cfgPath + ",dst=/run/config/app.yaml,ro",
-		"--mount", "type=bind,src=" + filepath.Join(j.dir, "db_app_password") + ",dst=/run/secrets/db_app_password,ro",
-		"--env", "APP_CONFIG_FILE=/run/config/app.yaml", "--env", "DB_PASSWORD_FILE=/run/secrets/db_app_password", j.image}, p.ServeArgs...)
+		"--memory", "512m", "--memory-swap", "512m", "--cpus", "1.0", "--pids-limit", "128"}
+	if !p.Stateless {
+		cfgPath, err := e.preparePostgres(j, docker, network, label)
+		if err != nil {
+			return err
+		}
+		appArgv = append(appArgv,
+			"--mount", "type=bind,src="+cfgPath+",dst=/run/config/app.yaml,ro",
+			"--mount", "type=bind,src="+filepath.Join(j.dir, "db_app_password")+",dst=/run/secrets/db_app_password,ro",
+			"--env", "APP_CONFIG_FILE=/run/config/app.yaml", "--env", "DB_PASSWORD_FILE=/run/secrets/db_app_password")
+	}
+	appArgv = append(appArgv, j.image)
+	appArgv = append(appArgv, p.ServeArgs...)
 	if res, err := docker(appArgv...); err != nil {
 		return err
 	} else if res.ExitCode != 0 {
@@ -220,7 +183,7 @@ func (e *Executor) checksStage(j *job) error {
 	}
 	base := "http://" + ip + ":" + strconv.Itoa(p.AppPort)
 
-	started = time.Now()
+	started := time.Now()
 	if err := e.probeUntil(j, "GET", base+"/livez", 200, p.ReadyTimeout); err != nil {
 		j.addCheck(CheckLivez, false, "200", err.Error(), started)
 		return fmt.Errorf("livez not ready: %w", err)
@@ -246,12 +209,18 @@ func (e *Executor) checksStage(j *job) error {
 	}
 	j.addCheck(CheckVersion, true, "required fields", "ok", started)
 
-	started = time.Now()
-	if err := e.probeOnce(j, "POST", base+"/internal/smoke", 200); err != nil {
-		j.addCheck(CheckSmoke, false, "200", err.Error(), started)
-		return fmt.Errorf("smoke failed: %w", err)
+	smokePath := p.SmokePath
+	if smokePath == "" && !p.Stateless {
+		smokePath = "/internal/smoke"
 	}
-	j.addCheck(CheckSmoke, true, "200", "200", started)
+	if smokePath != "" {
+		started = time.Now()
+		if err := e.probeOnce(j, "POST", base+smokePath, 200); err != nil {
+			j.addCheck(CheckSmoke, false, "200", err.Error(), started)
+			return fmt.Errorf("smoke failed: %w", err)
+		}
+		j.addCheck(CheckSmoke, true, "200", "200", started)
+	}
 
 	started = time.Now()
 	if res, err := docker("kill", "-s", "TERM", appName); err != nil {
@@ -269,6 +238,64 @@ func (e *Executor) checksStage(j *job) error {
 	}
 	j.addCheck(CheckSigterm, true, "container exit 0", "exit 0", started)
 	return nil
+}
+
+func (e *Executor) preparePostgres(j *job, docker func(...string) (sandbox.ExecResult, error), network, label string) (string, error) {
+	p := j.preset
+	pgName := network + "-pg"
+	appPassword, migratePassword := ephemeralSecret(), ephemeralSecret()
+	initPath := filepath.Join(j.dir, "roles.sql")
+	if err := os.WriteFile(initPath, []byte(contractRolesSQL), 0o444); err != nil {
+		return "", err
+	}
+	pgEnv := filepath.Join(j.dir, "pg.env")
+	if err := os.WriteFile(pgEnv, []byte(strings.Join([]string{
+		"POSTGRES_DB=shipmate_build",
+		"POSTGRES_USER=postgres",
+		"POSTGRES_PASSWORD=" + ephemeralSecret(),
+		"APP_RW_PASSWORD=" + appPassword,
+		"APP_MIGRATOR_PASSWORD=" + migratePassword,
+	}, "\n")+"\n"), 0o600); err != nil {
+		return "", err
+	}
+	if res, err := docker("run", "-d", "--name", pgName, "--network", network, "--pull=never", "--user", "postgres",
+		"--label", label, "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+		"--memory", "512m", "--memory-swap", "512m", "--cpus", "1.0", "--pids-limit", "128",
+		"--mount", "type=bind,src="+initPath+",dst=/docker-entrypoint-initdb.d/10-roles.sql,ro",
+		"--env-file", pgEnv, p.PostgresRef); err != nil {
+		return "", err
+	} else if res.ExitCode != 0 {
+		return "", fmt.Errorf("start postgres: exit %d", res.ExitCode)
+	}
+	j.setPostgres(pgName)
+	if err := e.execUntil(j, docker, pgName, []string{"pg_isready", "-h", "127.0.0.1", "-U", "postgres"}, p.ReadyTimeout); err != nil {
+		return "", fmt.Errorf("postgres never became ready: %w", err)
+	}
+
+	cfgPath, err := writeAppFiles(j, p, pgName, appPassword, migratePassword)
+	if err != nil {
+		return "", err
+	}
+
+	// 一次性迁移（先于应用启动，与生产 expand 顺序一致）。
+	migrateArgv := append([]string{"run", "--rm", "--pull=never", "--network", network, "--label", label,
+		"--user", "10001:10001", "--read-only", "--tmpfs", "/tmp:noexec,nosuid,nodev",
+		"--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+		"--memory", "512m", "--memory-swap", "512m", "--cpus", "1.0", "--pids-limit", "128",
+		"--mount", "type=bind,src=" + cfgPath + ",dst=/run/config/app.yaml,ro",
+		"--mount", "type=bind,src=" + filepath.Join(j.dir, "db_migrator_password") + ",dst=/run/secrets/db_migrator_password,ro",
+		"--env", "APP_CONFIG_FILE=/run/config/app.yaml", "--env", "DB_PASSWORD_FILE=/run/secrets/db_migrator_password", "--init", j.image}, renderArgs(p.MigrateArgs, j)...)
+	started := time.Now()
+	migrateRes, err := docker(migrateArgv...)
+	if err != nil {
+		return "", err
+	}
+	if migrateRes.ExitCode != 0 {
+		j.addCheck(CheckMigrate, false, "exit 0", "exit "+strconv.Itoa(migrateRes.ExitCode), started)
+		return "", fmt.Errorf("migrate exited %d", migrateRes.ExitCode)
+	}
+	j.addCheck(CheckMigrate, true, "exit 0", "exit 0", started)
+	return cfgPath, nil
 }
 
 // 由 PostgreSQL 16 初始化入口执行。临时口令从作业私有 env 文件读取。
@@ -413,9 +440,14 @@ func (e *Executor) probeUntilStatus(j *job, method, url string, want int, timeou
 }
 
 func (e *Executor) waitExitZero(j *job, docker func(...string) (sandbox.ExecResult, error), name string, timeout time.Duration) error {
+	format := "{{.State.ExitCode}}"
+	if j.preset.Stateless {
+		// Docker 运行中的容器也可报告 ExitCode=0，须等镜像默认进程真正退出。
+		format = `{{if eq .State.Status "exited"}}{{.State.ExitCode}}{{end}}`
+	}
 	deadline := time.Now().Add(timeout)
 	for {
-		res, err := docker("inspect", "-f", "{{.State.ExitCode}}", name)
+		res, err := docker("inspect", "-f", format, name)
 		if err == nil && res.ExitCode == 0 && strings.TrimSpace(string(res.Stdout)) == "0" {
 			return nil
 		}

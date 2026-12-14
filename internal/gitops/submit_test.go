@@ -35,6 +35,7 @@ type treeNode struct{ Mode, Type, SHA string }
 type fakeGitHub struct {
 	mu        sync.Mutex
 	owner     string
+	repo      string
 	baseSHA   string
 	commits   map[string]string              // commit SHA -> tree SHA
 	parents   map[string]string              // commit SHA -> parent commit SHA
@@ -72,6 +73,7 @@ func newFakeGitHub(t *testing.T, files map[string]string) *fakeGitHub {
 	t.Helper()
 	f := &fakeGitHub{
 		owner:    "fixture-owner",
+		repo:     "student-app",
 		commits:  map[string]string{},
 		parents:  map[string]string{},
 		trees:    map[string]map[string]treeNode{},
@@ -112,7 +114,7 @@ func (f *fakeGitHub) writes() []string {
 
 func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.record(r.Method + " " + r.URL.Path)
-	prefix := "/repos/" + f.owner + "/student-app/"
+	prefix := "/repos/" + f.owner + "/" + f.repo + "/"
 	if !strings.HasPrefix(r.URL.Path, prefix) {
 		http.NotFound(w, r)
 		return
@@ -167,7 +169,7 @@ func (f *fakeGitHub) getCommit(w http.ResponseWriter, sha string) {
 func (f *fakeGitHub) getTree(w http.ResponseWriter, sha string) {
 	f.mu.Lock()
 	tree, ok := f.trees[sha]
-	f.mu.Unlock()
+	defer f.mu.Unlock()
 	if !ok {
 		http.NotFound(w, nil)
 		return
@@ -180,7 +182,7 @@ func (f *fakeGitHub) getTree(w http.ResponseWriter, sha string) {
 	entries := make([]map[string]any, 0, len(paths))
 	for _, p := range paths {
 		n := tree[p]
-		entries = append(entries, map[string]any{"path": p, "mode": n.Mode, "type": n.Type, "sha": n.SHA})
+		entries = append(entries, map[string]any{"path": p, "mode": n.Mode, "type": n.Type, "sha": n.SHA, "size": len(f.blobs[n.SHA])})
 	}
 	writeJSONBody(w, map[string]any{"sha": sha, "truncated": false, "tree": entries})
 }
@@ -350,7 +352,7 @@ func (f *fakeGitHub) createPull(w http.ResponseWriter, r *http.Request) {
 	f.nextPR++
 	number := f.nextPR
 	pr := &fakePR{Number: number, Title: body.Title, Body: body.Body, Head: body.Head}
-	pr.URL = fmt.Sprintf("https://github.com/fixture-owner/student-app/pull/%d", number)
+	pr.URL = fmt.Sprintf("https://github.com/%s/%s/pull/%d", f.owner, f.repo, number)
 	f.prs[number] = pr
 	f.mu.Unlock()
 	writeJSONBody(w, pr)

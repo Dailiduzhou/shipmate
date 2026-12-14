@@ -3,7 +3,7 @@ package gitops
 // ci.go — ci.read 的 GitHub Actions 读取器。
 //
 // 只读边界（对齐 cmd/broker/AGENTS.md §三 四动作契约）：
-//   - 仅 GET 固定仓库路径 /repos/<owner>/student-app/actions/**，其余方法/路径
+//   - 仅 GET 固定仓库路径 /repos/<owner>/<repo>/actions/**，其余方法/路径
 //     在拨号前拒绝；
 //   - 只接受与当前会话受管 PR 的 head_sha 关联、且 workflow 文件名在 allowlist
 //     内的 Run；任何不符在返回日志前拒绝；
@@ -22,7 +22,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"net/url"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -79,9 +78,10 @@ type CIResult struct {
 	RawLog      string
 }
 
-// CIReader 读取一个固定 student-app 仓库的 Actions 运行信息。
+// CIReader 读取一个固定仓库的 Actions 运行信息。
 type CIReader struct {
 	owner     string
+	repo      string
 	apiHost   string
 	transport http.RoundTripper
 	client    *github.Client
@@ -90,23 +90,22 @@ type CIReader struct {
 
 // NewCIReader 构造生产读取器（固定 api.github.com 与默认传输）。
 func NewCIReader(owner, token string) (*CIReader, error) {
-	return newCIReader(owner, token, "https://api.github.com", http.DefaultTransport)
+	return NewCIReaderForRepo(owner, studentRepo, token)
 }
 
-// NewCIReaderWithBase 构造指向离线 https 夹具的读取器（生产装配只用
-// NewCIReader）。apiBase 必须是不含路径/凭据/查询/片段的全 https URL。
 func NewCIReaderWithBase(owner, token, apiBase string, transport http.RoundTripper) (*CIReader, error) {
-	return newCIReader(owner, token, apiBase, transport)
+	return NewCIReaderForRepoWithBase(owner, studentRepo, token, apiBase, transport)
 }
 
-func newCIReader(owner, token, apiBase string, transport http.RoundTripper) (*CIReader, error) {
-	if !validOwner.MatchString(owner) || token == "" {
-		return nil, errors.New("GitHub CI reader requires repository owner and installation token")
-	}
-	u, err := url.Parse(apiBase)
-	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" ||
-		u.Fragment != "" || (u.Path != "" && u.Path != "/") {
-		return nil, errors.New("GitHub CI reader requires an absolute https base URL without path, credentials, query or fragment")
+func NewCIReaderForRepo(owner, repo, token string) (*CIReader, error) {
+	return NewCIReaderForRepoWithBase(owner, repo, token, githubAPIBase, nil)
+}
+
+// NewCIReaderForRepoWithBase accepts a trusted HTTPS fixture and its TLS transport.
+func NewCIReaderForRepoWithBase(owner, repo, token, apiBase string, transport http.RoundTripper) (*CIReader, error) {
+	u, err := githubBase(owner, repo, token, apiBase)
+	if err != nil {
+		return nil, err
 	}
 	if transport == nil {
 		transport = http.DefaultTransport
@@ -116,12 +115,13 @@ func newCIReader(owner, token, apiBase string, transport http.RoundTripper) (*CI
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
-		Transport: ciTransport{next: transport, apiHost: u.Host, owner: owner},
+		Transport: ciTransport{next: transport, apiHost: u.Host, owner: owner, repo: repo},
 	}
 	gh := github.NewClient(apiClient).WithAuthToken(token)
-	gh.BaseURL = &url.URL{Scheme: u.Scheme, Host: u.Host, Path: "/"}
+	gh.BaseURL = u
 	return &CIReader{
 		owner:     owner,
+		repo:      repo,
 		apiHost:   u.Host,
 		transport: transport,
 		client:    gh,
@@ -145,12 +145,13 @@ type ciTransport struct {
 	next    http.RoundTripper
 	apiHost string
 	owner   string
+	repo    string
 }
 
 func (t ciTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	prefix := "/repos/" + t.owner + "/" + studentRepo + "/actions/"
+	route, ok := repoPath(r.URL.Path, t.owner, t.repo)
 	if r.Method != http.MethodGet || r.URL.Scheme != "https" || r.URL.Host != t.apiHost ||
-		!strings.HasPrefix(r.URL.Path, prefix) {
+		!ok || !strings.HasPrefix(route, "actions/") {
 		return nil, errCI
 	}
 	resp, err := t.next.RoundTrip(r)
@@ -210,7 +211,7 @@ func (r *CIReader) ReadRun(ctx context.Context, q CIQuery) (CIResult, error) {
 
 func (r *CIReader) resolveRun(ctx context.Context, q CIQuery) (*github.WorkflowRun, error) {
 	if q.RunID != 0 {
-		run, resp, err := r.client.Actions.GetWorkflowRunByID(ctx, r.owner, studentRepo, q.RunID)
+		run, resp, err := r.client.Actions.GetWorkflowRunByID(ctx, r.owner, r.repo, q.RunID)
 		if err != nil {
 			if resp != nil && resp.StatusCode == http.StatusNotFound {
 				return nil, requestInvalidf("workflow run %d 不存在", q.RunID)
@@ -222,7 +223,7 @@ func (r *CIReader) resolveRun(ctx context.Context, q CIQuery) (*github.WorkflowR
 		}
 		return run, nil
 	}
-	list, resp, err := r.client.Actions.ListRepositoryWorkflowRuns(ctx, r.owner, studentRepo,
+	list, resp, err := r.client.Actions.ListRepositoryWorkflowRuns(ctx, r.owner, r.repo,
 		&github.ListWorkflowRunsOptions{HeadSHA: q.HeadSHA, ListOptions: github.ListOptions{PerPage: 50}})
 	if err != nil {
 		if resp != nil && resp.StatusCode == http.StatusNotFound {
@@ -252,7 +253,7 @@ func (r *CIReader) resolveRun(ctx context.Context, q CIQuery) (*github.WorkflowR
 }
 
 func (r *CIReader) failedSteps(ctx context.Context, runID int64) ([]FailedStep, error) {
-	jobs, _, err := r.client.Actions.ListWorkflowJobs(ctx, r.owner, studentRepo, runID,
+	jobs, _, err := r.client.Actions.ListWorkflowJobs(ctx, r.owner, r.repo, runID,
 		&github.ListWorkflowJobsOptions{ListOptions: github.ListOptions{PerPage: 100}})
 	if err != nil {
 		return nil, upstreamErr("读取 workflow jobs 失败")
@@ -279,7 +280,7 @@ func (r *CIReader) failedSteps(ctx context.Context, runID int64) ([]FailedStep, 
 
 // fetchLog 取运行日志：GitHub 以 302 指向对象存储，Location 必须为 https。
 func (r *CIReader) fetchLog(ctx context.Context, runID int64) (string, error) {
-	location, _, err := r.client.Actions.GetWorkflowRunLogs(ctx, r.owner, studentRepo, runID, 0)
+	location, _, err := r.client.Actions.GetWorkflowRunLogs(ctx, r.owner, r.repo, runID, 0)
 	if err != nil || location == nil {
 		return "", upstreamErr("获取运行日志地址失败")
 	}

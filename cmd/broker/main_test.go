@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -27,6 +28,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Dailiduzhou/shipmate/internal/gitops"
 	"github.com/Dailiduzhou/shipmate/internal/policy"
 )
 
@@ -929,5 +931,75 @@ func TestAdminPlaneRenewsTokensAndBoundsSessionTTL(t *testing.T) {
 	}
 	if code, _ := proc.admin(t, http.MethodPost, "/sessions/sess-absent/token", `{}`); code != http.StatusNotFound {
 		t.Fatalf("renewing an unknown session = %d, want 404", code)
+	}
+}
+
+type repoTransport func(*http.Request) (*http.Response, error)
+
+func (f repoTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestBrokerManagedRepository(t *testing.T) {
+	const fullName = fixtureOwner + "/my-python-app"
+	t.Setenv("BROKER_REPO_OWNER", fixtureOwner)
+	t.Setenv("BROKER_REPO_FULL_NAME", fullName)
+	t.Setenv("BROKER_GITHUB_TOKEN", fixtureToken)
+	t.Setenv("BROKER_GITHUB_API_BASE", "https://fixture.test")
+	cfg, _ := loadConfig()
+	tree := strings.Repeat("d", 40)
+	tr := repoTransport(func(req *http.Request) (*http.Response, error) {
+		w := httptest.NewRecorder()
+		switch req.URL.Path {
+		case "/repos/" + fullName + "/git/commits/" + fixtureBaseSHA:
+			writeJSONBody(w, map[string]any{"sha": fixtureBaseSHA, "tree": map[string]string{"sha": tree}})
+		case "/repos/" + fullName + "/git/trees/" + tree:
+			writeJSONBody(w, map[string]any{"sha": tree, "truncated": false, "tree": []any{}})
+		case "/repos/" + fullName + "/actions/runs":
+			writeJSONBody(w, map[string]any{"total_count": 0, "workflow_runs": []any{}})
+		default:
+			t.Fatalf("wrong repository or route: %s", req.URL.Path)
+		}
+		return w.Result(), nil
+	})
+	repo, err := newManagedRepository(cfg, tr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repo.fullName != fullName {
+		t.Fatalf("session repository = %q", repo.fullName)
+	}
+	ctx := context.Background()
+	if _, err := repo.reader.ReadText(ctx, fixtureBaseSHA, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.submitter.Workspace(ctx, fixtureBaseSHA, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.ci.ReadRun(ctx, gitops.CIQuery{HeadSHA: fixtureBaseSHA, AllowedWorkflows: []string{"ci.yaml"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg.repoFullName, cfg.githubAPIBase = "", ""
+	repo, err = newManagedRepository(cfg, nil)
+	if err != nil || repo.fullName != fixtureOwner+"/student-app" {
+		t.Fatalf("default repository = %+v, %v", repo, err)
+	}
+}
+
+func TestBrokerRejectsInvalidRepoFullName(t *testing.T) {
+	dir := t.TempDir()
+	newTestPKI(t).write(t, dir)
+	tokenOut := filepath.Join(dir, "token.json")
+	for _, name := range []string{"other-owner/my-python-app", "my-python-app", fixtureOwner + "/", fixtureOwner + "/a/b", fixtureOwner + "/..", fixtureOwner + "/bad name"} {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cmd := exec.CommandContext(ctx, brokerBin)
+		cmd.Env = append(brokerEnv(t, dir, "", tokenOut), "BROKER_REPO_FULL_NAME="+name)
+		out, err := cmd.CombinedOutput()
+		cancel()
+		if err == nil || (!bytes.Contains(out, []byte("BROKER_REPO_FULL_NAME")) && !bytes.Contains(out, []byte("invalid GitHub repository name"))) {
+			t.Fatalf("unexpected startup for %q: %v %s", name, err, out)
+		}
+		if _, err := os.Stat(tokenOut); !os.IsNotExist(err) {
+			t.Fatalf("invalid repository %q must fail before issuing a token", name)
+		}
 	}
 }

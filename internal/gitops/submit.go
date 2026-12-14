@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -38,7 +37,7 @@ const (
 var (
 	errSubmit      = errors.New("proposal.submit failed")
 	sessionBranch  = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
-	prNumberPathRe = regexp.MustCompile(`^/repos/[^/]+/student-app/pulls/[0-9]+$`)
+	prNumberPathRe = regexp.MustCompile(`^pulls/[0-9]+$`)
 )
 
 // SubmitError 为 proposal.submit 流程的受阻类型化错误（策略域错误由
@@ -81,32 +80,32 @@ type SubmitResult struct {
 // 建立/更新受管分支与 PR；严禁在本地调用 git CLI 或检出工作目录。
 type Submitter struct {
 	owner  string
+	repo   string
 	client *github.Client
 }
 
 // NewSubmitter 使用 student-app 受限安装令牌与受控写传输构造提交器。
 func NewSubmitter(owner, token string) (*Submitter, error) {
-	return newSubmitter(owner, token, http.DefaultTransport)
+	return NewSubmitterForRepo(owner, studentRepo, token)
 }
 
 func newSubmitter(owner, token string, transport http.RoundTripper) (*Submitter, error) {
-	return newSubmitterWithBase(owner, token, "https://api.github.com", transport)
+	return NewSubmitterWithBase(owner, token, githubAPIBase, transport)
 }
 
-// NewSubmitterWithBase constructs a submitter for an offline HTTPS GitHub
-// fixture. Production wiring uses NewSubmitter, which fixes api.github.com.
 func NewSubmitterWithBase(owner, token, apiBase string, transport http.RoundTripper) (*Submitter, error) {
-	return newSubmitterWithBase(owner, token, apiBase, transport)
+	return NewSubmitterForRepoWithBase(owner, studentRepo, token, apiBase, transport)
 }
 
-func newSubmitterWithBase(owner, token, apiBase string, transport http.RoundTripper) (*Submitter, error) {
-	if !validOwner.MatchString(owner) || token == "" {
-		return nil, errors.New("GitHub submitter requires repository owner and installation token")
-	}
-	u, err := url.Parse(apiBase)
-	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" ||
-		u.Fragment != "" || (u.Path != "" && u.Path != "/") {
-		return nil, errors.New("GitHub submitter requires an absolute https base URL without path, credentials, query or fragment")
+func NewSubmitterForRepo(owner, repo, token string) (*Submitter, error) {
+	return NewSubmitterForRepoWithBase(owner, repo, token, githubAPIBase, nil)
+}
+
+// NewSubmitterForRepoWithBase accepts a trusted HTTPS fixture and its TLS transport.
+func NewSubmitterForRepoWithBase(owner, repo, token, apiBase string, transport http.RoundTripper) (*Submitter, error) {
+	u, err := githubBase(owner, repo, token, apiBase)
+	if err != nil {
+		return nil, err
 	}
 	if transport == nil {
 		transport = http.DefaultTransport
@@ -116,11 +115,11 @@ func newSubmitterWithBase(owner, token, apiBase string, transport http.RoundTrip
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
-		Transport: submitTransport{next: transport, apiHost: u.Host},
+		Transport: submitTransport{next: transport, apiHost: u.Host, owner: owner, repo: repo},
 	}
 	gh := github.NewClient(client).WithAuthToken(token)
-	gh.BaseURL = &url.URL{Scheme: u.Scheme, Host: u.Host, Path: "/"}
-	return &Submitter{owner: owner, client: gh}, nil
+	gh.BaseURL = u
+	return &Submitter{owner: owner, repo: repo, client: gh}, nil
 }
 
 // submitTransport 只放行固定 GitHub API 主机上 proposal.submit 所需的
@@ -128,6 +127,8 @@ func newSubmitterWithBase(owner, token, apiBase string, transport http.RoundTrip
 type submitTransport struct {
 	next    http.RoundTripper
 	apiHost string
+	owner   string
+	repo    string
 }
 
 func (t submitTransport) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -135,7 +136,8 @@ func (t submitTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if apiHost == "" {
 		apiHost = "api.github.com"
 	}
-	if r.URL.Scheme != "https" || r.URL.Host != apiHost || !submitAllowed(r.Method, r.URL.Path) {
+	route, ok := repoPath(r.URL.Path, t.owner, t.repo)
+	if !ok || r.URL.Scheme != "https" || r.URL.Host != apiHost || !submitAllowed(r.Method, route) {
 		return nil, errSubmit
 	}
 	resp, err := t.next.RoundTrip(r)
@@ -146,22 +148,17 @@ func (t submitTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return resp, nil
 }
 
-func submitAllowed(method, p string) bool {
-	if !strings.HasPrefix(p, "/repos/") || !strings.Contains(p, "/student-app/") {
-		return false
-	}
+func submitAllowed(method, route string) bool {
 	switch method {
 	case http.MethodGet:
-		return true // commits/trees/blobs/ref/pulls 只读端点。
+		return strings.HasPrefix(route, "git/") || route == "pulls"
 	case http.MethodPost:
-		for _, suffix := range []string{"/git/blobs", "/git/trees", "/git/commits", "/git/refs", "/pulls"} {
-			if strings.HasSuffix(p, suffix) {
-				return true
-			}
+		switch route {
+		case "git/blobs", "git/trees", "git/commits", "git/refs", "pulls":
+			return true
 		}
-		return false
 	case http.MethodPatch:
-		return strings.Contains(p, "/git/refs/") || prNumberPathRe.MatchString(p)
+		return strings.HasPrefix(route, "git/refs/heads/agent/") || prNumberPathRe.MatchString(route)
 	}
 	return false
 }
@@ -241,7 +238,7 @@ func (s *Submitter) Submit(ctx context.Context, req SubmitRequest) (SubmitResult
 
 // fetchBaseTree 读取 base_sha 的不可变递归树并构造内存索引，返回树对象 SHA。
 func (s *Submitter) fetchBaseTree(ctx context.Context, commit string) (policy.TreeIndex, string, *SubmitError) {
-	c, _, err := s.client.Git.GetCommit(ctx, s.owner, studentRepo, commit)
+	c, _, err := s.client.Git.GetCommit(ctx, s.owner, s.repo, commit)
 	if err != nil || c.GetSHA() != commit || !gitSHA.MatchString(c.GetTree().GetSHA()) {
 		return nil, "", submitf(ErrCodeSubmitFailed, statusSubmitFailed, "读取基准提交 %s 失败", commit)
 	}
@@ -255,7 +252,7 @@ func (s *Submitter) fetchBaseTree(ctx context.Context, commit string) (policy.Tr
 
 // readTree 递归读取指定树对象为“仅 blob”的内存索引；截断树直接拒绝。
 func (s *Submitter) readTree(ctx context.Context, treeSHA string) (policy.TreeIndex, *SubmitError) {
-	tree, _, err := s.client.Git.GetTree(ctx, s.owner, studentRepo, treeSHA, true)
+	tree, _, err := s.client.Git.GetTree(ctx, s.owner, s.repo, treeSHA, true)
 	if err != nil || tree.GetSHA() != treeSHA || tree.Truncated == nil || tree.GetTruncated() {
 		return nil, submitf(ErrCodeSubmitFailed, statusSubmitFailed, "读取树 %s 失败或被截断", treeSHA)
 	}
@@ -274,7 +271,7 @@ func (s *Submitter) fetchBlob(ctx context.Context, sha string) ([]byte, error) {
 	if !gitSHA.MatchString(sha) {
 		return nil, errSubmit
 	}
-	data, _, err := s.client.Git.GetBlobRaw(ctx, s.owner, studentRepo, sha)
+	data, _, err := s.client.Git.GetBlobRaw(ctx, s.owner, s.repo, sha)
 	if err != nil || policy.BlobSHA(data) != sha {
 		return nil, errSubmit
 	}
@@ -282,7 +279,7 @@ func (s *Submitter) fetchBlob(ctx context.Context, sha string) ([]byte, error) {
 }
 
 func (s *Submitter) lookupBranch(ctx context.Context, branch string) (bool, string, *SubmitError) {
-	ref, resp, err := s.client.Git.GetRef(ctx, s.owner, studentRepo, "heads/"+branch)
+	ref, resp, err := s.client.Git.GetRef(ctx, s.owner, s.repo, "heads/"+branch)
 	if err == nil {
 		if !gitSHA.MatchString(ref.GetObject().GetSHA()) {
 			return false, "", submitf(ErrCodeSubmitFailed, statusSubmitFailed, "受管分支 %s 引用非法", branch)
@@ -303,7 +300,7 @@ func (s *Submitter) createBlobs(ctx context.Context, resolved []policy.ResolvedC
 			continue
 		}
 		want := policy.BlobSHA(rc.Content)
-		blob, _, err := s.client.Git.CreateBlob(ctx, s.owner, studentRepo, &github.Blob{
+		blob, _, err := s.client.Git.CreateBlob(ctx, s.owner, s.repo, &github.Blob{
 			Content:  github.String(base64.StdEncoding.EncodeToString(rc.Content)),
 			Encoding: github.String("base64"),
 		})
@@ -332,7 +329,7 @@ func (s *Submitter) createTree(ctx context.Context, baseTreeSHA string, resolved
 			entries = append(entries, entry(rc.Path, github.String(blobSHAs[rc.Path])))
 		}
 	}
-	tree, _, err := s.client.Git.CreateTree(ctx, s.owner, studentRepo, baseTreeSHA, entries)
+	tree, _, err := s.client.Git.CreateTree(ctx, s.owner, s.repo, baseTreeSHA, entries)
 	if err != nil || !gitSHA.MatchString(tree.GetSHA()) {
 		return "", submitf(ErrCodeSubmitFailed, statusSubmitFailed, "创建树失败")
 	}
@@ -362,7 +359,7 @@ func (s *Submitter) createCommit(ctx context.Context, req SubmitRequest, treeSHA
 	if req.Body != "" {
 		message += "\n\n" + req.Body
 	}
-	commit, _, err := s.client.Git.CreateCommit(ctx, s.owner, studentRepo, &github.Commit{
+	commit, _, err := s.client.Git.CreateCommit(ctx, s.owner, s.repo, &github.Commit{
 		Message: github.String(message),
 		Tree:    &github.Tree{SHA: github.String(treeSHA)},
 		Parents: []*github.Commit{{SHA: github.String(parentSHA)}},
@@ -376,7 +373,7 @@ func (s *Submitter) createCommit(ctx context.Context, req SubmitRequest, treeSHA
 func (s *Submitter) writeBranch(ctx context.Context, branch string, exists bool, commitSHA string) *SubmitError {
 	refName := "refs/heads/" + branch
 	if exists {
-		ref, _, err := s.client.Git.UpdateRef(ctx, s.owner, studentRepo, &github.Reference{
+		ref, _, err := s.client.Git.UpdateRef(ctx, s.owner, s.repo, &github.Reference{
 			Ref:    github.String(refName),
 			Object: &github.GitObject{Type: github.String(commitObject), SHA: github.String(commitSHA)},
 		}, false)
@@ -385,7 +382,7 @@ func (s *Submitter) writeBranch(ctx context.Context, branch string, exists bool,
 		}
 		return nil
 	}
-	ref, _, err := s.client.Git.CreateRef(ctx, s.owner, studentRepo, &github.Reference{
+	ref, _, err := s.client.Git.CreateRef(ctx, s.owner, s.repo, &github.Reference{
 		Ref:    github.String(refName),
 		Object: &github.GitObject{Type: github.String(commitObject), SHA: github.String(commitSHA)},
 	})
@@ -403,7 +400,7 @@ func (s *Submitter) publishPullRequest(ctx context.Context, branch string, exist
 		if serr != nil {
 			return 0, "", serr
 		}
-		updated, _, err := s.client.PullRequests.Edit(ctx, s.owner, studentRepo, pr.GetNumber(), &github.PullRequest{
+		updated, _, err := s.client.PullRequests.Edit(ctx, s.owner, s.repo, pr.GetNumber(), &github.PullRequest{
 			Title: github.String(req.Title),
 			Body:  github.String(req.Body),
 		})
@@ -412,7 +409,7 @@ func (s *Submitter) publishPullRequest(ctx context.Context, branch string, exist
 		}
 		return int64(updated.GetNumber()), updated.GetHTMLURL(), nil
 	}
-	created, _, err := s.client.PullRequests.Create(ctx, s.owner, studentRepo, &github.NewPullRequest{
+	created, _, err := s.client.PullRequests.Create(ctx, s.owner, s.repo, &github.NewPullRequest{
 		Title: github.String(req.Title),
 		Head:  github.String(branch),
 		Base:  github.String(mainBranch),
@@ -425,7 +422,7 @@ func (s *Submitter) publishPullRequest(ctx context.Context, branch string, exist
 }
 
 func (s *Submitter) openPullRequest(ctx context.Context, branch string) (*github.PullRequest, *SubmitError) {
-	prs, _, err := s.client.PullRequests.List(ctx, s.owner, studentRepo, &github.PullRequestListOptions{
+	prs, _, err := s.client.PullRequests.List(ctx, s.owner, s.repo, &github.PullRequestListOptions{
 		Head:  s.owner + ":" + branch,
 		State: "open",
 	})

@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -77,6 +78,11 @@ func (f *fakeRunner) Run(ctx context.Context, argv []string, _ sandbox.ExecBudge
 			return sandbox.ExecResult{Stdout: []byte(f.extraPS)}, nil
 		case strings.Contains(sub, "network ls --filter"):
 			return sandbox.ExecResult{}, nil
+		case strings.Contains(sub, `inspect -f {{if eq .State.Status "exited"}}{{.State.ExitCode}}{{end}}`):
+			if f.terminated.Load() {
+				return sandbox.ExecResult{Stdout: []byte("0")}, nil
+			}
+			return sandbox.ExecResult{}, nil
 		case strings.Contains(sub, "inspect -f {{.State.ExitCode}}"):
 			return sandbox.ExecResult{Stdout: []byte("0")}, nil
 		case strings.Contains(sub, "inspect -f {{range .NetworkSettings.Networks}}"):
@@ -105,16 +111,21 @@ func (f *fakeRunner) argv() [][]string {
 }
 
 type fakeProber struct {
-	runner   *fakeRunner
-	livezHit int
-	mu       sync.Mutex
-	calls    []string
+	smokePath string
+	runner    *fakeRunner
+	livezHit  int
+	mu        sync.Mutex
+	calls     []string
 }
 
 func (p *fakeProber) Do(_ context.Context, method, url string, _ time.Duration) (ProbeResponse, error) {
 	p.mu.Lock()
 	p.calls = append(p.calls, method+" "+url)
 	p.mu.Unlock()
+	smoke := p.smokePath
+	if smoke == "" {
+		smoke = "/internal/smoke"
+	}
 	switch {
 	case strings.HasSuffix(url, "/livez"):
 		p.mu.Lock()
@@ -133,7 +144,7 @@ func (p *fakeProber) Do(_ context.Context, method, url string, _ time.Duration) 
 	case strings.HasSuffix(url, "/version"):
 		return ProbeResponse{Status: 200, Body: []byte(
 			`{"app_id":"student-app","source_sha":"` + strings.Repeat("a", 40) + `","build_id":"42"}`)}, nil
-	case strings.HasSuffix(url, "/internal/smoke"):
+	case strings.HasSuffix(url, smoke):
 		if method != "POST" {
 			return ProbeResponse{Status: 405}, nil
 		}
@@ -586,4 +597,143 @@ func containsPair(argv []string, flag, value string) bool {
 		}
 	}
 	return false
+}
+
+func webPreset() Preset {
+	return Preset{Name: "web", Stateless: true, Platform: "linux/amd64", AppPort: 9000,
+		VersionFields: []string{"app_id", "source_sha", "build_id"}, ReadyTimeout: time.Second, GracePeriod: time.Second}
+}
+
+func TestStatelessPresetValidation(t *testing.T) {
+	if err := webPreset().validate(); err != nil {
+		t.Fatal(err)
+	}
+	for name, mutate := range map[string]func(*Preset){
+		"PostgresRef":                    func(p *Preset) { p.PostgresRef = testPreset().PostgresRef },
+		"MigrateArgs":                    func(p *Preset) { p.MigrateArgs = []string{"migrate"} },
+		"SmokePath":                      func(p *Preset) { p.SmokePath = "relative" },
+		"Platform":                       func(p *Preset) { p.Platform = "" },
+		"port zero":                      func(p *Preset) { p.AppPort = 0 },
+		"port overflow":                  func(p *Preset) { p.AppPort = 65536 },
+		"VersionFields":                  func(p *Preset) { p.VersionFields = nil },
+		"ReadyTimeout":                   func(p *Preset) { p.ReadyTimeout = 0 },
+		"GracePeriod":                    func(p *Preset) { p.GracePeriod = 0 },
+		"missing postgres configuration": func(p *Preset) { p.Stateless = false },
+	} {
+		p := webPreset()
+		mutate(&p)
+		if err := p.validate(); err == nil {
+			t.Errorf("accepted %s", name)
+		}
+	}
+}
+
+func TestStatelessChecksStage(t *testing.T) {
+	for _, tc := range []struct {
+		name, smoke string
+		args        []string
+	}{
+		{"image-defaults", "", nil},
+		{"explicit-command-and-smoke", "/check", []string{"node", "app.js"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ex, runner, prober := newTestExecutor(t)
+			p := webPreset()
+			p.SmokePath, p.ServeArgs = tc.smoke, tc.args
+			prober.smokePath = tc.smoke
+			if err := p.validate(); err != nil {
+				t.Fatal(err)
+			}
+			j := &job{ctx: context.Background(), id: JobID(strings.Repeat("a", 64)), preset: p, dir: t.TempDir(), image: "candidate/web"}
+			if err := ex.checksStage(j); err != nil {
+				t.Fatal(err)
+			}
+			files, err := os.ReadDir(j.dir)
+			if err != nil || len(files) != 0 || j.pg != "" {
+				t.Fatalf("unexpected DB state: %v %q %v", files, j.pg, err)
+			}
+
+			calls := runner.argv()
+			if len(calls) != 6 || !slices.Equal(calls[0], []string{"docker", "network", "create", "--internal", "--label", "shipmate.build=" + string(j.id), j.network}) {
+				t.Fatalf("expected internal network, one candidate, two inspections, TERM and exit check: %v", calls)
+			}
+			wantRun := []string{"docker", "run", "-d", "--pull=never", "--name", j.network + "-app", "--network", j.network, "--label", "shipmate.build=" + string(j.id),
+				"--user", "10001:10001", "--read-only", "--tmpfs", "/tmp:noexec,nosuid,nodev", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--init",
+				"--memory", "512m", "--memory-swap", "512m", "--cpus", "1.0", "--pids-limit", "128", j.image}
+			if !slices.Equal(calls[1], append(wantRun, tc.args...)) || !containsPrefix(calls[2], "{{.Config.User}}") ||
+				!slices.Equal(calls[4], []string{"docker", "kill", "-s", "TERM", j.app}) || !strings.Contains(strings.Join(calls[5], " "), ".State.Status") {
+				t.Fatalf("unexpected Docker commands: %v", calls)
+			}
+			const base = "http://172.18.0.9:9000"
+			wantProbes := []string{"GET " + base + "/livez", "GET " + base + "/livez", "GET " + base + "/readyz", "GET " + base + "/version"}
+			wantChecks := []CheckKind{CheckHardening, CheckLivez, CheckReadyz, CheckVersion}
+			if tc.smoke != "" {
+				wantProbes = append(wantProbes, "POST "+base+tc.smoke)
+				wantChecks = append(wantChecks, CheckSmoke)
+			}
+			wantProbes = append(wantProbes, "GET "+base+"/readyz")
+			wantChecks = append(wantChecks, CheckSigterm)
+			if !slices.Equal(prober.calls, wantProbes) || len(j.checks) != len(wantChecks) {
+				t.Fatalf("probes %v, checks %+v", prober.calls, j.checks)
+			}
+			for i, kind := range wantChecks {
+				if j.checks[i].Check != kind || !j.checks[i].Passed {
+					t.Fatalf("checks: %+v", j.checks)
+				}
+			}
+		})
+	}
+}
+
+func TestNamedOCIImageBindings(t *testing.T) {
+	for _, tc := range []struct{ ref, arg string }{
+		{"golang", "GOLANG_IMAGE"}, {"python", "PYTHON_IMAGE"}, {"node", "NODE_IMAGE"}, {"node-22", "NODE_22_IMAGE"},
+		{"registry.example/node:22", ""}, {"Node", ""}, {strings.Repeat("a", 33), ""},
+	} {
+		t.Run(tc.ref, func(t *testing.T) {
+			ex, runner, _ := newTestExecutor(t)
+			f := newOCIFixture(t)
+			ex.cfg.EgressProxy = f.proxy(t)
+			ex.cfg.OCIImages = []OCIImageSpec{{Reference: tc.ref, Manifest: f.manifest, Config: f.config, Layers: f.layers}}
+			j := &job{ctx: context.Background(), id: JobID(strings.Repeat("a", 64)), dir: t.TempDir(), preset: webPreset(), image: "candidate/web"}
+			if err := ex.buildStage(j); err != nil {
+				t.Fatal(err)
+			}
+			var build []string
+			for _, argv := range runner.argv() {
+				if argv[0] == "buildctl" {
+					build = argv
+				}
+			}
+			if build == nil {
+				t.Fatal("buildctl did not run")
+			}
+			if tc.arg == "" {
+				if contains(build, "--oci-layout") || containsPrefix(build, "context:") || containsPrefix(build, "build-arg:") {
+					t.Fatalf("invalid reference bound: %v", build)
+				}
+				return
+			}
+			digest := f.manifest.SHA256
+			if !containsPair(build, "--oci-layout", tc.ref+"="+filepath.Join(j.dir, "oci-images", digest)) ||
+				!containsPair(build, "--opt", "context:"+tc.ref+"=oci-layout:"+tc.ref+"@sha256:"+digest) ||
+				!containsPair(build, "--opt", "build-arg:"+tc.arg+"="+tc.ref) {
+				t.Fatalf("missing OCI binding: %v", build)
+			}
+		})
+	}
+}
+
+func TestPostgresSmokeOverride(t *testing.T) {
+	ex, _, prober := newTestExecutor(t)
+	p := testPreset()
+	p.SmokePath = "/custom"
+	prober.smokePath = p.SmokePath
+	j := &job{ctx: context.Background(), id: JobID(strings.Repeat("a", 64)), preset: p, dir: t.TempDir(), image: "candidate/web"}
+	if err := ex.checksStage(j); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(prober.calls, "POST http://172.18.0.9:8080/custom") || j.pg == "" || j.checks[0].Check != CheckMigrate {
+		t.Fatalf("PostgreSQL checks: %+v, probes: %v", j.checks, prober.calls)
+	}
 }

@@ -5,7 +5,9 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"path"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/Dailiduzhou/shipmate/internal/policy"
@@ -13,56 +15,69 @@ import (
 )
 
 const (
-	MaxReadFile  = 128 << 10
-	MaxReadTotal = 1 << 20
-	maxGitReply  = 8 << 20 // Recursive GitHub trees may be larger than blobs.
-	studentRepo  = "student-app"
+	MaxReadFile   = 128 << 10
+	MaxReadTotal  = 1 << 20
+	maxGitReply   = 8 << 20 // Recursive GitHub trees may be larger than blobs.
+	githubAPIBase = "https://api.github.com"
+	studentRepo   = "student-app"
 )
 
 var (
 	validOwner = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,38}$`)
+	validRepo  = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
 	gitSHA     = regexp.MustCompile(`^[a-f0-9]{40}$`)
 	errRead    = errors.New("repo.read failed")
 )
 
-// GitHubReader reads text at an immutable commit in one configured student-app
-// repository. It accepts a read-only installation token from trusted wiring.
+func githubBase(owner, repo, token, apiBase string) (*url.URL, error) {
+	if !validOwner.MatchString(owner) || token == "" {
+		return nil, errors.New("GitHub requires repository owner and installation token")
+	}
+	if !validRepo.MatchString(repo) || repo == "." || repo == ".." {
+		return nil, errors.New("invalid GitHub repository name")
+	}
+	u, err := url.Parse(apiBase)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" ||
+		u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return nil, errors.New("GitHub requires an absolute https base URL without path, credentials, query or fragment")
+	}
+	return &url.URL{Scheme: u.Scheme, Host: u.Host, Path: "/"}, nil
+}
+
+// repoPath returns only canonical API paths inside the configured repository.
+func repoPath(p, owner, repo string) (string, bool) {
+	route, ok := strings.CutPrefix(p, "/repos/"+owner+"/"+repo+"/")
+	return route, ok && path.Clean(p) == p
+}
+
+// GitHubReader reads text at an immutable commit in one configured repository.
 type GitHubReader struct {
 	owner  string
+	repo   string
 	client *github.Client
 }
 
 func NewGitHubReader(owner, token string) (*GitHubReader, error) {
-	return newGitHubReader(owner, token, http.DefaultTransport)
+	return NewGitHubReaderForRepo(owner, studentRepo, token)
 }
 
 func newGitHubReader(owner, token string, transport http.RoundTripper) (*GitHubReader, error) {
-	if !validOwner.MatchString(owner) || token == "" {
-		return nil, errors.New("GitHub reader requires repository owner and installation token")
-	}
-	client := &http.Client{
-		Timeout: 5 * time.Second,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-		Transport: readOnlyTransport{next: transport, apiHost: "api.github.com"},
-	}
-	return &GitHubReader{owner: owner, client: github.NewClient(client).WithAuthToken(token)}, nil
+	return NewGitHubReaderWithBase(owner, token, githubAPIBase, transport)
 }
 
-// NewGitHubReaderWithBase 构造指向指定 https 基址的只读 GitHub 读取器，
-// 供离线回环验收夹具使用（生产装配仅使用 NewGitHubReader，固定
-// api.github.com）。apiBase 必须是不含路径、凭据、查询与片段的全 https
-// 绝对 URL；transport 为注入的 RoundTripper（nil 时使用默认传输），
-// 由调用方负责对基址的 TLS 信任锚配置。
 func NewGitHubReaderWithBase(owner, token, apiBase string, transport http.RoundTripper) (*GitHubReader, error) {
-	u, err := url.Parse(apiBase)
-	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" ||
-		u.Fragment != "" || (u.Path != "" && u.Path != "/") {
-		return nil, errors.New("GitHub reader requires an absolute https base URL without path, credentials, query or fragment")
-	}
-	if !validOwner.MatchString(owner) || token == "" {
-		return nil, errors.New("GitHub reader requires repository owner and installation token")
+	return NewGitHubReaderForRepoWithBase(owner, studentRepo, token, apiBase, transport)
+}
+
+func NewGitHubReaderForRepo(owner, repo, token string) (*GitHubReader, error) {
+	return NewGitHubReaderForRepoWithBase(owner, repo, token, githubAPIBase, nil)
+}
+
+// NewGitHubReaderForRepoWithBase accepts a trusted HTTPS fixture and its TLS transport.
+func NewGitHubReaderForRepoWithBase(owner, repo, token, apiBase string, transport http.RoundTripper) (*GitHubReader, error) {
+	u, err := githubBase(owner, repo, token, apiBase)
+	if err != nil {
+		return nil, err
 	}
 	if transport == nil {
 		transport = http.DefaultTransport
@@ -72,20 +87,23 @@ func NewGitHubReaderWithBase(owner, token, apiBase string, transport http.RoundT
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
-		Transport: readOnlyTransport{next: transport, apiHost: u.Host},
+		Transport: readOnlyTransport{next: transport, apiHost: u.Host, owner: owner, repo: repo},
 	}
 	gh := github.NewClient(client).WithAuthToken(token)
-	gh.BaseURL = &url.URL{Scheme: u.Scheme, Host: u.Host, Path: "/"}
-	return &GitHubReader{owner: owner, client: gh}, nil
+	gh.BaseURL = u
+	return &GitHubReader{owner: owner, repo: repo, client: gh}, nil
 }
 
 type readOnlyTransport struct {
 	next    http.RoundTripper
 	apiHost string
+	owner   string
+	repo    string
 }
 
 func (t readOnlyTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	if r.Method != http.MethodGet || r.URL.Scheme != "https" || r.URL.Host != t.apiHost {
+	route, ok := repoPath(r.URL.Path, t.owner, t.repo)
+	if !ok || !strings.HasPrefix(route, "git/") || r.Method != http.MethodGet || r.URL.Scheme != "https" || r.URL.Host != t.apiHost {
 		return nil, errRead
 	}
 	resp, err := t.next.RoundTrip(r)
@@ -99,12 +117,12 @@ func (t readOnlyTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 // ReadText receives a validated session commit and validated repo-relative paths.
 // It never resolves a path through symlinks, submodules, or GitHub download URLs.
 func (r *GitHubReader) ReadText(ctx context.Context, commit string, paths []string) ([][]byte, error) {
-	c, _, err := r.client.Git.GetCommit(ctx, r.owner, studentRepo, commit)
+	c, _, err := r.client.Git.GetCommit(ctx, r.owner, r.repo, commit)
 	if err != nil || c.GetSHA() != commit || !gitSHA.MatchString(c.GetTree().GetSHA()) {
 		return nil, errRead
 	}
 	sha := c.GetTree().GetSHA()
-	tree, _, err := r.client.Git.GetTree(ctx, r.owner, studentRepo, sha, true)
+	tree, _, err := r.client.Git.GetTree(ctx, r.owner, r.repo, sha, true)
 	if err != nil || tree.GetSHA() != sha || tree.Truncated == nil || tree.GetTruncated() {
 		return nil, errRead
 	}
@@ -140,7 +158,7 @@ func (r *GitHubReader) ReadText(ctx context.Context, commit string, paths []stri
 		blob, cached := blobs[sha]
 		if !cached {
 			var err error
-			blob, _, err = r.client.Git.GetBlobRaw(ctx, r.owner, studentRepo, sha)
+			blob, _, err = r.client.Git.GetBlobRaw(ctx, r.owner, r.repo, sha)
 			if err != nil || policy.BlobSHA(blob) != sha {
 				return nil, errRead
 			}

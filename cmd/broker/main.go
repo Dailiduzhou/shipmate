@@ -51,8 +51,8 @@ type config struct {
 	serverKeyPath   string // Broker 服务端私钥 PEM 路径
 	clientCAPath    string // 客户端受信 CA PEM 路径
 	auditDir        string // 审计哈希链目录（链文件 audit.jsonl）
-	repoOwner       string // student-app 仓库 owner
-	githubToken     string // student-app 受限安装令牌（不进日志/审计）
+	repoOwner       string // 受管仓库 owner
+	githubToken     string // 受管仓库受限安装令牌（不进日志/审计）
 	sessionID       string // bootstrap 会话 ID
 	sessionIdentity string // bootstrap 会话绑定的 mTLS 身份键（CN/首个 SAN）
 	baseSHA         string // bootstrap 会话基准 commit（40 位小写 hex）
@@ -119,6 +119,50 @@ func main() {
 	}
 }
 
+// 每个 Broker 只管理一个仓库。启动会话和管理面会话共用该仓库的登记表与客户端。
+type managedRepository struct {
+	fullName  string
+	sessions  *auth.Registry
+	reader    *gitops.GitHubReader
+	submitter *gitops.Submitter
+	ci        *gitops.CIReader
+}
+
+func newManagedRepository(cfg config, transport http.RoundTripper) (*managedRepository, error) {
+	repoName := "student-app"
+	if cfg.repoFullName != "" {
+		owner, name, ok := strings.Cut(cfg.repoFullName, "/")
+		if !ok || owner != cfg.repoOwner || name == "" || strings.Contains(name, "/") {
+			return nil, fmt.Errorf("BROKER_REPO_FULL_NAME 必须为 BROKER_REPO_OWNER 对应的 owner/name")
+		}
+		repoName = name
+	}
+
+	repo := &managedRepository{fullName: cfg.repoOwner + "/" + repoName, sessions: auth.NewRegistry(auth.Defaults{})}
+	var err error
+	if cfg.githubAPIBase != "" {
+		repo.reader, err = gitops.NewGitHubReaderForRepoWithBase(cfg.repoOwner, repoName, cfg.githubToken, cfg.githubAPIBase, transport)
+		if err == nil {
+			repo.submitter, err = gitops.NewSubmitterForRepoWithBase(cfg.repoOwner, repoName, cfg.githubToken, cfg.githubAPIBase, transport)
+		}
+		if err == nil {
+			repo.ci, err = gitops.NewCIReaderForRepoWithBase(cfg.repoOwner, repoName, cfg.githubToken, cfg.githubAPIBase, transport)
+		}
+	} else {
+		repo.reader, err = gitops.NewGitHubReaderForRepo(cfg.repoOwner, repoName, cfg.githubToken)
+		if err == nil {
+			repo.submitter, err = gitops.NewSubmitterForRepo(cfg.repoOwner, repoName, cfg.githubToken)
+		}
+		if err == nil {
+			repo.ci, err = gitops.NewCIReaderForRepo(cfg.repoOwner, repoName, cfg.githubToken)
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("构造 GitHub 适配器: %w", err)
+	}
+	return repo, nil
+}
+
 func run(cfg config, logger *slog.Logger) error {
 	// buildexecd 接线是二选一：只配 ADDR 或只配 SESSIONS 属于半装配，
 	// 启动即失败；两者都缺时 sandbox.build 以 503 Fail-Closed 拒绝。
@@ -165,10 +209,38 @@ func run(cfg config, logger *slog.Logger) error {
 		return fmt.Errorf("打开审计账本: %w", err)
 	}
 
+	var fixtureTransport http.RoundTripper
+	if cfg.githubAPIBase != "" {
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(clientCA) {
+			ledger.Close()
+			return fmt.Errorf("客户端 CA 无可用证书，无法为离线 GitHub 基址建立信任锚")
+		}
+		fixtureTransport = &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout: 5 * time.Second,
+			}).DialContext,
+			TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13},
+		}
+	}
+	repo, err := newManagedRepository(cfg, fixtureTransport)
+	if err != nil {
+		ledger.Close()
+		return err
+	}
+
+	var buildClient *BuildExecClient
+	if cfg.buildexecdAddr != "" && cfg.buildexecdSessions != "" {
+		buildClient, err = NewBuildExecClient(cfg.buildexecdAddr, cfg.buildexecdSessions)
+		if err != nil {
+			ledger.Close()
+			return fmt.Errorf("构造 buildexecd 客户端: %w", err)
+		}
+	}
 	// 会话登记表：登记受信 bootstrap 会话，签发的短期 session_token
 	// 写入受信输出文件（0600），由调度方安全收取。
-	registry := auth.NewRegistry(auth.Defaults{})
-	if _, token, err := registry.Register(auth.SessionSpec{
+	if _, token, err := repo.sessions.Register(auth.SessionSpec{
 		SessionID:      cfg.sessionID,
 		ClientIdentity: cfg.sessionIdentity,
 		BaseSHA:        cfg.baseSHA,
@@ -180,64 +252,11 @@ func run(cfg config, logger *slog.Logger) error {
 		return fmt.Errorf("写入 session_token 输出文件: %w", err)
 	}
 
-	// repo.read 与 proposal.submit 共用固定仓库和受控 HTTPS 信任配置；
-	// 两个适配器分别执行只读与 Git Data/PR 方法白名单。
-	var reader *gitops.GitHubReader
-	var submitter *gitops.Submitter
-	var fixtureTransport http.RoundTripper
-	if cfg.githubAPIBase != "" {
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(clientCA) {
-			ledger.Close()
-			return fmt.Errorf("客户端 CA 无可用证书，无法为离线 GitHub 基址建立信任锚")
-		}
-		transport := &http.Transport{
-			Proxy: http.ProxyFromEnvironment,
-			DialContext: (&net.Dialer{
-				Timeout: 5 * time.Second,
-			}).DialContext,
-			TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13},
-		}
-		fixtureTransport = transport
-		reader, err = gitops.NewGitHubReaderWithBase(cfg.repoOwner, cfg.githubToken, cfg.githubAPIBase, transport)
-		if err == nil {
-			submitter, err = gitops.NewSubmitterWithBase(cfg.repoOwner, cfg.githubToken, cfg.githubAPIBase, transport)
-		}
-	} else {
-		reader, err = gitops.NewGitHubReader(cfg.repoOwner, cfg.githubToken)
-		if err == nil {
-			submitter, err = gitops.NewSubmitter(cfg.repoOwner, cfg.githubToken)
-		}
-	}
-	if err != nil {
-		ledger.Close()
-		return fmt.Errorf("构造 GitHub 适配器: %w", err)
-	}
-
-	var buildClient *BuildExecClient
-	if cfg.buildexecdAddr != "" && cfg.buildexecdSessions != "" {
-		buildClient, err = NewBuildExecClient(cfg.buildexecdAddr, cfg.buildexecdSessions)
-		if err != nil {
-			ledger.Close()
-			return fmt.Errorf("构造 buildexecd 客户端: %w", err)
-		}
-	}
-	var ciReader *gitops.CIReader
-	if cfg.githubAPIBase != "" {
-		// 复用上方离线夹具传输（同一 TLS 信任锚）。
-		ciReader, err = gitops.NewCIReaderWithBase(cfg.repoOwner, cfg.githubToken, cfg.githubAPIBase, fixtureTransport)
-	} else {
-		ciReader, err = gitops.NewCIReader(cfg.repoOwner, cfg.githubToken)
-	}
-	if err != nil {
-		ledger.Close()
-		return fmt.Errorf("构造 CI 读取器: %w", err)
-	}
 	var builds mcp.BuildRequests
 	if buildClient != nil {
 		builds = buildRequests{client: buildClient}
 	}
-	handler := mcp.NewHandlerWithActions(registry, ledger, reader, submitter, builds, ciReader, cfg.ciWorkflows)
+	handler := mcp.NewHandlerWithActions(repo.sessions, ledger, repo.reader, repo.submitter, builds, repo.ci, cfg.ciWorkflows)
 	mux := http.NewServeMux()
 	mux.Handle("/mcp", handler)
 	mux.HandleFunc("/livez", func(w http.ResponseWriter, _ *http.Request) {
@@ -274,9 +293,9 @@ func run(cfg config, logger *slog.Logger) error {
 			cfg: adminConfig{
 				Addr: cfg.adminAddr, Path: cfg.adminPath, Token: cfg.adminToken,
 				DefaultIdentity: cfg.sessionIdentity, RepoOwner: cfg.repoOwner,
-				RepoFullName: cfg.repoFullName,
+				RepoFullName: repo.fullName,
 			},
-			registry: registry,
+			registry: repo.sessions,
 			ledger:   ledger,
 		}
 		if err := plane.cfg.validate(); err != nil {

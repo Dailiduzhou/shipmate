@@ -43,6 +43,8 @@ type config struct {
 	auditDir               string
 	sessionsFile           string
 	presetName             string
+	presetMode             string
+	smokePath              string
 	preset                 builder.Preset
 	jobDeadline            time.Duration
 	reapInterval           time.Duration
@@ -63,6 +65,9 @@ type config struct {
 
 // fillDefaults 只补工程常量（二进制路径与超时），信任面字段一律不给默认值。
 func (c *config) fillDefaults() {
+	if c.presetMode == "" {
+		c.presetMode = "postgres"
+	}
 	if c.buildkitBinary == "" {
 		c.buildkitBinary = "buildkitd"
 	}
@@ -102,6 +107,8 @@ func (c config) validate() error {
 		return errors.New("sessions file is required")
 	case c.presetName == "":
 		return errors.New("preset name is required")
+	case c.presetMode != "postgres" && c.presetMode != "stateless":
+		return errors.New("preset-mode must be postgres or stateless")
 	case c.reapInterval <= 0:
 		return errors.New("reap interval must be positive")
 	}
@@ -125,6 +132,8 @@ func loadConfig(args []string) (config, error) {
 	fs.StringVar(&cfg.auditDir, "audit", "/var/lib/shipmate-buildexecd/audit", "audit chain dir")
 	fs.StringVar(&cfg.sessionsFile, "sessions", "", "JSON file {session_id: token} provisioned by the scheduler")
 	fs.StringVar(&cfg.presetName, "preset", "student-app", "build preset name")
+	fs.StringVar(&cfg.presetMode, "preset-mode", "postgres", "contract checks (postgres|stateless)")
+	fs.StringVar(&cfg.smokePath, "smoke-path", "", "POST path (default /internal/smoke for postgres, skipped for stateless)")
 	fs.StringVar(&cfg.preset.PostgresRef, "postgres-ref", "", "digest-pinned postgres image for the contract DB")
 	fs.StringVar(&cfg.preset.MigrationsSHA256, "migrations-sha256", "", "migrations tree sha256 baked into the image")
 	fs.IntVar(&cfg.preset.MigrationsTargetVersion, "migrations-target", 0, "migrations target version")
@@ -163,15 +172,22 @@ func loadConfig(args []string) (config, error) {
 	}
 	cfg.preset.Name = cfg.presetName
 	cfg.preset.Platform = "linux/amd64"
-	cfg.preset.ServeArgs = []string{"/app/app", "serve"}
-	cfg.preset.MigrateArgs = []string{
-		"/app/app", "migrate",
-		"--migrations-dir=/app/migrations",
-		"--target-version={{TARGET_VERSION}}",
-		"--expected-tree-sha256={{TREE_SHA256}}",
-		"--release-id={{RELEASE_ID}}",
-	}
-	cfg.preset.ConfigYAML = `db:
+	cfg.preset.SmokePath = cfg.smokePath
+	cfg.preset.Stateless = cfg.presetMode == "stateless"
+	if cfg.preset.Stateless {
+		if cfg.preset.PostgresRef != "" || cfg.preset.MigrationsSHA256 != "" || cfg.preset.MigrationsTargetVersion != 0 {
+			return config{}, errors.New("stateless preset does not accept postgres or migration flags")
+		}
+	} else {
+		cfg.preset.ServeArgs = []string{"/app/app", "serve"}
+		cfg.preset.MigrateArgs = []string{
+			"/app/app", "migrate",
+			"--migrations-dir=/app/migrations",
+			"--target-version={{TARGET_VERSION}}",
+			"--expected-tree-sha256={{TREE_SHA256}}",
+			"--release-id={{RELEASE_ID}}",
+		}
+		cfg.preset.ConfigYAML = `db:
   host: {{PG_HOST}}
   port: 5432
   name: {{DB_NAME}}
@@ -179,6 +195,7 @@ func loadConfig(args []string) (config, error) {
   serve_user: app_rw
   migrate_user: app_migrator
 `
+	}
 	cfg.preset.VersionFields = []string{"app_id", "source_sha", "build_id"}
 	cfg.preset.ReadyTimeout = 90 * time.Second
 	cfg.preset.GracePeriod = 45 * time.Second
