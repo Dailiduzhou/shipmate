@@ -1,0 +1,27 @@
+services:
+  app:
+    image: ${APP_IMAGE:?digest image required}
+    user: "10001:10001"
+    ports: ["127.0.0.1:${SLOT_PORT:?slot port required}:8080"]
+    read_only: true
+    tmpfs: ["/tmp:size=64m,mode=1777,noexec,nosuid,nodev"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    cpus: "1.0"
+    mem_limit: 512m
+    pids_limit: 128
+    environment:
+      APP_CONFIG_FILE: /run/config/app.yaml
+    volumes:
+      - type: bind
+        source: ${CONFIG_DIR:?config dir required}/${CONFIG_REVISION:?config revision required}.yaml
+        target: /run/config/app.yaml
+        read_only: true
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"

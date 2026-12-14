@@ -211,6 +211,7 @@ func wire(log *slog.Logger) (*statemachine.Machine, error) {
 	if v := os.Getenv("STUDENT_DEPLOYER_TEMPLATE_DIR"); v != "" {
 		paths.TemplateDir = v
 		paths.SlotTemplate = v + "/compose.slot.yaml"
+		paths.StatelessSlotTemplate = v + "/compose.stateless.yaml"
 		paths.MigrateTemplate = v + "/compose.migrate.yaml"
 		paths.CaddyTemplate = v + "/Caddyfile.tmpl"
 	}
@@ -276,11 +277,12 @@ func wire(log *slog.Logger) (*statemachine.Machine, error) {
 	if backupScript == "" {
 		backupScript = paths.BackupScript
 	}
-	backupSHA, pinned := policy.ScriptSHA("scripts/backup-db.sh")
-	if !pinned {
+	var backupGate statemachine.BackupGate
+	if backupSHA, pinned := policy.ScriptSHA("scripts/backup-db.sh"); pinned {
+		backupGate = statemachine.NewScriptBackupGate(backupScript, backupSHA)
+	} else if !policy.IsStateless() {
 		return nil, errors.New("host-policy.ops_scripts_sha256 must pin scripts/backup-db.sh before any release")
 	}
-	backupGate := statemachine.NewScriptBackupGate(backupScript, backupSHA)
 
 	prober := statemachine.NewHTTPProber(func() (string, error) {
 		if profile.ExternalURL == "" {

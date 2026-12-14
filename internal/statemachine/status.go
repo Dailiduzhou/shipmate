@@ -20,6 +20,8 @@ type SlotSummary struct {
 
 // StatusReport 为 `deployer status` 的机器可读输出。
 type StatusReport struct {
+	ApprovalMode             string      `json:"approval_mode,omitempty"`
+	AppProfile               string      `json:"app_profile,omitempty"`
 	GeneratedAt              string      `json:"generated_at"`
 	ManualRequired           bool        `json:"manual_required"`
 	ManualRequiredReason     string      `json:"manual_required_reason,omitempty"`
@@ -64,6 +66,10 @@ func (m *Machine) statusCommand(ctx context.Context, st *State) (*Result, error)
 		FailedReleaseIDs:         st.FailedReleaseIDs,
 		LastPolledReleaseID:      st.LastPolledReleaseID,
 	}
+	if m.Policy != nil {
+		report.ApprovalMode = m.Policy.EffectiveApprovalMode()
+		report.AppProfile = m.Policy.EffectiveAppProfile()
+	}
 	j, jerr := LoadJournal(m.Paths.JournalFile)
 	if jerr == nil && j != nil {
 		report.JournalPhase = j.Phase
@@ -74,7 +80,7 @@ func (m *Machine) statusCommand(ctx context.Context, st *State) (*Result, error)
 	if port, ok, rerr := m.Caddy.CurrentUpstream(ctx); rerr == nil && ok {
 		report.RouteDetected = true
 		report.RoutePort = port
-		if slot, isSlot := SlotFromPort(port); isSlot {
+		if slot, isSlot := m.Paths.SlotFromPort(port); isSlot {
 			report.RouteSlot = slot
 		}
 	}

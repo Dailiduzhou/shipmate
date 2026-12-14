@@ -1,6 +1,6 @@
 # student-ops/ — 生产发布控制仓、宿主模板与排障手册规范
 
-本目录为独立生产运维控制仓库（线上独立映射为 `student-ops` GitHub 仓库）。**Shipmate Agent 与 GitHub App 对本仓库零访问权限、零安装**；所有变更均由人类维护者提交，生产发布强制执行**提交人与审批人分离（禁止自审自批）**。
+本目录为独立生产运维控制仓库（线上独立映射为 `student-ops` GitHub 仓库）。**Shipmate Agent 与 GitHub App 对本仓库零访问权限、零安装**；所有变更均由人类维护者提交，默认 `team` 模式强制执行**提交人与审批人分离（禁止自审自批）**。
 
 ---
 
@@ -70,6 +70,10 @@ networks:
     name: student-app-db
 ```
 
+### 1.1 无状态蓝绿槽位模板 `templates/compose.stateless.yaml`
+
+`app_profile=web-stateless` 使用镜像默认入口，进程监听 8080。仅传入 `APP_IMAGE`、`SLOT_PORT`、`CONFIG_DIR`、`CONFIG_REVISION`，只读挂载配置，不挂数据库秘密、不接入 `app_db`。Deployer 核对 `/readyz` 和 `/version` 返回的 `source_sha`，公网 `/internal/smoke` 必须返回 403。
+
 ### 2. 一次性数据库迁移模板 `templates/compose.migrate.yaml`
 仅在 `migration_mode == "expand"` 时由 Deployer 以 `docker compose run --rm migrator` 调用一次，跑完立即销毁：
 ```yaml
@@ -137,13 +141,15 @@ networks:
 1. **`.github/workflows/release.yaml`**（Action 固定 40 位 SHA）：
    - 触发条件：`main` 分支 `requests/prod.json` 变更；
    - **`verify-candidate`**：通过 GitHub API 反查 `student-app` 的 `build_run_id` 必须来自 `.github/workflows/image-publish.yaml` 在 `main` 上成功的 push run，并下载该 run 的 `candidate.json` 产物，核对 `source_sha`、`image`（含 `@sha256:`）与 `migrations_sha256` 完全一致，生成包含源码 Diff 链接与 SQL 变更摘要的 Job Summary；
-   - **`approve-production`**：固定 Job 显示名也为 `approve-production`（Deployer 按 Jobs API 的 `name` 核验），绑定 `environment: production`（开启 Required Reviewers 且勾选 Prevent self-reviews），等待非提交者的另一位维护者人工审批；
+   - **`approve-production`**：固定 Job 显示名也为 `approve-production`（Deployer 按 Jobs API 的 `name` 核验），绑定 `environment: production`。`team` 启用 Required Reviewers 与 Prevent self-reviews，等待另一位维护者审批。`solo` 不要求第二人审批，已有 Environment 规则仍生效；
    - **`publish-manifest`**：用 `actions: read` 取得已核验的 `release-context`，用 `contents: write` 签发 `generation = github.run_number`、`ops_commit = github.sha`、默认有效期 `24h`（`expires_at`）的 `manifest.json`，上传为不可变 GitHub Release 资产。
 2. **`policies/host-policy.json`**（唯一形态，`additionalProperties: false`）：`schema_version`、`app_id`、`environment`（固定 `production`）、`app_repo_id`/`ops_repo_id`/`release_workflow_id`（十进制数字字符串）、`image_registry_prefixes`（数组）、`allowed_config_revisions`（数组）、`ops_scripts_sha256`（脚本相对路径 → 64 位 SHA256）。该文件由 `bootstrap.sh` 先落零值脚手架（`"0"`/空清单），基础设施管理员按本表固化后才允许 Deployer 放行发布；`policies/validate-prod-request.py` 与 Deployer 的 `releaseauth.LoadHostPolicy` 对同一形态各自严格校验。
+   - 可选 `approval_mode` 为 `team`（默认）或 `solo`。两者都要校验同次成功 run、Jobs 和 `ops_commit` 下的请求。`solo` 允许审批 Job 完成且结论为 success 或 skipped，缺席时必须有同次成功 Job。
+   - 可选 `app_profile` 为 `postgres-app`（默认）或 `web-stateless`。前者要求 `none` 的目标版本为非负整数、`expand` 为正整数。后者只接受 `none` 和整数 0。两项均由宿主策略指定，发布请求与清单不得覆盖。
 3. **`runbooks/`**：按全局统一错误码（见 [`implementation.md`](../implementation.md) 错误码字典）逐一建立 `<ERR_CODE>.md` 值守操作手册（含现象判定、只读诊断命令、恢复步骤与禁止操作）。
 
 ---
 
 ## 四、模块必测验收项
 
-- **门禁与验收用例**：`F01`（未获独立审批绝不产出 Release 清单）、`SEC02`（App 无权访问 `student-ops`）、`SEC09`（篡改/跳过审批拦截）、`OPS02`（告警附准确 `runbooks/` 路径）。
+- **门禁与验收用例**：`F01`（team 未获独立审批绝不产出 Release 清单）、`SEC02`（App 无权访问 `student-ops`）、`SEC09`（篡改与 team 跳过审批拦截）、`OPS02`（告警附准确 `runbooks/` 路径）。

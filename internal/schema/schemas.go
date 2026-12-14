@@ -278,6 +278,8 @@ const schemaHostPolicy = `{
     "app_repo_id": { "$ref": "#/$defs/uint_id" },
     "ops_repo_id": { "$ref": "#/$defs/uint_id" },
     "release_workflow_id": { "$ref": "#/$defs/uint_id" },
+    "approval_mode": { "enum": ["team", "solo"] },
+    "app_profile": { "enum": ["postgres-app", "web-stateless"] },
     "image_registry_prefixes": {
       "type": "array",
       "items": { "type": "string", "minLength": 4 }

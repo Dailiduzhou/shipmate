@@ -347,6 +347,10 @@ func TestValidateHostPolicy(t *testing.T) {
 	if _, err := DecodeStrict[map[string]any](strings.NewReader(good), DefaultMaxBytes, NameHostPolicy); err != nil {
 		t.Fatalf("valid host policy must decode: %v", err)
 	}
+	solo := strings.Replace(good, "{", `{"approval_mode":"solo","app_profile":"web-stateless",`, 1)
+	if err := Validate(NameHostPolicy, []byte(solo)); err != nil {
+		t.Fatalf("valid solo stateless policy: %v", err)
+	}
 	// 零值脚手架（bootstrap.sh 写入）通过结构校验，语义检查由 releaseauth 兜底。
 	scaffold := `{"schema_version":1,"app_id":"student-app","environment":"production","app_repo_id":"0","ops_repo_id":"0","release_workflow_id":"0","image_registry_prefixes":[],"allowed_config_revisions":[],"ops_scripts_sha256":{}}`
 	if err := Validate(NameHostPolicy, []byte(scaffold)); err != nil {
@@ -355,6 +359,9 @@ func TestValidateHostPolicy(t *testing.T) {
 	for _, bad := range []struct{ name, body string }{
 		{"missing required", `{"schema_version":1,"app_id":"student-app","environment":"production","app_repo_id":"881029384","ops_repo_id":"881029385","image_registry_prefixes":[],"allowed_config_revisions":[],"ops_scripts_sha256":{}}`},
 		{"non sha256 value", strings.Replace(good, `"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"`, `"not-a-hash"`, 1)},
+		{"invalid approval_mode", strings.Replace(solo, "solo", "auto", 1)},
+		{"invalid app_profile", strings.Replace(solo, "web-stateless", "web", 1)},
+		{"extra with optional fields", strings.Replace(solo, "{", `{"extra":true,`, 1)},
 		{"non decimal release_workflow_id", strings.Replace(good, `"104211893"`, `"10a211893"`, 1)},
 		{"ops_scripts_key with ..", strings.Replace(good, `"scripts/backup-db.sh":`, `"../evil.sh":`, 1)},
 		{"ops_scripts_key absolute path", strings.Replace(good, `"scripts/backup-db.sh":`, `"/etc/passwd":`, 1)},

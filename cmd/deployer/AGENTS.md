@@ -17,9 +17,9 @@
 
 通过 GitHub Release Asset API（认证、`Accept: application/octet-stream`，CDN 不携带令牌）拉取 `manifest.json`，在任何镜像拉取或数据库操作前须通过以下核验。只为已提交或已隔离的版本记录 `ETag`；活跃版本收到 `304` 仍复验槽位与路由。
 
-1. **宿主策略匹配**：`releaseauth.LoadHostPolicy` 严格解码 `/etc/student-app/host-policy.json`（未知字段/重复键/体积超限拒绝；零值脚手架中的 `app_repo_id`/`ops_repo_id`/`release_workflow_id` 必须为 `> 0` 的十进制字符串，`image_registry_prefixes` 与 `allowed_config_revisions` 不得为空），核对 `ops_repo_id`、`app_repo_id`、`release_workflow_id`、镜像仓库前缀、本地已存在的 `config_revision` 配置文件，以及备份脚本 SHA256 与 `ops_scripts_sha256[scripts/backup-db.sh]` 一致；
+1. **宿主策略匹配**：`releaseauth.LoadHostPolicy` 严格解码 `/etc/student-app/host-policy.json`（未知字段/重复键/体积超限拒绝；零值脚手架中的 `app_repo_id`/`ops_repo_id`/`release_workflow_id` 必须为 `> 0` 的十进制字符串，`image_registry_prefixes` 与 `allowed_config_revisions` 不得为空），核对 `ops_repo_id`、`app_repo_id`、`release_workflow_id`、镜像仓库前缀、本地已存在的 `config_revision` 配置文件，`postgres-app` 必须固定 `ops_scripts_sha256["scripts/backup-db.sh"]`，执行前核对 SHA256；
 2. **严格 Schema 与时效**：通过 `internal/schema` 严格解码（`migration_mode` 仅限 `"none"` 或 `"expand"`，图像引用必须含 `@sha256:` 64 位摘要），且当前校准时钟 `< expires_at`；
-3. **审批链真实性**：调用 GitHub API 反查 `approval_run_id` 对应 Workflow Run 状态为 `completed/success`，且 `approve-production` 人工审批 Job 结论为 `success`；
+3. **审批链真实性**：两种模式均反查固定 ops 仓和 workflow 的 `main` push，核对 run ID、generation、attempt、`ops_commit` 及 `completed/success`。必须读取本次 attempt 的 Jobs，API 失败即拒绝。默认 `approval_mode=team` 要求 `approve-production` 为 `completed/success`。`solo` 也接受同次 `completed/skipped`，仅当该 Job 缺席时要求同次至少一个 `completed/success` Job。授权成功事件追加 `[approval_mode=solo]`；
 4. **不可变提交内容绑定**：按不可变 SHA `ops_commit` 拉取 `student-ops` 仓该提交下的 `requests/prod.json`，逐字段核对 `app_id`、`source_sha`、`build_run_id`、`image`、`config_revision`、`migration_mode`、`migration_target_version`、`migrations_sha256` 与 `manifest.json` 100% 一致（防 Release 资产被事后替换）；
 5. **单调序号与防重放**：
    - 若 `release_id` 等于当前 `state.json` 已生效版本：核对规范化 `manifest_hash` 一致且线上槽位/路由健康后直接返回 `ALREADY_APPLIED`（退出码 `0`，零副作用）；哈希不一致立即报 `ERR_MANIFEST_UNAUTHORIZED`；
@@ -43,6 +43,10 @@
 | `RollingBack` | 恢复 `Caddyfile.prev` 并 `caddy reload` → 经外部入口复验旧槽位 `N-1` 恢复（**检测故障至恢复 ≤120s**，**绝不执行逆向删列 SQL**）→ 销毁失败候选容器 → 写入 `failed_release_ids` 并触发独立告警 | 确保路由切回 `previous` 且旧槽位对外健康；若无历史版本记 `INITIAL_DEPLOY_FAILED`；若旧槽位亦不健康，置 `ManualRequired` 冻结自动轮询并发送最高优人工告警 |
 | `Committed` | 原子更新 `state.json`（翻转 `active`/`previous` 与 `last_successful_generation`），清理旧镜像时严格保留 `active` 与 `previous` 两版 digest | 置 `in_progress=false` 完成事务收敛 |
 
+上表的数据库、备份和业务探针适用于默认 `app_profile=postgres-app`。`web-stateless` 只接收 `migration_mode=none` 且 `migration_target_version=0`。启动和清理均使用 `compose.stateless.yaml`。本地与外部入口核对 `/readyz`、`/version` 中的 `source_sha`，外部另测 `/internal/smoke` 返回 403。观察窗口轮询就绪与封禁，失败即进入回滚，旧槽位无法恢复则冻结为 `ManualRequired`。无状态模式不探测业务读写，不判共享数据库故障。
+
+`deployer status` 输出生效的 `approval_mode` 和 `app_profile`。状态查询与崩溃恢复均按宿主配置的蓝绿端口识别槽位。
+
 ### 1. 事件流与计时（`deploy-events.jsonl` / `timings.json`）
 
 - 写入统一委托 `internal/events.Writer`（foundation 单点）：Schema 校验、每行 `fsync` 与 timings 聚合不在 deployer 内重复实现。
@@ -64,7 +68,7 @@
 | `STUDENT_DEPLOYER_LOCK_FILE` | `flock` 排他锁文件 |
 | `STUDENT_DEPLOYER_HOST_POLICY` / `_PROFILE_CONF` / `_CONFIG_DIR` | host-policy、profile.conf 与 `config_revision` 目录 |
 | `STUDENT_DEPLOYER_CADDYFILE` / `_TEMPLATE_DIR` | Caddyfile（`.prev/.next` 同目录派生）与宿主模板目录 |
-| `STUDENT_DEPLOYER_BACKUP_SCRIPT` | 发布前快速备份脚本（默认 `/opt/student-app/scripts/backup-db.sh`，SHA256 必须已被 `host-policy.ops_scripts_sha256["scripts/backup-db.sh"]` 固化，缺失即装配失败） |
+| `STUDENT_DEPLOYER_BACKUP_SCRIPT` | 发布前快速备份脚本（默认 `/opt/student-app/scripts/backup-db.sh`，`postgres-app` 缺少 SHA256 固定值即装配失败，`web-stateless` 可省略该脚本条目） |
 | `STUDENT_DEPLOYER_CADDY_BIN` / `_DOCKER_BIN` | `caddy` / `docker` 二进制 |
 | `STUDENT_DEPLOYER_GITHUB_TOKEN_FILE` | GitHub 令牌文件绝对路径，只允许属主访问。文件缺失、空值、非普通文件或多条令牌使装配失败，退出 1 |
 | `STUDENT_DEPLOYER_GITHUB_TOKEN` / `_GITHUB_API` | 内联 token 与 API BaseURL。内联 token 与文件方式互斥 |
@@ -74,4 +78,4 @@
 
 ## 四、模块必测验收项
 
-- **门禁与验收用例**：`F06`、`F07`、`F09`、`SEC09`（伪造/篡改/跳过审批/过期 `manifest` 拦截）、`SEC10`（低 `generation` 重放、同号异哈希拦截、失败版本隔离不死循环）、`DEP01–DEP07`（切流前止损、≤120s 自动回退、端口/磁盘预检、`flock` 并发互斥、三处关键窗口 `SIGKILL` 收敛、`ALREADY_APPLIED` 幂等、断连 AgentKit 独立运行）、`DATA01` & `DATA03`。
+- **门禁与验收用例**：`F06`、`F07`、`F09`、`SEC09`（伪造、篡改、过期及 team 跳过审批拦截）、`SEC10`（低 `generation` 重放、同号异哈希拦截、失败版本隔离不死循环）、`DEP01–DEP07`（切流前止损、≤120s 自动回退、端口/磁盘预检、`flock` 并发互斥、三处关键窗口 `SIGKILL` 收敛、`ALREADY_APPLIED` 幂等、断连 AgentKit 独立运行）、`DATA01` & `DATA03`。

@@ -32,6 +32,7 @@ const (
 // VerifyResult 为核验结论载荷。
 type VerifyResult struct {
 	Outcome      Outcome
+	ApprovalMode string
 	Manifest     *Manifest
 	ManifestHash string
 	Reason       string // 判定依据（事件流 message）
@@ -63,7 +64,10 @@ func (v *Verifier) now() time.Time { return v.Now() }
 // 返回的 VerifyResult.Outcome 语义见常量；基础设施级故障（如 GitHub 拒绝应答）
 // 同样归为 OutcomeRejected（Fail-Closed：无法核验即拒绝部署），Reason 会标注证据。
 func (v *Verifier) Verify(ctx context.Context, raw []byte, cur CurrentState) *VerifyResult {
-	res := &VerifyResult{Outcome: OutcomeRejected, ErrCode: ErrCodeManifestUnauthorized}
+	res := &VerifyResult{
+		Outcome: OutcomeRejected, ErrCode: ErrCodeManifestUnauthorized,
+		ApprovalMode: v.Policy.EffectiveApprovalMode(),
+	}
 
 	// 第 0 步：严格 Schema 解码 + 规范化哈希锁定。
 	manifest, err := StrictDecodeManifest(raw)
@@ -154,6 +158,9 @@ func (v *Verifier) Verify(ctx context.Context, raw []byte, cur CurrentState) *Ve
 	res.Reason = "verified ops run " + manifest.ApprovalRunID +
 		" (attempt " + i64toa(int64(manifest.ApprovalRunAttempt)) + ")" +
 		" and immutable commit " + manifest.OpsCommit[:10]
+	if v.Policy.IsSolo() {
+		res.Reason += " [approval_mode=solo]"
+	}
 	return res
 }
 
@@ -162,7 +169,7 @@ func (v *Verifier) Verify(ctx context.Context, raw []byte, cur CurrentState) *Ve
 //  2. status == completed 且 conclusion == success；
 //  3. run attempt 与 manifest 记录一致（防挂起/重跑后的漂移）；
 //  4. 触发提交 == ops_commit（Run 与清单同源）；
-//  5. approve-production Job 结论为 success。
+//  5. 按宿主审批模式核对本次 attempt 的 Jobs。
 func (v *Verifier) verifyApprovalChain(ctx context.Context, m *Manifest) (WorkflowRun, error) {
 	runID, err := strconv.ParseInt(m.ApprovalRunID, 10, 64)
 	if err != nil || runID <= 0 {
@@ -203,18 +210,31 @@ func (v *Verifier) verifyApprovalChain(ctx context.Context, m *Manifest) (Workfl
 	if err != nil {
 		return WorkflowRun{}, NewVerifyError("approval jobs listing failed: " + err.Error())
 	}
-	found := false
+	solo := v.Policy.IsSolo()
+	found, hasSuccess := false, false
 	for _, job := range jobs {
-		if job.Name == ApprovalJobNameFixed {
-			found = true
-			if job.Attempt != m.ApprovalRunAttempt || job.Status != "completed" || job.Conclusion != "success" {
-				return WorkflowRun{}, NewVerifyError("approval job " + ApprovalJobNameFixed + " is " +
-					job.Status + "/" + job.Conclusion + ", expected completed/success")
-			}
+		completed := job.Attempt == m.ApprovalRunAttempt && job.Status == "completed"
+		success := completed && job.Conclusion == "success"
+		if job.Name != ApprovalJobNameFixed {
+			hasSuccess = hasSuccess || success
+			continue
 		}
+		found = true
+		if success || (solo && completed && job.Conclusion == "skipped") {
+			continue
+		}
+		expected := "completed/success"
+		if solo {
+			expected += " or completed/skipped in the release attempt"
+		}
+		return WorkflowRun{}, NewVerifyError("approval job " + ApprovalJobNameFixed + " is " +
+			job.Status + "/" + job.Conclusion + ", expected " + expected)
 	}
-	if !found {
+	if !found && !solo {
 		return WorkflowRun{}, NewVerifyError("approval job " + ApprovalJobNameFixed + " missing from run " + m.ApprovalRunID)
+	}
+	if !found && !hasSuccess {
+		return WorkflowRun{}, NewVerifyError("solo release attempt has no completed/success job")
 	}
 	return run, nil
 }

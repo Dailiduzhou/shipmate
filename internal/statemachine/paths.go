@@ -24,10 +24,11 @@ type Paths struct {
 	CaddyfilePrev string // Caddyfile.prev 回滚锚点
 	CaddyfileNext string // 新配置 staged 临时文件（validate 后原子替换）
 
-	TemplateDir     string // /opt/student-app/templates
-	SlotTemplate    string // compose.slot.yaml
-	MigrateTemplate string // compose.migrate.yaml
-	CaddyTemplate   string // Caddyfile.tmpl
+	TemplateDir           string // /opt/student-app/templates
+	SlotTemplate          string // compose.slot.yaml
+	StatelessSlotTemplate string // compose.stateless.yaml
+	MigrateTemplate       string // compose.migrate.yaml
+	CaddyTemplate         string // Caddyfile.tmpl
 
 	BackupScript string // /opt/student-app/scripts/backup-db.sh（发布前快速备份门禁）
 
@@ -60,15 +61,18 @@ func DefaultPaths() Paths {
 		Caddyfile:       "/etc/caddy/Caddyfile",
 		CaddyfilePrev:   "/etc/caddy/Caddyfile.prev",
 		CaddyfileNext:   "/etc/caddy/Caddyfile.next",
-		TemplateDir:     tplDir,
-		SlotTemplate:    filepath.Join(tplDir, "compose.slot.yaml"),
-		MigrateTemplate: filepath.Join(tplDir, "compose.migrate.yaml"),
-		CaddyTemplate:   filepath.Join(tplDir, "Caddyfile.tmpl"),
-		BackupScript:    "/opt/student-app/scripts/backup-db.sh",
-		DiskCheckRoot:   "/",
-		ComposePrefix:   "student-app-",
-		SlotPortBlue:    18080,
-		SlotPortGreen:   18081,
+
+		TemplateDir:           tplDir,
+		SlotTemplate:          filepath.Join(tplDir, "compose.slot.yaml"),
+		StatelessSlotTemplate: filepath.Join(tplDir, "compose.stateless.yaml"),
+		MigrateTemplate:       filepath.Join(tplDir, "compose.migrate.yaml"),
+		CaddyTemplate:         filepath.Join(tplDir, "Caddyfile.tmpl"),
+
+		BackupScript:  "/opt/student-app/scripts/backup-db.sh",
+		DiskCheckRoot: "/",
+		ComposePrefix: "student-app-",
+		SlotPortBlue:  18080,
+		SlotPortGreen: 18081,
 	}
 }
 
@@ -94,16 +98,29 @@ func NewTestPaths(root string) Paths {
 		Caddyfile:       filepath.Join(caddyDir, "Caddyfile"),
 		CaddyfilePrev:   filepath.Join(caddyDir, "Caddyfile.prev"),
 		CaddyfileNext:   filepath.Join(caddyDir, "Caddyfile.next"),
-		TemplateDir:     tplDir,
-		SlotTemplate:    filepath.Join(tplDir, "compose.slot.yaml"),
-		MigrateTemplate: filepath.Join(tplDir, "compose.migrate.yaml"),
-		CaddyTemplate:   filepath.Join(tplDir, "Caddyfile.tmpl"),
-		BackupScript:    filepath.Join(root, "opt", "student-app", "scripts", "backup-db.sh"),
-		DiskCheckRoot:   root,
-		ComposePrefix:   "student-app-",
-		SlotPortBlue:    18080,
-		SlotPortGreen:   18081,
+
+		TemplateDir:           tplDir,
+		SlotTemplate:          filepath.Join(tplDir, "compose.slot.yaml"),
+		StatelessSlotTemplate: filepath.Join(tplDir, "compose.stateless.yaml"),
+		MigrateTemplate:       filepath.Join(tplDir, "compose.migrate.yaml"),
+		CaddyTemplate:         filepath.Join(tplDir, "Caddyfile.tmpl"),
+
+		BackupScript:  filepath.Join(root, "opt", "student-app", "scripts", "backup-db.sh"),
+		DiskCheckRoot: root,
+		ComposePrefix: "student-app-",
+		SlotPortBlue:  18080,
+		SlotPortGreen: 18081,
 	}
+}
+
+func (p Paths) SlotTemplateFor(stateless bool) string {
+	if !stateless {
+		return p.SlotTemplate
+	}
+	if p.StatelessSlotTemplate == "" && p.TemplateDir != "" {
+		return filepath.Join(p.TemplateDir, "compose.stateless.yaml")
+	}
+	return p.StatelessSlotTemplate
 }
 
 // ComposePrefixOr 返回生效的 compose 工程名前缀（空值回退生产默认）。

@@ -191,6 +191,32 @@ func TestPolicyStaticChecks(t *testing.T) {
 	}
 }
 
+func TestStatelessMigrationPolicy(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "prod-cfg-v2.yaml"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	p := testPolicy()
+	p.AppProfile = AppProfileWebStateless
+	for _, tc := range []struct {
+		mode   string
+		target int
+		ok     bool
+	}{{"expand", 1, false}, {"none", 1, false}, {"none", 0, true}} {
+		raw := encodeManifestWithOverrides(t, func(m map[string]any) {
+			m["migration_mode"], m["migration_target_version"] = tc.mode, tc.target
+		})
+		m, err := StrictDecodeManifest(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = p.CheckPolicyStatic(m, dir)
+		if (err == nil) != tc.ok || (err != nil && (!IsVerifyError(err) || !strings.Contains(err.Error(), "web-stateless"))) {
+			t.Errorf("mode=%s target=%d: %v", tc.mode, tc.target, err)
+		}
+	}
+}
+
 // ---- ops_commit 逐字段绑定 ----
 
 func TestProdBindsMatch(t *testing.T) {
@@ -346,6 +372,70 @@ func TestVerifyAuthorizedHappyPath(t *testing.T) {
 	}
 	if !strings.Contains(res.Reason, "verified ops run 129845102") {
 		t.Fatalf("reason must cite run evidence: %q", res.Reason)
+	}
+}
+
+func TestApprovalModes(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "prod-cfg-v2.yaml"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	raw := mustJSON(t, validManifestJSON())
+	for _, tc := range []struct {
+		name           string
+		patch          func(*fakeGH)
+		teamOK, soloOK bool
+	}{
+		{"success", func(g *fakeGH) {}, true, true},
+		{"skipped", func(g *fakeGH) { g.jobs[1].Conclusion = "skipped" }, false, true},
+		{"omitted", func(g *fakeGH) { g.jobs = g.jobs[:1] }, false, true},
+		{"failed", func(g *fakeGH) { g.jobs[1].Conclusion = "failure" }, false, false},
+		{"pending", func(g *fakeGH) { g.jobs[1].Status = "queued" }, false, false},
+		{"stale approval", func(g *fakeGH) { g.jobs[1].Attempt++ }, false, false},
+		{"empty", func(g *fakeGH) { g.jobs = nil }, false, false},
+		{"jobs unavailable", func(g *fakeGH) { g.jobsErr = errFakeTransport }, false, false},
+		{"stale success", func(g *fakeGH) { g.jobs = g.jobs[:1]; g.jobs[0].Attempt++ }, false, false},
+		{"incomplete", func(g *fakeGH) { g.jobs = g.jobs[:1]; g.jobs[0].Status = "in_progress" }, false, false},
+		{"no success", func(g *fakeGH) { g.jobs = g.jobs[:1]; g.jobs[0].Conclusion = "skipped" }, false, false},
+		{"workflow", func(g *fakeGH) { g.run.WorkflowID++ }, false, false},
+		{"repository", func(g *fakeGH) { g.run.RepoID++ }, false, false},
+		{"generation", func(g *fakeGH) { g.run.Number++ }, false, false},
+		{"tampered request", func(g *fakeGH) {
+			g.jobs = g.jobs[:1]
+			fetch := g.contentsFn
+			g.contentsFn = func(path, ref string) ([]byte, error) {
+				raw, err := fetch(path, ref)
+				return bytes.Replace(raw, []byte("prod-cfg-v2"), []byte("prod-cfg-v1"), 1), err
+			}
+		}, false, false},
+	} {
+		for _, mode := range []string{ApprovalModeTeam, ApprovalModeSolo} {
+			want := tc.teamOK
+			if mode == ApprovalModeSolo {
+				want = tc.soloOK
+			}
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				p, gh := testPolicy(), fakeHappyGH(t)
+				p.ApprovalMode = mode
+				tc.patch(gh)
+				res := newVerifier(gh, p, dir).Verify(context.Background(), raw, emptyState())
+				if res.ApprovalMode != mode || (res.Outcome == OutcomeAuthorized) != want {
+					t.Fatalf("want authorized=%v, got %+v", want, res)
+				}
+				if !want {
+					if res.Outcome != OutcomeRejected || res.ErrCode != ErrCodeManifestUnauthorized {
+						t.Fatalf("expected unauthorized, got %+v", res)
+					}
+					if p.IsSolo() && tc.name == "tampered request" && !strings.Contains(res.Reason, "config_revision mismatch") {
+						t.Fatalf("expected binding rejection, got %+v", res)
+					}
+					return
+				}
+				if !res.ApprovalVerified || !res.BindVerified || strings.HasSuffix(res.Reason, " [approval_mode=solo]") != p.IsSolo() {
+					t.Fatalf("unexpected authorization evidence: %+v", res)
+				}
+			})
+		}
 	}
 }
 
@@ -560,6 +650,14 @@ func TestLoadHostPolicyStrict(t *testing.T) {
 	pol, err := LoadHostPolicy(path)
 	if err != nil {
 		t.Fatalf("valid host policy must load: %v", err)
+	}
+	if pol.ApprovalMode != ApprovalModeTeam || pol.AppProfile != AppProfilePostgres {
+		t.Fatalf("unexpected defaults: %+v", pol)
+	}
+	write(strings.Replace(good, "{", `{"approval_mode":"solo","app_profile":"web-stateless",`, 1))
+	solo, err := LoadHostPolicy(path)
+	if err != nil || !solo.IsSolo() || !solo.IsStateless() {
+		t.Fatalf("solo policy: %+v, err=%v", solo, err)
 	}
 	if pol.AppRepoID != 881029384 || pol.OpsRepoID != 881029385 || pol.ReleaseWorkflowID != 104211893 {
 		t.Fatalf("decimal ids not parsed: %+v", pol)

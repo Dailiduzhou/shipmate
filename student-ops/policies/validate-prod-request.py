@@ -26,6 +26,7 @@ POLICY_KEYS = {
     "release_workflow_id", "image_registry_prefixes", "allowed_config_revisions",
     "ops_scripts_sha256",
 }
+POLICY_OPTIONAL_KEYS = {"approval_mode", "app_profile"}
 HEX40 = re.compile(r"[0-9a-f]{40}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
 DIGITS = re.compile(r"[0-9]+")
@@ -56,9 +57,16 @@ def validate(req, policy):
         extra, missing = sorted(set(req) - REQUEST_KEYS), sorted(REQUEST_KEYS - set(req))
         errs.append(f"字段集违例（additionalProperties 语义）：多出 {extra}，缺少 {missing}")
         return errs
-    if set(policy) != POLICY_KEYS:
-        errs.append(f"host-policy.json 字段集违例：{sorted(set(policy) ^ POLICY_KEYS)}")
+    keys = set(policy)
+    allowed_keys = POLICY_KEYS | POLICY_OPTIONAL_KEYS
+    if not POLICY_KEYS <= keys <= allowed_keys:
+        errs.append(f"host-policy.json 字段集违例：多出 {sorted(keys - allowed_keys)}，缺少 {sorted(POLICY_KEYS - keys)}")
         return errs
+    if policy.get("approval_mode", "team") not in ("team", "solo"):
+        errs.append("host-policy.approval_mode 仅允许 team 或 solo")
+    profile = policy.get("app_profile", "postgres-app")
+    if profile not in ("postgres-app", "web-stateless"):
+        errs.append("host-policy.app_profile 仅允许 postgres-app 或 web-stateless")
 
     prefixes = policy["image_registry_prefixes"]
     if not isinstance(prefixes, list) or not prefixes or not all(isinstance(x, str) and x for x in prefixes):
@@ -97,8 +105,13 @@ def validate(req, policy):
         errs.append("migration_mode 仅允许 \"none\" 或 \"expand\"")
 
     target = req["migration_target_version"]
-    if not _is_plain_int(target) or target < 1:
-        errs.append("migration_target_version 必须为正整数")
+    if profile == "web-stateless":
+        if mode != "none" or not _is_plain_int(target) or target != 0:
+            errs.append("web-stateless 要求 migration_mode=none 且 migration_target_version 为整数 0")
+    else:
+        minimum = 1 if mode == "expand" else 0
+        if not _is_plain_int(target) or target < minimum:
+            errs.append(f"migration_target_version 必须为不小于 {minimum} 的整数")
 
     mig = req["migrations_sha256"]
     if not isinstance(mig, str) or not HEX64.fullmatch(mig):

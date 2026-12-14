@@ -124,7 +124,7 @@ func (m *Machine) reconcileCandidateReady(ctx context.Context, st *State, j *Jou
 			Message: "cannot verify current route; candidate destroyed and release isolated"}, nil
 	}
 	if ok {
-		if slot, isSlot := SlotFromPort(port); isSlot && slot == j.TargetSlot {
+		if slot, isSlot := m.Paths.SlotFromPort(port); isSlot && slot == j.TargetSlot {
 			// 路由已异常接管至候选：按 Switched 语义收敛（外探决定提交或回退）。
 			j.Phase = PhaseSwitched
 			if err := j.Save(m.Paths.JournalFile, m.now()); err != nil {
@@ -195,6 +195,8 @@ func (m *Machine) resumeSwitched(ctx context.Context, st *State, j *Journal) (*R
 	observed := m.observeWindow(ctx, j)
 	dur := m.now().Sub(oStart)
 	switch observed {
+	case observeInterrupted:
+		return nil, ctx.Err()
 	case observePassed:
 		_ = m.Events.Emit(m.now(), j.ReleaseID, StepObserveWindow, EventStatusSuccess, dur, "",
 			"observation window recompleted after restart: external healthy")

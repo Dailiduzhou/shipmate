@@ -33,6 +33,8 @@
 
 已内嵌的 Schema 注册名：`manifest`、`candidate`、`requests.prod`、`journal`（Deployer WAL）、`deployer.state`（Deployer 双版本记账）、`host-policy`（宿主固定发布策略）、`deploy-event`、`mcp.repo.read`、`mcp.sandbox.build`、`mcp.proposal.submit`、`mcp.ci.read`。Deployer 的 `journal.json` / `state.json` 自身即跨重启边界文件，写入后再读取必须经此处严格解码（篡改或字段漂移返回 `ERR_STATE_DAMAGED`）。
 
+`host-policy` 增加两个独立可选枚举。省略 `approval_mode` 时由 releaseauth 设为 `team`，另可选 `solo`。省略 `app_profile` 时设为 `postgres-app`，另可选 `web-stateless`。空字符串、未知值和额外字段均拒绝。`manifest` 和 `requests.prod` 不接受这两个宿主字段。
+
 ### 2. `internal/audit`：JCS 哈希链与 Fail-Closed
 - 单条记录结构：`seq`（单调递增 uint64）、`timestamp`（RFC3339Nano UTC）、`actor`、`session_id`、`action`、`phase`（`intent` | `result` | `rejected`）、`payload`、`prev_hash`（64 位小写 hex，首条为 64 个 `0`）、`hash`。
 - 计算公式：将除 `hash` 外的字段按 **RFC 8785 (JCS)** 序列化为规范字节流 `canonical_bytes`，计算 `hash = hex(sha256(ascii(prev_hash) + canonical_bytes))`。

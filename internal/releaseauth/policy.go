@@ -10,6 +10,13 @@ import (
 	"github.com/Dailiduzhou/shipmate/internal/schema"
 )
 
+const (
+	ApprovalModeTeam       = "team"
+	ApprovalModeSolo       = "solo"
+	AppProfilePostgres     = "postgres-app"
+	AppProfileWebStateless = "web-stateless"
+)
+
 // HostPolicy 为宿主固定发布策略（student-ops/policies/host-policy.json，
 // 由基础设施管理员安装至 /etc/student-app/host-policy.json，只读）。
 // JSON 内所有数字 ID 以十进制字符串承载（对齐 internal/schema 的 uint_id 契约）。
@@ -17,6 +24,8 @@ type HostPolicy struct {
 	SchemaVersion          int               `json:"schema_version"`
 	AppID                  string            `json:"app_id"`
 	Environment            string            `json:"environment"`
+	ApprovalMode           string            `json:"approval_mode,omitempty"`
+	AppProfile             string            `json:"app_profile,omitempty"`
 	OpsRepoID              int64             `json:"-"`
 	AppRepoID              int64             `json:"-"`
 	ReleaseWorkflowID      int64             `json:"-"`
@@ -30,6 +39,8 @@ type hostPolicyJSON struct {
 	SchemaVersion          int               `json:"schema_version"`
 	AppID                  string            `json:"app_id"`
 	Environment            string            `json:"environment"`
+	ApprovalMode           string            `json:"approval_mode,omitempty"`
+	AppProfile             string            `json:"app_profile,omitempty"`
 	AppRepoID              string            `json:"app_repo_id"`
 	OpsRepoID              string            `json:"ops_repo_id"`
 	ReleaseWorkflowID      string            `json:"release_workflow_id"`
@@ -59,10 +70,14 @@ func LoadHostPolicy(path string) (*HostPolicy, error) {
 		SchemaVersion:          wire.SchemaVersion,
 		AppID:                  wire.AppID,
 		Environment:            wire.Environment,
+		ApprovalMode:           wire.ApprovalMode,
+		AppProfile:             wire.AppProfile,
 		ImageRegistryPrefixes:  wire.ImageRegistryPrefixes,
 		AllowedConfigRevisions: wire.AllowedConfigRevisions,
 		OpsScriptsSHA256:       wire.OpsScriptsSHA256,
 	}
+	p.ApprovalMode = p.EffectiveApprovalMode()
+	p.AppProfile = p.EffectiveAppProfile()
 	for _, f := range []struct {
 		name string
 		src  string
@@ -90,6 +105,23 @@ func LoadHostPolicy(path string) (*HostPolicy, error) {
 	return p, nil
 }
 
+func (p *HostPolicy) EffectiveApprovalMode() string {
+	if p.ApprovalMode == "" {
+		return ApprovalModeTeam
+	}
+	return p.ApprovalMode
+}
+
+func (p *HostPolicy) EffectiveAppProfile() string {
+	if p.AppProfile == "" {
+		return AppProfilePostgres
+	}
+	return p.AppProfile
+}
+
+func (p *HostPolicy) IsSolo() bool      { return p.EffectiveApprovalMode() == ApprovalModeSolo }
+func (p *HostPolicy) IsStateless() bool { return p.EffectiveAppProfile() == AppProfileWebStateless }
+
 // ScriptSHA 返回 host-policy 固化的运维脚本 SHA256（按仓库相对路径查表）。
 func (p *HostPolicy) ScriptSHA(name string) (string, bool) {
 	sum, ok := p.OpsScriptsSHA256[name]
@@ -102,6 +134,9 @@ func (p *HostPolicy) ScriptSHA(name string) (string, bool) {
 func (p *HostPolicy) CheckPolicyStatic(m *Manifest, configDir string) error {
 	if m.AppID != p.AppID {
 		return NewVerifyError("app_id " + m.AppID + " not allowed by host policy")
+	}
+	if p.IsStateless() && (m.IsExpand() || m.MigrationTargetVersion != 0) {
+		return NewVerifyError("web-stateless requires migration_mode=none and migration_target_version=0")
 	}
 	if !p.imageAllowed(m.Image) {
 		return NewVerifyError("image registry prefix of " + m.Image + " not in host policy allowlist")

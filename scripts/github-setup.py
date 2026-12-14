@@ -2,15 +2,17 @@
 """github-setup.py — student-app / student-ops 双仓门禁一键配置与套餐硬预检。
 
 契约（scripts/AGENTS.md §二.2）：
-  1. 前置硬预检：调用 GitHub API 实测目标账号/组织在 student-ops 仓是否支持配置
+  1. team（默认）前置硬预检：调用 GitHub API 实测目标账号/组织在 student-ops 仓是否支持配置
      ``Environment required reviewers`` 与 ``prevent_self_review``；套餐或权限不支持
      （如个人免费私有仓）立即显式报错非零退出，**严禁静默降级为无审批发布**。
   2. 幂等配置：
      * student-app 与 student-ops 的 main 分支 Ruleset（禁直推/禁强推/禁删除、
-       强制 PR 状态检查、新提交自动使旧 Review 失效、CODEOWNERS 审查强制生效）；
-     * student-ops 的 production Environment 独立审批人列表 + prevent_self_review。
+       强制 PR 状态检查、新提交自动使旧 Review 失效、team 强制 CODEOWNERS 审查）；
+     * team 配置 student-ops 的 production Environment 独立审批人列表 + prevent_self_review。
+     * solo 无第二审批人，保留双仓 PR、CI、应用仓 Tag 禁建与运维仓清单发布。
 
 用法：
+    github-setup.py --mode solo --app-repo <o/r> --ops-repo <o/r>
     github-setup.py --self-test                                # 离线正负例回归（make self-check）
     github-setup.py --dry-run --app-repo <o/r> --ops-repo <o/r> \
         --approver <login> [--approver team:<org>/<slug>] ...   # 预检 + 打印计划，零写操作
@@ -129,10 +131,11 @@ def build_ruleset_payload(status_checks: List[str], required_approvals: int) -> 
     - deletion：禁删除
     - non_fast_forward：禁强推
     - pull_request：禁直推（经 PR 才能合入）+ 新提交自动使旧 Review 失效 +
-      CODEOWNERS 强制 + 最后推送者需他人批准（生产最小姿态）
+      team 强制 CODEOWNERS 与最后推送者以外的人批准，solo 固定 0 票
     - required_status_checks（可选）：强制 PR 状态检查通过（strict：落后须更新）
     字段名遵循 Repository Ruleset API，而非旧 Branch Protection API。
     """
+    team = required_approvals > 0
     rules: List[Dict[str, Any]] = [
         {"type": "deletion"},
         {"type": "non_fast_forward"},
@@ -141,8 +144,8 @@ def build_ruleset_payload(status_checks: List[str], required_approvals: int) -> 
             "parameters": {
                 "required_approving_review_count": required_approvals,
                 "dismiss_stale_reviews_on_push": True,
-                "require_code_owner_review": True,
-                "require_last_push_approval": True,
+                "require_code_owner_review": team,
+                "require_last_push_approval": team,
                 "required_review_thread_resolution": False,
             },
         },
@@ -209,10 +212,10 @@ def verify_ruleset_response(
         p = r.get("parameters") or {}
         if p.get("dismiss_stale_reviews_on_push") is not True:
             problems.append("dismiss_stale_reviews_on_push 未生效")
-        if p.get("require_code_owner_review") is not True:
-            problems.append("require_code_owner_review 未生效")
-        if p.get("require_last_push_approval") is not True:
-            problems.append("require_last_push_approval 未生效")
+        team = expect_approvals > 0
+        for key in ("require_code_owner_review", "require_last_push_approval"):
+            if p.get(key) is not team:
+                problems.append(f"{key} 未生效" if team else f"{key} 应为 False")
         approvals = p.get("required_approving_review_count")
         if type(approvals) is not int or approvals != expect_approvals:
             problems.append(
@@ -472,6 +475,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument("--app-repo", help="student-app 仓库（owner/name）")
     parser.add_argument("--ops-repo", help="student-ops 仓库（owner/name）")
+    parser.add_argument("--mode", choices=["team", "solo"], default="team",
+                        help="team 需要独立审批人（默认），solo 保留 PR 和 CI，无第二审批人")
     parser.add_argument("--approver", action="append", default=[],
                         help="独立审批人（用户 login，可重复；或 team:<org>/<slug>）")
     parser.add_argument("--app-status-check", action="append", default=[],
@@ -481,7 +486,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--wait-timer", type=int, default=0,
                         help="production 部署等待计时器（秒，默认 0）")
     parser.add_argument("--required-approvals", type=int, default=1,
-                        help="main 分支 PR 必需批准人数（默认 1）")
+                        help="team 的 main 分支 PR 必需批准人数（默认 1，solo 固定 0）")
     parser.add_argument("--token-file", type=Path, help="GitHub 令牌文件（或环境变量 GITHUB_TOKEN）")
     parser.add_argument("--api-base", default=API_BASE_DEFAULT, help="GitHub API base（GHE 自定义）")
     parser.add_argument("--dry-run", action="store_true", help="预检 + 打印计划（零写操作）")
@@ -499,12 +504,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         if "/" not in name or len(name.split("/")) != 2:
             print(f"github-setup.py: 仓库参数须为 owner/name: {name!r}", file=sys.stderr)
             return 2
-    if not args.approver:
+    team = args.mode == "team"
+    if not team and args.approver:
+        print("github-setup.py: --approver 仅适用于 --mode team，不能与 --mode solo 同用", file=sys.stderr)
+        return 2
+    if team and not args.approver:
         print("github-setup.py: 至少一名独立审批人（--approver，可重复）", file=sys.stderr)
         return 2
-    if args.required_approvals < 1:
+    if team and args.required_approvals < 1:
         print("github-setup.py: --required-approvals 至少为 1", file=sys.stderr)
         return 2
+
+    approvals = args.required_approvals if team else 0
+    if not team:
+        print("MODE[solo]: 无第二审批人门禁，仍强制 PR 工作流、CI 检查、应用仓 Tag 禁建及运维仓 manifest 发布。")
 
     token = None
     if args.token_file is not None:
@@ -529,26 +542,28 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"connected: {app_repo['full_name']} / {ops_repo['full_name']} "
               f"(owner type: {ops_repo['owner']['type']})")
 
-        # —— CODEOWNERS 必备预检（require_code_owner_review 需其真实存在才非空转）——
-        for repo_name in (args.app_repo, args.ops_repo):
-            path = check_codeowners_exists(api, repo_name)
-            if path is None:
-                raise CapabilityError(
-                    f"{repo_name} 缺少 CODEOWNERS 文件（{list(CODEOWNER_CANDIDATES)} 均未发现）："
-                    "require_code_owner_review 将空转，须先提交 CODEOWNERS 再配置门禁"
-                )
-            print(f"preflight[{repo_name}]: CODEOWNERS @ {path}")
+        reviewers = []
+        if team:
+            # —— CODEOWNERS 必备预检（require_code_owner_review 需其真实存在才非空转）——
+            for repo_name in (args.app_repo, args.ops_repo):
+                path = check_codeowners_exists(api, repo_name)
+                if path is None:
+                    raise CapabilityError(
+                        f"{repo_name} 缺少 CODEOWNERS 文件（{list(CODEOWNER_CANDIDATES)} 均未发现）："
+                        "require_code_owner_review 将空转，须先提交 CODEOWNERS 再配置门禁"
+                    )
+                print(f"preflight[{repo_name}]: CODEOWNERS @ {path}")
 
-        # —— 前置硬预检 + production Environment 配置（先于一切 Ruleset 写操作）——
-        reviewers = resolve_reviewers(api, args.approver)
-        if len(reviewers) < 2:
-            print("WARN: 独立审批人少于 2 人：单点不可用，建议至少配置两名", file=sys.stderr)
-        configure_production_environment(api, args.ops_repo, reviewers, args.wait_timer, args.dry_run)
+            # —— 前置硬预检 + production Environment 配置（先于一切 Ruleset 写操作）——
+            reviewers = resolve_reviewers(api, args.approver)
+            if len(reviewers) < 2:
+                print("WARN: 独立审批人少于 2 人：单点不可用，建议至少配置两名", file=sys.stderr)
+            configure_production_environment(api, args.ops_repo, reviewers, args.wait_timer, args.dry_run)
 
         # —— Rulesets（幂等 upsert + 回读复核）——
-        configure_ruleset(api, args.app_repo, app_checks, args.dry_run, args.required_approvals)
+        configure_ruleset(api, args.app_repo, app_checks, args.dry_run, approvals)
         configure_tag_ruleset(api, args.app_repo, args.dry_run)
-        configure_ruleset(api, args.ops_repo, ops_checks, args.dry_run, args.required_approvals)
+        configure_ruleset(api, args.ops_repo, ops_checks, args.dry_run, approvals)
 
     except CapabilityError as exc:
         print(f"github-setup.py: FATAL {redact(str(exc))}", file=sys.stderr)
@@ -565,13 +580,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         "dry_run": args.dry_run,
         "ruleset": RULESET_NAME,
         "tag_ruleset": TAG_RULESET_NAME,
-        "environment": PRODUCTION_ENV,
+        "mode": args.mode,
+        "environment": PRODUCTION_ENV if team else None,
         "app_repo": args.app_repo,
         "ops_repo": args.ops_repo,
         "approvers": [r.get("login", r.get("slug")) for r in (reviewers or [])],
         "app_status_checks": app_checks,
         "ops_status_checks": ops_checks,
-        "prevent_self_review": True,
+        "prevent_self_review": team,
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     print(json.dumps(summary, ensure_ascii=False, sort_keys=True))
@@ -824,7 +840,7 @@ def self_test() -> int:
     check("GitHubAPI rejects empty token", api_requires_token)
 
     # 9) 完整 dry-run 调用路径：模拟 API，覆盖仓库、Tree、审批人、Environment 与分页 GET。
-    def dry_run_api_methods():
+    def dry_run_api_methods(mode="team"):
         import contextlib
         import io
         import urllib.parse
@@ -872,12 +888,30 @@ def self_test() -> int:
             with tempfile.TemporaryDirectory() as tmp:
                 token_file = Path(tmp) / "token"
                 token_file.write_text("offline-test-token", encoding="utf-8")
-                with contextlib.redirect_stdout(io.StringIO()):
+                options = (["--mode", "solo", "--ops-status-check", "ops-ci"] if mode == "solo" else
+                           ["--approver", "alice", "--approver", "team:acme/devs"])
+                with contextlib.redirect_stdout(io.StringIO()) as output:
                     rc = main(["--dry-run", "--app-repo", "acme/app", "--ops-repo", "acme/ops",
-                               "--approver", "alice", "--approver", "team:acme/devs",
-                               "--token-file", str(token_file)])
+                               *options, "--token-file", str(token_file)])
         finally:
             urllib.request.urlopen = original_urlopen
+        if mode == "solo":
+            lines = output.getvalue().splitlines()
+            summary = json.loads(lines[-1])
+            expected_calls = [
+                ("GET", "/repos/acme/app"),
+                ("GET", "/repos/acme/ops"),
+                ("GET", "/repos/acme/app/rulesets?per_page=100&page=1"),
+                ("GET", "/repos/acme/app/rulesets?per_page=100&page=1"),
+                ("GET", "/repos/acme/ops/rulesets?per_page=100&page=1"),
+            ]
+            ok = (rc == 0 and calls == expected_calls and lines[0].startswith("MODE[solo]:")
+                  and summary["mode"] == "solo" and summary["environment"] is None
+                  and summary["prevent_self_review"] is False and summary["approvers"] == []
+                  and summary["app_status_checks"] == ["pr-checks"]
+                  and summary["ops_status_checks"] == ["ops-ci"]
+                  and summary["tag_ruleset"] == TAG_RULESET_NAME)
+            return ok, repr((calls, summary))
         expected = {
             "/repos/acme/app/git/trees/main?recursive=1",
             "/repos/acme/ops/git/trees/main?recursive=1",
@@ -892,6 +926,47 @@ def self_test() -> int:
         return ok, repr(calls)
 
     check("dry-run API call paths use explicit GET", dry_run_api_methods)
+
+    def solo_payload():
+        payload = build_ruleset_payload(["ci-a"], 0)
+        rules = {r["type"]: r.get("parameters") for r in payload["rules"]}
+        ok = (set(rules) == {"deletion", "non_fast_forward", "pull_request", "required_status_checks"}
+              and rules["pull_request"] == {
+                  "required_approving_review_count": 0,
+                  "dismiss_stale_reviews_on_push": True,
+                  "require_code_owner_review": False,
+                  "require_last_push_approval": False,
+                  "required_review_thread_resolution": False,
+              } and rules["required_status_checks"] == {
+                  "strict_required_status_checks_policy": True,
+                  "required_status_checks": [{"context": "ci-a"}],
+              })
+        return ok, repr(payload)
+
+    def solo_verify():
+        payload = build_ruleset_payload(["ci-a"], 0)
+        if verify_ruleset_response(payload, ["ci-a"], 0) or not verify_ruleset_response(payload, ["ci-a"]):
+            return False, "solo/team response mismatch"
+        for key, value in (("required_approving_review_count", 1), ("require_code_owner_review", True),
+                           ("require_last_push_approval", True), ("dismiss_stale_reviews_on_push", False)):
+            payload = build_ruleset_payload(["ci-a"], 0)
+            payload["rules"][2]["parameters"][key] = value
+            if not verify_ruleset_response(payload, ["ci-a"], 0):
+                return False, f"accepted drift: {key}"
+        return True, ""
+
+    def solo_rejects_approver():
+        import contextlib
+        import io
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = main(["--app-repo", "acme/app", "--ops-repo", "acme/ops", "--mode", "solo",
+                       "--approver", "x", "--dry-run"])
+        return rc == 2 and "--mode team" in err.getvalue(), err.getvalue()
+
+    check("solo ruleset payload", solo_payload)
+    check("solo ruleset verification and drift", solo_verify)
+    check("solo rejects --approver", solo_rejects_approver)
+    check("solo dry-run API call sequence", lambda: dry_run_api_methods("solo"))
 
     print(f"github-setup self-test: {cases_passed}/{cases_total} passed")
     return 0 if cases_passed == cases_total else 1

@@ -115,6 +115,14 @@ type Machine struct {
 	defaultsOnce sync.Once // 默认值只落一次：并发 Execute（flock 竞争测试）不共享写窗口
 }
 
+func (m *Machine) isStateless() bool {
+	return m.Policy != nil && m.Policy.IsStateless()
+}
+
+func (m *Machine) slotTemplate() string {
+	return m.Paths.SlotTemplateFor(m.isStateless())
+}
+
 func (m *Machine) now() time.Time {
 	if m.Now != nil {
 		return m.Now()
@@ -184,6 +192,9 @@ func (m *Machine) Execute(ctx context.Context, cmd Command) (*Result, error) {
 
 	recRes, err := m.Reconcile(ctx, st)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
 		return &Result{Code: releaseauth.ErrCodeStateDamaged, Message: err.Error()}, nil
 	}
 	if recRes != nil && (recRes.Code != "" || cmd == CmdReconcile) {
@@ -313,15 +324,16 @@ func (m *Machine) verifyAlreadyApplied(ctx context.Context, st *State) (*Result,
 			"ALREADY_APPLIED release %s generation %d verified healthy (manifest_hash %s)",
 			st.ActiveReleaseID, st.ActiveGeneration, st.ActiveManifestHash)}, nil
 	}
-	// 分类：应用存活但 503（DB 依赖断连）vs 进程死亡/路由错乱。
-	readErr := m.Prober.LocalRead(ctx, st.ActiveSlot)
-	if (localErr != nil && probeKind(localErr) == ProbeUnhealthy) ||
-		(readErr != nil && probeKind(readErr) == ProbeUnhealthy) {
-		msg := fmt.Sprintf("shared PostgreSQL appears down while verifying applied release %s: local= %v; read= %v; external= %v", st.ActiveReleaseID, localErr, readErr, extErr)
-		_ = m.Events.Emit(m.now(), st.ActiveReleaseID, StepAlreadyAppliedCheck, EventStatusFailed, dur,
-			releaseauth.ErrCodeDependencyDBDown, msg)
-		m.sendAlarm(ctx, st.ActiveReleaseID, releaseauth.ErrCodeDependencyDBDown, msg)
-		return &Result{Code: releaseauth.ErrCodeDependencyDBDown, Message: msg}, nil
+	if !m.isStateless() {
+		readErr := m.Prober.LocalRead(ctx, st.ActiveSlot)
+		if (localErr != nil && probeKind(localErr) == ProbeUnhealthy) ||
+			(readErr != nil && probeKind(readErr) == ProbeUnhealthy) {
+			msg := fmt.Sprintf("shared PostgreSQL appears down while verifying applied release %s: local= %v; read= %v; external= %v", st.ActiveReleaseID, localErr, readErr, extErr)
+			_ = m.Events.Emit(m.now(), st.ActiveReleaseID, StepAlreadyAppliedCheck, EventStatusFailed, dur,
+				releaseauth.ErrCodeDependencyDBDown, msg)
+			m.sendAlarm(ctx, st.ActiveReleaseID, releaseauth.ErrCodeDependencyDBDown, msg)
+			return &Result{Code: releaseauth.ErrCodeDependencyDBDown, Message: msg}, nil
+		}
 	}
 	msg := fmt.Sprintf("active deployment %s unhealthy during already-applied verify: local=%v version=%v external=%v",
 		st.ActiveReleaseID, localErr, verErr, extErr)
@@ -542,7 +554,7 @@ func (m *Machine) migrationGate(ctx context.Context, st *State, j *Journal, mani
 	return nil
 }
 
-// verifySlotServing 要求槽位 /readyz + /version(source_sha) + /internal/smoke 全绿。
+// verifySlotServing 要求槽位 /readyz + /version(source_sha)，postgres-app 另测 /internal/smoke。
 func (m *Machine) verifySlotServing(ctx context.Context, slot Slot, expectSourceSHA string) error {
 	if err := m.Prober.LocalReady(ctx, slot); err != nil {
 		return err
@@ -554,23 +566,20 @@ func (m *Machine) verifySlotServing(ctx context.Context, slot Slot, expectSource
 	if ver.SourceSha != expectSourceSHA && expectSourceSHA != "" {
 		return &ProbeError{Kind: ProbeWrongBody, Detail: fmt.Sprintf("slot %s serving %s, expected %s", slot, ver.SourceSha, expectSourceSHA)}
 	}
+	if m.isStateless() {
+		return nil
+	}
 	return m.Prober.LocalSmoke(ctx, slot)
 }
 
 // candidatePhase 拉起非活跃候选槽位并等待 ready。
 func (m *Machine) candidatePhase(ctx context.Context, st *State, j *Journal, manifest *releaseauth.Manifest) *Result {
 	cStart := m.now()
-	err := m.Docker.ComposeDownSlot(ctx, m.Paths.SlotTemplate,
-		m.Paths.ComposeProject(j.TargetSlot), teardownEnv(j, m.Paths))
+	err := m.Docker.ComposeDownSlot(ctx, m.slotTemplate(),
+		m.Paths.ComposeProject(j.TargetSlot), m.slotEnv(j, "teardown"))
 	if err == nil {
-		err = m.Docker.ComposeUpSlot(ctx, m.Paths.SlotTemplate, m.Paths.ComposeProject(j.TargetSlot), map[string]string{
-			EnvAppImage:       manifest.Image,
-			EnvConfigRevision: manifest.ConfigRevision,
-			EnvSlotPort:       fmt.Sprintf("%d", m.Paths.SlotPort(j.TargetSlot)),
-			EnvConfigDir:      m.Paths.ConfigDir,
-			EnvSecretsDir:     m.Paths.SecretsDir,
-			EnvDBNetwork:      m.Paths.DBNetwork,
-		}, m.CandidateReadyTimeout)
+		err = m.Docker.ComposeUpSlot(ctx, m.slotTemplate(), m.Paths.ComposeProject(j.TargetSlot),
+			m.slotEnv(j, manifest.ConfigRevision), m.CandidateReadyTimeout)
 	}
 	if err != nil {
 		m.rejectBeforeSwitch(ctx, st, j, manifest, StepStartCandidateSlot, err, releaseauth.ErrCodeCandidateRejected)
@@ -580,14 +589,18 @@ func (m *Machine) candidatePhase(ctx context.Context, st *State, j *Journal, man
 		m.rejectBeforeSwitch(ctx, st, j, manifest, StepWaitCandidateReady, err, releaseauth.ErrCodeCandidateRejected)
 		return &Result{Code: releaseauth.ErrCodeCandidateRejected, Message: "candidate never became ready: " + err.Error()}
 	}
+	checks := "docker healthy + /readyz + /version + /internal/smoke"
+	if m.isStateless() {
+		checks = "stateless: /readyz + /version"
+	}
 	_ = m.Events.Emit(m.now(), manifest.ReleaseID, StepStartCandidateSlot, EventStatusSuccess, m.now().Sub(cStart), "",
-		fmt.Sprintf("candidate slot %s up (docker healthy + /readyz + /version + /internal/smoke)", j.TargetSlot))
+		fmt.Sprintf("candidate slot %s up (%s)", j.TargetSlot, checks))
 	_ = m.Events.Emit(m.now(), manifest.ReleaseID, StepWaitCandidateReady, EventStatusSuccess, 0, "",
 		fmt.Sprintf("candidate %s serving source_sha %s", j.TargetSlot, manifest.SourceSha))
 	return nil
 }
 
-// waitCandidateReady 轮询候选槽位本地健康（Docker healthy 已由 compose --wait 保证）。
+// waitCandidateReady 轮询候选槽位本地健康。
 func (m *Machine) waitCandidateReady(ctx context.Context, slot Slot, expectSourceSHA string) error {
 	deadline := m.now().Add(m.CandidateReadyTimeout)
 	var lastErr error
@@ -663,8 +676,12 @@ func (m *Machine) switchAndObserve(ctx context.Context, st *State, j *Journal, m
 	_ = m.Events.Emit(m.now(), manifest.ReleaseID, StepSwitchCaddyRoute, EventStatusSuccess, m.now().Sub(sStart), "",
 		fmt.Sprintf("switched upstream 127.0.0.1:%d -> 127.0.0.1:%d",
 			m.Paths.SlotPortOr(j.PreviousSlot, m.Paths.SlotPort(j.TargetSlot)), m.Paths.SlotPort(j.TargetSlot)))
+	checks := "/readyz + business RW + /internal/smoke=403"
+	if m.isStateless() {
+		checks = "/readyz + /version + /internal/smoke=403"
+	}
 	_ = m.Events.Emit(m.now(), manifest.ReleaseID, StepVerifyExternalEntry, EventStatusSuccess, 0, "",
-		fmt.Sprintf("external entry serving %s: /readyz + business RW + /internal/smoke=403 verified", manifest.SourceSha))
+		fmt.Sprintf("external entry serving %s: %s verified", manifest.SourceSha, checks))
 
 	// ---- Switched：60–120s 观察窗口 ----
 	j.Phase = PhaseSwitched
@@ -675,6 +692,8 @@ func (m *Machine) switchAndObserve(ctx context.Context, st *State, j *Journal, m
 	observed := m.observeWindow(ctx, j)
 	dur := m.now().Sub(oStart)
 	switch observed {
+	case observeInterrupted:
+		return nil, ctx.Err()
 	case observePassed:
 		_ = m.Events.Emit(m.now(), manifest.ReleaseID, StepObserveWindow, EventStatusSuccess, dur, "",
 			fmt.Sprintf("observation window %s passed: external healthy each %s poll", m.ObservedWindow, m.WindowPollInterval))
@@ -689,7 +708,7 @@ func (m *Machine) switchAndObserve(ctx context.Context, st *State, j *Journal, m
 		_ = m.Events.Emit(m.now(), manifest.ReleaseID, StepObserveWindow, EventStatusFailed, dur,
 			releaseauth.ErrCodeCandidateRolledBack, "candidate fault detected inside observation window")
 		return m.rollbackFlow(ctx, st, j,
-			"observation window detected candidate fault while previous slot healthy")
+			"observation window detected candidate fault")
 	}
 	return m.commitTransaction(ctx, st, j)
 }
@@ -708,29 +727,33 @@ const (
 	observePassed observeOutcome = iota
 	observeDBDown
 	observeCandidateFault
+	observeInterrupted
 )
 
-// observeWindow 每询验证外部 /readyz、业务读、/internal 403；
-// 故障时以“旧槽位本地是否健康”区分候选故障与共享 DB 断连。
+// observeWindow 轮询 /readyz 和 /internal 封禁，postgres-app 另测业务读并区分共享数据库故障。
 func (m *Machine) observeWindow(ctx context.Context, j *Journal) observeOutcome {
 	windowStart := m.now()
+	stateless := m.isStateless()
 	for {
 		extErr := m.Prober.ExternalReady(ctx)
-		if extErr == nil {
-			if err := m.Prober.ExternalBusinessRead(ctx); err != nil {
-				extErr = err
-			}
+		if extErr == nil && !stateless {
+			extErr = m.Prober.ExternalBusinessRead(ctx)
 		}
 		if extErr == nil {
-			if err := m.Prober.ExternalInternalBlocked(ctx); err != nil {
-				extErr = err
-			}
+			extErr = m.Prober.ExternalInternalBlocked(ctx)
+		}
+		if stateless && ctx.Err() != nil {
+			return observeInterrupted
 		}
 		if extErr != nil {
 			if j.PreviousSlot == "" {
 				return observeCandidateFault // 无历史版本可比对：按候选故障处置
 			}
 			oldReady := m.Prober.LocalReady(ctx, j.PreviousSlot)
+			if stateless {
+				// 无共享 DB，旧槽位恢复结果由 rollbackFlow 在切回后裁定。
+				return observeCandidateFault
+			}
 			oldRead := m.Prober.LocalRead(ctx, j.PreviousSlot)
 			if oldReady == nil && oldRead == nil {
 				return observeCandidateFault // 旧槽位健康 → 候选版本故障
@@ -742,6 +765,9 @@ func (m *Machine) observeWindow(ctx context.Context, j *Journal) observeOutcome 
 		}
 		m.sleep(ctx, m.WindowPollInterval)
 		if ctx.Err() != nil {
+			if stateless {
+				return observeInterrupted
+			}
 			return observeDBDown // 上下文取消按依赖中断处理而非误回退
 		}
 	}
@@ -759,13 +785,15 @@ func (m *Machine) verifyExternalEntry(ctx context.Context, expectSourceSHA strin
 	if ver.SourceSha != expectSourceSHA {
 		return &ProbeError{Kind: ProbeWrongBody, Detail: fmt.Sprintf("external serving %s, expected %s", ver.SourceSha, expectSourceSHA)}
 	}
-	if withWrite {
-		if err := m.Prober.ExternalBusinessWrite(ctx); err != nil {
+	if !m.isStateless() {
+		if withWrite {
+			if err := m.Prober.ExternalBusinessWrite(ctx); err != nil {
+				return err
+			}
+		}
+		if err := m.Prober.ExternalBusinessRead(ctx); err != nil {
 			return err
 		}
-	}
-	if err := m.Prober.ExternalBusinessRead(ctx); err != nil {
-		return err
 	}
 	return m.Prober.ExternalInternalBlocked(ctx)
 }
@@ -835,24 +863,25 @@ func (m *Machine) pruneDisplacedImage(ctx context.Context, displaced string, kee
 		"pruned displaced image "+displaced+" (active/previous digests preserved)")
 }
 
-// teardownEnv 供 `compose down` 解析模板：槽位模板的 ${APP_IMAGE:?} /
-// ${SLOT_PORT:?} / ${CONFIG_REVISION:?} 在解析期求值，缺值会让 down 失败并
-// 留下残留容器。down 不读取镜像与配置文件内容，CONFIG_REVISION 仅需非空。
-func teardownEnv(j *Journal, paths Paths) map[string]string {
-	return map[string]string{
+// slotEnv 为 up/down 提供模板插值。down 仅解析配置路径，使用非空占位 revision。
+func (m *Machine) slotEnv(j *Journal, revision string) map[string]string {
+	env := map[string]string{
 		EnvAppImage:       j.TargetImage,
-		EnvSlotPort:       fmt.Sprintf("%d", paths.SlotPort(j.TargetSlot)),
-		EnvConfigRevision: "teardown",
-		EnvConfigDir:      paths.ConfigDir,
-		EnvSecretsDir:     paths.SecretsDir,
-		EnvDBNetwork:      paths.DBNetwork,
+		EnvSlotPort:       fmt.Sprintf("%d", m.Paths.SlotPort(j.TargetSlot)),
+		EnvConfigRevision: revision,
+		EnvConfigDir:      m.Paths.ConfigDir,
 	}
+	if !m.isStateless() {
+		env[EnvSecretsDir] = m.Paths.SecretsDir
+		env[EnvDBNetwork] = m.Paths.DBNetwork
+	}
+	return env
 }
 
 // teardownCandidate 清理候选槽位容器（compose down，幂等）。
 func (m *Machine) teardownCandidate(ctx context.Context, j *Journal) {
-	if err := m.Docker.ComposeDownSlot(ctx, m.Paths.SlotTemplate, m.Paths.ComposeProject(j.TargetSlot),
-		teardownEnv(j, m.Paths)); err != nil {
+	if err := m.Docker.ComposeDownSlot(ctx, m.slotTemplate(), m.Paths.ComposeProject(j.TargetSlot),
+		m.slotEnv(j, "teardown")); err != nil {
 		_ = m.Events.Emit(m.now(), j.ReleaseID, StepTeardownCandidate, EventStatusFailed, 0,
 			releaseauth.ErrCodeCandidateRolledBack, "compose down candidate failed (non-fatal): "+err.Error())
 		return

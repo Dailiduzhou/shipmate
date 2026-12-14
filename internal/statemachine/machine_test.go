@@ -2,9 +2,12 @@ package statemachine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -811,5 +814,227 @@ func TestRollbackSyncsLastSuccessfulGeneration(t *testing.T) {
 	}
 	if final.LastSuccessfulGeneration != 16 {
 		t.Fatalf("rollback must sync last_successful_generation to 16, got %d", final.LastSuccessfulGeneration)
+	}
+}
+
+type statelessDocker struct {
+	*fakeDocker
+	upTemplate    string
+	upEnv         map[string]string
+	downTemplates []string
+}
+
+func (d *statelessDocker) ComposeUpSlot(ctx context.Context, path, project string, env map[string]string, timeout time.Duration) error {
+	d.upTemplate, d.upEnv = path, env
+	return d.fakeDocker.ComposeUpSlot(ctx, path, project, env, timeout)
+}
+
+func (d *statelessDocker) ComposeDownSlot(ctx context.Context, path, project string, env map[string]string) error {
+	d.downTemplates = append(d.downTemplates, path)
+	return d.fakeDocker.ComposeDownSlot(ctx, path, project, env)
+}
+
+type statelessProber struct {
+	*fakeProber
+	ready, blocked, failBlockedAt int
+}
+
+func (p *statelessProber) ExternalReady(ctx context.Context) error {
+	p.ready++
+	return p.fakeProber.ExternalReady(ctx)
+}
+
+func (p *statelessProber) ExternalInternalBlocked(ctx context.Context) error {
+	p.blocked++
+	if p.blocked == p.failBlockedAt {
+		return errors.New("internal endpoint exposed")
+	}
+	return p.fakeProber.ExternalInternalBlocked(ctx)
+}
+
+func newStatelessHarness(t *testing.T) (*harness, *statelessDocker, *statelessProber) {
+	t.Helper()
+	h := newHarness(t)
+	st := h.seedActiveState(t)
+	st.AppliedSchemaVersion = 0
+	if err := st.Save(h.paths.StateFile, h.clk.Now()); err != nil {
+		t.Fatal(err)
+	}
+	m := testManifest()
+	m.MigrationMode, m.MigrationTargetVersion = releaseauth.MigrationNone, 0
+	h.auth.result = authorized(m, "")
+	h.prepareHealthyDeployPipeline(t, m.SourceSha)
+	h.m.Policy = &releaseauth.HostPolicy{AppProfile: releaseauth.AppProfileWebStateless}
+	h.m.Backup = nil
+	h.prober.slots[SlotGreen].smokeFn = func() error { t.Fatal("unexpected local smoke"); return nil }
+	h.prober.external.writeErr = errors.New("unexpected business write")
+	h.prober.external.readErr = errors.New("unexpected business read")
+	d := &statelessDocker{fakeDocker: h.docker}
+	p := &statelessProber{fakeProber: h.prober}
+	h.m.Docker, h.m.Prober = d, p
+	return h, d, p
+}
+
+func TestStatelessApply(t *testing.T) {
+	h, d, p := newStatelessHarness(t)
+	start := h.clk.Now()
+	res, err := h.m.Execute(applyCtx(), CmdApply)
+	if err != nil || !res.OK() {
+		t.Fatalf("apply: %+v %v", res, err)
+	}
+	path := filepath.Join(h.paths.TemplateDir, "compose.stateless.yaml")
+	m := h.auth.result.Manifest
+	if d.upTemplate != path || len(d.downTemplates) != 1 || d.downTemplates[0] != path ||
+		!maps.Equal(d.upEnv, map[string]string{EnvAppImage: m.Image, EnvSlotPort: "18081", EnvConfigRevision: m.ConfigRevision, EnvConfigDir: h.paths.ConfigDir}) ||
+		len(d.downEnv[0]) != 4 || d.migrateCalls != 0 {
+		t.Fatalf("unexpected compose calls: %+v down=%v", d, d.downEnv)
+	}
+	if p.ready < 3 || p.blocked != p.ready || p.externalVersionCalls == 0 || p.extReadCalls != 0 ||
+		len(p.localReadCalls) != 0 || h.clk.Now().Sub(start) < h.m.ObservedWindow {
+		t.Fatalf("unexpected stateless probes: %+v", p)
+	}
+	st, j := h.reloadState(t), h.reloadJournal(t)
+	if st.ActiveSlot != SlotGreen || st.ActiveReleaseID != m.ReleaseID || st.PreviousSlot != SlotBlue ||
+		st.AppliedSchemaVersion != 0 || j.InProgress || j.Phase != PhaseCommitted {
+		t.Fatalf("stateless commit: %+v %+v", st, j)
+	}
+}
+
+func TestStatelessObservationFault(t *testing.T) {
+	for _, healthy := range []bool{true, false} {
+		t.Run(fmt.Sprintf("previousHealthy=%t", healthy), func(t *testing.T) {
+			h, d, p := newStatelessHarness(t)
+			p.failBlockedAt = 3 // 切流后复验与首轮观察通过，第二轮封禁失效。
+			oldChecked := false
+			h.prober.slots[SlotBlue].readyzFn = func() error {
+				oldChecked = true
+				if !healthy {
+					return &ProbeError{Kind: ProbeUnhealthy}
+				}
+				return nil
+			}
+			want := releaseauth.ErrCodeCandidateRolledBack
+			if healthy {
+				h.bindRestoredMode(h.prober.slots[SlotBlue].version.SourceSha)
+			} else {
+				want = releaseauth.ErrCodeManualRequired
+			}
+			res, err := h.m.Execute(applyCtx(), CmdApply)
+			if err != nil || res.Code != want || res.RolledBack != healthy || h.caddy.restoreCalls != 1 ||
+				!oldChecked || len(p.localReadCalls) != 0 || p.extReadCalls != 0 ||
+				len(d.downTemplates) != 2 || d.downTemplates[1] != h.paths.StatelessSlotTemplate {
+				t.Fatalf("rollback: %+v %v, docker=%+v probes=%+v", res, err, d, p)
+			}
+			if st := h.reloadState(t); st.ActiveSlot != SlotBlue || st.ActiveGeneration != 17 || st.ManualRequired != !healthy {
+				t.Fatalf("unexpected rollback state: %+v", st)
+			}
+		})
+	}
+}
+
+func TestStatelessAlreadyAppliedUnhealthy(t *testing.T) {
+	h, _, p := newStatelessHarness(t)
+	st := h.reloadState(t)
+	p.slots[st.ActiveSlot].readyzErr = &ProbeError{Kind: ProbeUnhealthy}
+	res, err := h.m.verifyAlreadyApplied(applyCtx(), st)
+	if err != nil || res.Code != releaseauth.ErrCodeManualRequired || len(p.localReadCalls) != 0 || !h.reloadState(t).ManualRequired {
+		t.Fatalf("unhealthy stateless release: %+v %v", res, err)
+	}
+}
+
+func TestStatusPolicyAndCustomPorts(t *testing.T) {
+	h := newHarness(t)
+	h.m.Paths.SlotPortBlue, h.m.Paths.SlotPortGreen = 28080, 28081
+	h.caddy.upstreamOK = true
+	for _, tc := range []struct {
+		policy        releaseauth.HostPolicy
+		port          int
+		slot          Slot
+		mode, profile string
+	}{
+		{releaseauth.HostPolicy{}, 28080, SlotBlue, "team", "postgres-app"},
+		{releaseauth.HostPolicy{ApprovalMode: "solo", AppProfile: "web-stateless"}, 28081, SlotGreen, "solo", "web-stateless"},
+	} {
+		h.m.Policy = &tc.policy
+		h.caddy.upstreamPort = tc.port
+		res, err := h.m.Execute(applyCtx(), CmdStatus)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var report map[string]any
+		if err := json.Unmarshal([]byte(res.Message), &report); err != nil {
+			t.Fatal(err)
+		}
+		if report["approval_mode"] != tc.mode || report["app_profile"] != tc.profile || res.Report.RouteSlot != tc.slot || res.Report.RoutePort != tc.port {
+			t.Fatalf("unexpected status: %s", res.Message)
+		}
+	}
+}
+
+func TestStatelessCustomPortReconcileCandidateReady(t *testing.T) {
+	h, d, _ := newStatelessHarness(t)
+	h.m.Paths.SlotPortGreen = 28081
+	h.caddy.upstreamPort = 28081
+	m := h.auth.result.Manifest
+	j := NewJournal(m.ReleaseID, m.Generation, h.auth.result.ManifestHash, SlotBlue, SlotGreen, m.Image, m.SourceSha, m.MigrationMode, 0, h.clk.Now())
+	j.Phase = PhaseCandidateReady
+	if err := j.Save(h.paths.JournalFile, h.clk.Now()); err != nil {
+		t.Fatal(err)
+	}
+	res, err := h.m.Execute(applyCtx(), CmdReconcile)
+	if err != nil || !res.OK() || len(d.downCalls) != 0 || h.reloadState(t).ActiveSlot != SlotGreen {
+		t.Fatalf("custom candidate route lost: %+v %v", res, err)
+	}
+}
+
+func TestStatelessFirstDeployVersionMismatch(t *testing.T) {
+	h, d, p := newStatelessHarness(t)
+	if err := NewState().Save(h.paths.StateFile, h.clk.Now()); err != nil {
+		t.Fatal(err)
+	}
+	h.caddy.upstreamOK = false
+	p.external.ver.SourceSha = strings.Repeat("c", 40)
+	res, err := h.m.Execute(applyCtx(), CmdApply)
+	if err != nil || res.Code != releaseauth.ErrCodeInitialDeployFailed || h.caddy.restoreCalls != 1 ||
+		len(d.downTemplates) != 2 || d.downTemplates[1] != h.paths.StatelessSlotTemplate {
+		t.Fatalf("first deploy rollback: %+v %v, docker=%+v", res, err, d)
+	}
+}
+
+func TestStatelessInterruptedObservationPreservesJournal(t *testing.T) {
+	h, _, _ := newStatelessHarness(t)
+	for _, cmd := range []Command{CmdApply, CmdReconcile} {
+		ctx, cancel := context.WithCancel(applyCtx())
+		h.m.Sleep = func(context.Context, time.Duration) { cancel() }
+		_, err := h.m.Execute(ctx, cmd)
+		cancel()
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("%s: expected canceled observation, got %v", cmd, err)
+		}
+	}
+	if j := h.reloadJournal(t); !j.InProgress || j.Phase != PhaseSwitched || h.caddy.restoreCalls != 0 || len(h.alerts.alerts) != 0 {
+		t.Fatalf("interrupted observation must retain Switched without DB alert: %+v", j)
+	}
+}
+
+func TestSlotTemplateSelection(t *testing.T) {
+	for _, paths := range []Paths{DefaultPaths(), NewTestPaths(t.TempDir())} {
+		want := filepath.Join(paths.TemplateDir, "compose.stateless.yaml")
+		if paths.StatelessSlotTemplate != want || paths.SlotTemplateFor(false) != paths.SlotTemplate {
+			t.Fatalf("wrong slot templates: %+v", paths)
+		}
+		paths.StatelessSlotTemplate = ""
+		if paths.SlotTemplateFor(true) != want {
+			t.Fatalf("missing derived path %s", want)
+		}
+	}
+}
+
+func TestStatelessLocalVersionMismatch(t *testing.T) {
+	h, _, p := newStatelessHarness(t)
+	p.slots[SlotGreen].version.SourceSha = strings.Repeat("c", 40)
+	res, err := h.m.Execute(applyCtx(), CmdApply)
+	if err != nil || res.Code != releaseauth.ErrCodeCandidateRejected || len(h.caddy.switchCalls) != 0 {
+		t.Fatalf("wrong local source must stop before switching: %+v %v", res, err)
 	}
 }

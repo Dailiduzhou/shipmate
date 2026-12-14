@@ -28,8 +28,9 @@
   5. **守护与防火墙核验**：注册启用 `student-deployer.timer`（30–60s）、`student-backup.timer`（每日定时）与 `student-alerts.timer`（30s，调用 `notifier drain-deployer`）；安装并启用 `student-agent-runtime.service`（以 `SHIPMATE_AGENT_IMAGE` 指定的镜像运行 Agent 运行时；镜像引用未就绪时只安装不启用；启用后须确认服务保持运行，观察期间没有发生自动重启，否则自举以失败退出）；预置管理员提供的 `/etc/student-app/deployer.env`（私有仓读取令牌）、`notifier.json` 与可选 `notifier.env`（通过 systemd 注入通道配置）；核查 `ufw`/`iptables` 及 `DOCKER-USER` 链，确保外部仅暴露 `80`、`443` 与受限管理 `SSH`，数据库与 `:18080/:18081` 严禁公网可达。
 
 ### 2. `scripts/github-setup.py`（双仓门禁一键配置与套餐预检）
-- **前置硬预检**：调用 GitHub API 实测目标账号/组织在 `student-ops` 仓是否支持配置 `Environment required reviewers` 与 `prevent_self_review`；若套餐或权限不支持（如个人免费私有仓），**立即显式报错非零退出，严禁静默降级为无审批发布**。
-- **幂等配置**：配置 `student-app` 与 `student-ops` 的 `main` 分支 Ruleset（禁直推、禁强推、禁删除、强制 PR 状态检查通过、新提交自动使旧 Review 失效、`CODEOWNERS` 审查强制生效）、`student-app` 全 Tag 禁建 Ruleset，以及 `student-ops` 的 `production` Environment 独立审批人列表。
+- **`--mode team`（默认）前置硬预检**：调用 GitHub API 实测目标账号/组织在 `student-ops` 仓是否支持配置 `Environment required reviewers` 与 `prevent_self_review`；若套餐或权限不支持（如个人免费私有仓），**立即显式报错非零退出，严禁静默降级为无审批发布**。
+- **team 幂等配置**：配置 `student-app` 与 `student-ops` 的 `main` 分支 Ruleset（禁直推、禁强推、禁删除、强制 PR 状态检查通过、新提交自动使旧 Review 失效、`CODEOWNERS` 审查强制生效）、`student-app` 全 Tag 禁建 Ruleset，以及 `student-ops` 的 `production` Environment 独立审批人列表。
+- **`--mode solo`** 输出 `MODE[solo]` 提示，拒绝 `--approver`（退出 2），跳过 CODEOWNERS 和 production Environment 预检与配置。双仓 main 要求 PR、0 票、推送后旧评审失效，保留禁删除、禁强推、严格 CI（应用仓默认 `pr-checks`，运维仓按 `--ops-status-check` 指定）、应用仓全 Tag 禁建和运维仓 manifest 发布。仓库模式与宿主 `approval_mode` 需分别配置。
 
 ### 3. `scripts/migration-lint.py`（SQL 追加性与 Expand-Only 静态门禁）
 - 输入基准分支 `migrations/` 目录与候选分支 `migrations/` 目录，退出码 `0` 为合规，非零退出输出结构化违例定位：
@@ -46,4 +47,4 @@
 
 ## 四、模块必测验收项
 
-- **门禁与验收用例**：`make self-check`（`bootstrap.sh --dry-run` + `migration-lint.py` 全套正负例夹具 + `github-setup.py --self-test`）、`F01`（真实双仓 Ruleset 与 `production` 独立审批）、`F08`（干净 Ubuntu 主机自举与端口扫描）、`F10` & `OPS01`（空白实例加密恢复实测 RTO ≤ 60min）、`DATA02`。
+- **门禁与验收用例**：`make self-check`（`bootstrap.sh --dry-run` + `migration-lint.py` 全套正负例夹具 + `github-setup.py --self-test`）、`F01`（真实双仓 Ruleset 与 team 的 `production` 独立审批）、`F08`（干净 Ubuntu 主机自举与端口扫描）、`F10` & `OPS01`（空白实例加密恢复实测 RTO ≤ 60min）、`DATA02`。
