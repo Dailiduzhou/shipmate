@@ -1,0 +1,7 @@
+.git
+node_modules
+.env*
+.npmrc
+secrets/
+raw-beginner/
+README.md

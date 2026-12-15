@@ -1,0 +1,65 @@
+name: Release shipmate CLI
+
+on:
+  push:
+    tags: ['v*']
+
+permissions: { contents: read }
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions: { contents: read }
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Check CLI
+        run: |
+          set -euo pipefail
+          go vet ./cmd/shipmate/...
+          go test -mod=readonly -race -count=1 ./cmd/shipmate/...
+      - name: Build and package CLI
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          set -euo pipefail
+          mkdir dist
+          for target in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64; do
+            export GOOS="${target%/*}" GOARCH="${target#*/}"
+            name="shipmate-$GOOS-$GOARCH"
+            go build -mod=readonly -trimpath -ldflags="-s -w" -o dist/shipmate ./cmd/shipmate
+            tar -czf "dist/$name.tar.gz" -C dist shipmate
+            mv dist/shipmate "dist/$name"
+          done
+          cd dist
+          sha256sum shipmate-*.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: shipmate-cli
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions: { contents: write }
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: shipmate-cli
+          path: dist
+      - name: Verify archives and publish release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha256sum -c SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes shipmate-*.tar.gz SHA256SUMS

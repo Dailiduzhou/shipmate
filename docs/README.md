@@ -3,6 +3,7 @@
 | 文档 | 读它解决什么 |
 | --- | --- |
 | [`delivery.md`](delivery.md) | 交付总入口：交付了什么、验收结论、怎么复现、残留风险 |
+| [`project-status.md`](project-status.md) | 项目现状与新手友好度评估：当前已跑通能力、日常使用 vs 冷启动体验拆解、真实卡点与阶段 C 路线图 |
 | [`acceptance-report.md`](acceptance-report.md) | 验收结论与证据边界：用例矩阵、阶段六/七、KCI 后端补验 |
 | [`kci-runtime-contract.md`](kci-runtime-contract.md) | KCI 沙箱后端契约：反向通道、执行面映射、SEC07 适用性 |
 | [`host-provisioning.md`](host-provisioning.md) | 宿主搭建与运维红线 |

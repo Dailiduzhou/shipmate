@@ -7,27 +7,41 @@
 
 ## 初学者快速上手（`shipmate` CLI）
 
-用 [Python 入门示例](examples/python-starter/) 体验从契约检查到发布。先准备两个独立的 GitHub 仓库，把下面的仓库名换成自己的。在项目根目录执行。
+本地试跑可选 [Node.js 22 示例](examples/node-starter/) 或 [Python 示例](examples/python-starter/)，都只用标准库。
+
+从 GitHub Releases 下载对应平台的 `shipmate-<os>-<arch>.tar.gz`，用同一版本的 `SHA256SUMS` 核对摘要，解压后把 `shipmate` 放入 `PATH`。也可在同舟根目录运行 `go build -o shipmate ./cmd/shipmate` 和 `export PATH="$PWD:$PATH"`。
+
+### 接入双仓
+
+准备两个有 `main` 分支的仓库，将应用仓和运维仓的完整名称分别存入 `APP_REPO` 和 `OPS_REPO`。将示例推到应用仓根目录，用 `GITHUB_TOKEN` 或 `--token-file` 提供 GitHub 令牌。在同舟根目录运行以下命令。
 
 ```bash
 set -euo pipefail
-go build -o shipmate ./cmd/shipmate
-export PATH="$PWD:$PATH"
-export APP_REPO=your-org/python-starter OPS_REPO=your-org/python-ops
 shipmate doctor
-shipmate init --dir examples/python-starter --app-repo "$APP_REPO" --ops-repo "$OPS_REPO" --profile web-stateless --mode team
+shipmate init --apply --dir examples/node-starter --app-repo "$APP_REPO" \
+  --ops-repo "$OPS_REPO" --profile web-stateless --mode solo
 ```
 
-按 [示例说明](examples/python-starter/README.md) 和生成的 `shipmate-init/NEXT_STEPS.md` 安装工作流、绑定仓库 ID、配置宿主。开发机通过 `GITHUB_TOKEN` 或 `--token-file` 访问 GitHub，通过 `SHIPMATE_RUNTIME_URL` 和 `SHIPMATE_RUNTIME_API_KEY_FILE` 访问 Agent。单人项目将初始化和发布命令中的 `--mode team` 都改成 `--mode solo`。
+`--apply` 为有变更的仓库分别创建接入 PR，去掉它可先在本地检查缺口、生成模板。按 `shipmate-init/NEXT_STEPS.md` 审查合并、绑定发布工作流并配置宿主策略。同机多应用需分别指定 `--app-id` 和 `--slot-ports "${BLUE_PORT}:${GREEN_PORT}"`，让各自的部署器加载生成的 `host/deployer.env`。
+
+### 首次搭建宿主
+
+在 Linux 主机上用 `scripts/bootstrap.sh --profile web-stateless --mode solo --with-controlplane --app-repo "$APP_REPO" --dry-run` 预览，核对后去掉 `--dry-run` 执行。
+
+用 [`scripts/generate-oci-spec.py`](scripts/generate-oci-spec.py) 生成基础镜像清单。第三方依赖用 `shipmate preload --ecosystem pip` 或 `shipmate preload --ecosystem npm`，通过 `--input` 指定锁定版本的依赖文件，`--out` 指定输出清单。将清单交给 `buildexecd` 预下载，详见 [Node 示例](examples/node-starter/README.md)。
+
+### 改造与发布
+
+配置 `SHIPMATE_RUNTIME_URL` 和 `SHIPMATE_RUNTIME_API_KEY_FILE` 后，用 `deploy` 提交改造任务。完整示例已有成功的主分支构建时，直接从 `release` 开始。
 
 ```bash
 set -euo pipefail
 shipmate deploy --app-repo "$APP_REPO" --preset web-generic --title "补齐容器化和健康检查契约"
 # 审查并合并应用 PR，等待 main 的 image-publish.yaml 成功后再发起发布。
-shipmate release --app-repo "$APP_REPO" --ops-repo "$OPS_REPO" --mode team
+shipmate release --app-repo "$APP_REPO" --ops-repo "$OPS_REPO" --mode solo
 ```
 
-`team` 由独立审查人合并发布 PR，再批准 `production` 环境。`solo` 输入 `DEPLOY` 确认合并。生产机上执行 `shipmate status` 查看健康状态和回滚目标，需要切回上一版时运行 `shipmate rollback` 并输入 `ROLLBACK`。
+单人模式输入 `DEPLOY` 确认合并。团队项目在初始化、自举和发布时统一用默认的 `--mode team`，由独立审查人合并发布 PR，再批准 `production` 环境。在宿主执行 `shipmate status` 查看健康状态和回滚目标，需要切回上一版时运行 `shipmate rollback` 并输入 `ROLLBACK`。
 
 ---
 
@@ -95,7 +109,7 @@ flowchart LR
 | `cmd/buildexecd/` | [`cmd/buildexecd/AGENTS.md`](./cmd/buildexecd/AGENTS.md) | KCI `SandboxProvider` 快照冻结、独立无特权 `BuildExecutor`、防 DNS 重绑定受控代理 |
 | `cmd/deployer/` | [`cmd/deployer/AGENTS.md`](./cmd/deployer/AGENTS.md) | 生产 Pull 部署器、`ops_commit` 绑定核验、`flock`、WAL `journal` 崩溃收敛与 Caddy 蓝绿切流 |
 | `cmd/notifier/` | [`cmd/notifier/AGENTS.md`](./cmd/notifier/AGENTS.md) | GitHub Webhook 验签去重串行唤醒 + 旁路 AgentKit 的独立人类告警出口 |
-| `agent/` | [`agent/AGENTS.md`](./agent/AGENTS.md) | 金山云星源 `AgentEngine`（`KSADK` + `LangGraph`）编排、只读 Skills 与多语言确定性静态分析器 |
+| `agent/` | [`agent/AGENTS.md`](./agent/AGENTS.md) | `AgentEngine`（`KSADK` + `LangGraph`）编排、只读 Skills 与多语言确定性静态分析器 |
 | `student-app/` | [`student-app/AGENTS.md`](./student-app/AGENTS.md) | 标杆 Go HTTP + PostgreSQL 16 应用（`serve/healthcheck/migrate`）、Expand 迁移与三阶段隔离 CI |
 | `student-ops/` | [`student-ops/AGENTS.md`](./student-ops/AGENTS.md) | 独立生产发布控制仓（固定 Compose/Caddy 模板、秘密挂载权限、`release.yaml` 与 `runbooks/`） |
 | `scripts/` | [`scripts/AGENTS.md`](./scripts/AGENTS.md) | `bootstrap.sh`、`github-setup.py`、`migration-lint.py`、`age` 异地加密备份与空白恢复验证 |
