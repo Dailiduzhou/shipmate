@@ -202,7 +202,9 @@ def self_test():
 
     class Tests(unittest.TestCase):
         def setUp(self):
-            self.open = self.enterContext(patch("urllib.request.urlopen"))
+            patcher = patch("urllib.request.urlopen")
+            self.open = patcher.start()
+            self.addCleanup(patcher.stop)
 
         def test_inputs(self):
             self.assertEqual(parse_image(image, False), ("library/python", pin(manifest)))
