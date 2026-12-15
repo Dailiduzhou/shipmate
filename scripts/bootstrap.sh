@@ -41,6 +41,7 @@
 #   SHIPMATE_AGENT_TOKENS 20                          预置到 buildexecd -sessions 文件的会话令牌条数
 
 set -euo pipefail
+set +x
 
 SELF_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=lib/common.sh
@@ -50,6 +51,12 @@ SELF_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # 默认参数
 # ---------------------------------------------------------------------------
 DRY_RUN=0
+PROFILE=postgres-app
+MODE=team
+WITH_CONTROLPLANE=0
+APP_REPO=student-app
+PRESET=
+RT_DIR=/opt/shipmate-rt
 DEPLOYER_BIN=${DEPLOYER_BIN:-/usr/local/bin/student-deployer}
 NOTIFIER_BIN=${NOTIFIER_BIN:-/usr/local/bin/student-notifier}
 ADMIN_SSH_PORTS=${ADMIN_SSH_PORTS:-22}
@@ -230,6 +237,10 @@ step_preflight() {
   fi
 
   local drift
+  if [[ $DRY_RUN == 1 && $WITH_CONTROLPLANE == 1 ]]; then
+    plan "正式执行时检测系统时钟偏差"
+    return 0
+  fi
   drift=$(probe_clock_drift || true)
   if [[ -z ${drift:-} ]]; then
     report clock note "权威时钟源不可达，跳过偏差检测（离线环境）"
@@ -323,6 +334,10 @@ probe_http() { # probe_http <url> <ok-status-regex>
 
 step_network() {
   sm_step "2/7 网络与镜像源治理"
+  if [[ $DRY_RUN == 1 && $WITH_CONTROLPLANE == 1 ]]; then
+    plan "正式执行时检查 DNS、GitHub API 与容器镜像源"
+    return 0
+  fi
 
   if dns_resolve_ok github.com && dns_resolve_ok api.github.com; then
     printf 'NET: ok    dns                   github.com / api.github.com 解析正常\n'
@@ -360,7 +375,11 @@ step_network() {
     sm_fatal 1 "容器镜像源全部不可达：无法拉取 ${PG_IMAGE%%@*}"
   fi
   if [[ $DRY_RUN == 1 ]]; then
-    plan "合并 /etc/docker/daemon.json registry-mirrors：${usable# }（保留既有全部键值）"
+    if [[ $usable == *@* || $usable == *\?* ]]; then
+      plan "合并 /etc/docker/daemon.json registry-mirrors（保留既有全部键值）"
+    else
+      plan "合并 /etc/docker/daemon.json registry-mirrors：${usable# }（保留既有全部键值）"
+    fi
     plan "如在运行 docker 则重启以使镜像源生效"
     return 0
   fi
@@ -412,7 +431,7 @@ os.replace(tmp, path)
 sys.exit(0)
 PYEOF
   if [[ $rc == 0 ]]; then
-    mark_change "daemon.json 已合并镜像源：${mirrors# }"
+    mark_change "daemon.json 已合并镜像源"
     if systemctl is-active --quiet docker 2>/dev/null; then
       systemctl restart docker || sm_fatal 1 "docker 重启失败（daemon.json 镜像源需要重启生效）"
       mark_change "重启 docker 使镜像源生效"
@@ -431,9 +450,19 @@ PYEOF
 step_components() {
   sm_step "3/7 组件安装（幂等：已达标即跳过）"
   install_component python3 command -v python3
-  install_component age command -v age
-  install_component rclone command -v rclone
-  install_component docker-ce docker_version_ok
+  if [[ $PROFILE == postgres-app ]]; then
+    install_component age command -v age
+    install_component rclone command -v rclone
+  fi
+  if [[ $WITH_CONTROLPLANE == 1 ]]; then
+    install_component openssl command -v openssl
+    install_component libcap2-bin command -v setcap
+  fi
+  if [[ $DRY_RUN == 1 && $WITH_CONTROLPLANE == 1 ]]; then
+    plan "正式执行时检查 Docker Engine 和 Compose v2，缺失时安装"
+  else
+    install_component docker-ce docker_version_ok
+  fi
   install_component caddy caddy_version_ok
 }
 
@@ -450,7 +479,7 @@ install_component() { # install_component <pkg-label> <check-cmd...>
   sm_info "安装组件：$label"
   export DEBIAN_FRONTEND=noninteractive
   case "$label" in
-    python3|age|rclone)
+    python3|age|rclone|openssl|libcap2-bin)
       wait_dpkg_lock
       apt-get update -qq
       apt-get install -y -qq "$label" || sm_fatal 1 "组件 $label 安装失败"
@@ -510,6 +539,27 @@ caddy_version_ok() {
 # ---------------------------------------------------------------------------
 # Step 4：目录、脚手架与三权分立秘密
 # ---------------------------------------------------------------------------
+render_host_policy() {
+  cat <<'EOF'
+{
+  "schema_version": 1,
+  "app_id": "student-app",
+  "environment": "production",
+  "app_repo_id": "0",
+  "ops_repo_id": "0",
+  "release_workflow_id": "0",
+EOF
+  if [[ $PROFILE != postgres-app || $MODE != team ]]; then
+    printf '  "approval_mode": "%s",\n  "app_profile": "%s",\n' "$MODE" "$PROFILE"
+  fi
+  cat <<'EOF'
+  "image_registry_prefixes": [],
+  "allowed_config_revisions": [],
+  "ops_scripts_sha256": {}
+}
+EOF
+}
+
 step_dirs_secrets() {
   sm_step "4/7 目录、脚手架与三权分立秘密"
 
@@ -521,8 +571,10 @@ step_dirs_secrets() {
   ensure_dir "$SECRETS_DIR" 0700
   ensure_dir "$STATE_DIR" 0700
   ensure_dir "$STATE_DIR/alerts-undelivered" 0700
-  ensure_dir "$BACKUP_ROOT" 0700
-  ensure_dir "$BACKUP_ROOT/last" 0700
+  if [[ $PROFILE == postgres-app ]]; then
+    ensure_dir "$BACKUP_ROOT" 0700
+    ensure_dir "$BACKUP_ROOT/last" 0700
+  fi
 
   if [[ ! -f $ETC_DIR/profile.conf ]]; then
     if [[ $DRY_RUN == 1 ]]; then
@@ -543,27 +595,18 @@ step_dirs_secrets() {
   if [[ ! -f $ETC_DIR/host-policy.json ]]; then
     if [[ $DRY_RUN == 1 ]]; then
       plan "写入 $ETC_DIR/host-policy.json 零值脚手架（Deployer Fail-Closed 直至人工固化）"
+      if [[ $PROFILE != postgres-app || $MODE != team ]]; then
+        plan "host-policy.json approval_mode=$MODE app_profile=$PROFILE"
+      fi
     else
-      cat > "$ETC_DIR/host-policy.json" <<'EOF'
-{
-  "schema_version": 1,
-  "app_id": "student-app",
-  "environment": "production",
-  "app_repo_id": "0",
-  "ops_repo_id": "0",
-  "release_workflow_id": "0",
-  "image_registry_prefixes": [],
-  "allowed_config_revisions": [],
-  "ops_scripts_sha256": {}
-}
-EOF
+      render_host_policy > "$ETC_DIR/host-policy.json"
       chmod 0644 "$ETC_DIR/host-policy.json"
       mark_change "写入 $ETC_DIR/host-policy.json 零值脚手架"
       sm_warn "host-policy.json 为零值脚手架：须人工固化真实 repo_id / 镜像仓库前缀 / config_revision 清单"
     fi
   fi
 
-  if [[ ! -f $ETC_DIR/backup.env ]]; then
+  if [[ $PROFILE == postgres-app && ! -f $ETC_DIR/backup.env ]]; then
     if [[ $DRY_RUN == 1 ]]; then
       plan "写入 $ETC_DIR/backup.env 脚手架（BACKUP_REMOTE / BACKUP_AGE_RECIPIENT 待配置）"
     else
@@ -582,10 +625,10 @@ EOF
 
   # backup.env 自动补全：给定 BACKUP_REMOTE 且本机有 age-keygen 时生成收件密钥，
   # 避免"脚手架留空 → 备份永远 Fail-Closed"需要人工逐项填充。
-  if [[ -f $ETC_DIR/backup.env ]]; then
+  if [[ $PROFILE == postgres-app && -f $ETC_DIR/backup.env ]]; then
     if [[ -n $BACKUP_REMOTE ]] && ! grep -q "^BACKUP_REMOTE=..*" "$ETC_DIR/backup.env"; then
       if [[ $DRY_RUN == 1 ]]; then
-        plan "备份远端写入 $ETC_DIR/backup.env：BACKUP_REMOTE=$BACKUP_REMOTE"
+        plan "备份远端写入 $ETC_DIR/backup.env"
       else
         sed -i "s|^BACKUP_REMOTE=.*|BACKUP_REMOTE=$BACKUP_REMOTE|" "$ETC_DIR/backup.env"
         mark_change "backup.env 设置 BACKUP_REMOTE"
@@ -633,7 +676,9 @@ EOF
         printf 'STUDENT_DEPLOYER_TEMPLATE_DIR=%s/templates\n' "$OPT_DIR"
         printf 'STUDENT_DEPLOYER_CADDY_BIN=/usr/bin/caddy\n'
         printf 'STUDENT_DEPLOYER_DOCKER_BIN=/usr/bin/docker\n'
-        printf 'STUDENT_DEPLOYER_BACKUP_SCRIPT=%s/backup-db.sh\n' "$SCRIPTS_INSTALL_DIR"
+        if [[ $PROFILE == postgres-app ]]; then
+          printf 'STUDENT_DEPLOYER_BACKUP_SCRIPT=%s/backup-db.sh\n' "$SCRIPTS_INSTALL_DIR"
+        fi
         if [[ -n $EGRESS_PROXY ]]; then
           printf 'HTTP_PROXY=%s\nHTTPS_PROXY=%s\n' "$EGRESS_PROXY" "$EGRESS_PROXY"
           printf 'NO_PROXY=127.0.0.1,localhost,::1%s\n' "$(no_proxy_external_suffix)"
@@ -677,7 +722,7 @@ EOF
 
   # 配置修订模板：内容固定为非敏感 DB 连接字段；各 config_revision 由管理员复制为
   # <revision>.yaml 并 0444（容器以 10001 运行，0400 root 会读不到）。
-  if [[ ! -f $ETC_DIR/config/config-revision.example.yaml ]]; then
+  if [[ $PROFILE == postgres-app && ! -f $ETC_DIR/config/config-revision.example.yaml ]]; then
     if [[ $DRY_RUN == 1 ]]; then
       plan "写入 $ETC_DIR/config/config-revision.example.yaml"
     else
@@ -719,10 +764,12 @@ JSON
     fi
   fi
 
-  ensure_secret db_app_password       "10001:10001" 0400
-  ensure_secret db_migrator_password  "10001:10001" 0400
-  ensure_secret db_backup_password    "root:root"  0400
-  ensure_secret db_postgres_admin     "root:root"  0400
+  if [[ $PROFILE == postgres-app ]]; then
+    ensure_secret db_app_password       "10001:10001" 0400
+    ensure_secret db_migrator_password  "10001:10001" 0400
+    ensure_secret db_backup_password    "root:root"  0400
+    ensure_secret db_postgres_admin     "root:root"  0400
+  fi
 
   ensure_agent_runtime_inputs
 
@@ -743,6 +790,7 @@ JSON
 
   local s
   for s in backup-db.sh restore-verify.sh lib/common.sh; do
+    [[ $PROFILE == postgres-app || $s == lib/common.sh ]] || continue
     [[ -f $SELF_DIR/$s ]] || continue
     local mode=0755
     [[ $s == lib/* ]] && mode=0644
@@ -778,7 +826,7 @@ ensure_agent_runtime_inputs() {
       chmod 0400 "$model_key"; chown 10001:10001 "$model_key"
       mark_change "创建模型密钥占位文件 $model_key"
     fi
-  else
+  elif [[ $DRY_RUN == 0 ]]; then
     chmod 0400 "$model_key"; chown 10001:10001 "$model_key"
   fi
   [[ -s $model_key ]] || sm_warn "agent_model_api_key 为空：管理员填入模型 API Key 前，Agent 运行时拒绝启动（退出 2）"
@@ -790,7 +838,16 @@ ensure_agent_runtime_inputs() {
     if [[ $DRY_RUN == 1 ]]; then
       plan "install $ETC_DIR/agent-runtime.env (0400 root:root)"
     else
-      write_file_if_changed "$ETC_DIR/agent-runtime.env" 0400 "$SELF_DIR/../student-ops/templates/agent-runtime.env.tmpl"
+      local agent_tmpl="$SELF_DIR/../student-ops/templates/agent-runtime.env.tmpl"
+      if [[ $WITH_CONTROLPLANE == 1 ]]; then
+        sed "s|^SHIPMATE_BROKER_SNAPSHOT_DIR=.*|SHIPMATE_BROKER_SNAPSHOT_DIR=$RT_DIR/buildexecd/state/snapshots|" \
+          "$agent_tmpl" > "$ETC_DIR/agent-runtime.env"
+        printf 'SHIPMATE_BUILD_PRESET=%s\n' "$PRESET" >> "$ETC_DIR/agent-runtime.env"
+        chmod 0400 "$ETC_DIR/agent-runtime.env"
+        mark_change "安装 Agent 运行时配置（preset=$PRESET）"
+      else
+        write_file_if_changed "$ETC_DIR/agent-runtime.env" 0400 "$agent_tmpl"
+      fi
       sm_warn "agent-runtime.env 的 OPENAI_BASE_URL / OPENAI_MODEL_NAME 需管理员填写"
     fi
   fi
@@ -809,7 +866,7 @@ ensure_agent_runtime_inputs() {
   local broker_inputs="broker-ca.pem broker-client-cert.pem broker-client-key.pem broker-admin-token"
   local missing="" name
   for name in $broker_inputs; do [[ -s $AGENT_DIR/$name ]] || missing="$missing $name"; done
-  [[ -z $missing ]] || sm_warn \
+  [[ $WITH_CONTROLPLANE == 1 || -z $missing ]] || sm_warn \
     "Broker 接入输入缺失：${missing# }（须放在 $AGENT_DIR 下，broker-admin-token 为 0400 10001:10001），否则运行时退出 2"
   [[ -n $AGENT_IMAGE || ( -f $image_file && -s $image_file && $(grep -c '^SHIPMATE_AGENT_IMAGE=..*' "$image_file") -ge 1 ) ]] \
     || sm_warn "未设置 SHIPMATE_AGENT_IMAGE：student-agent-runtime.service 暂不启用，镜像就绪后重跑 bootstrap"
@@ -818,7 +875,7 @@ ensure_agent_runtime_inputs() {
 ensure_agent_token_pool() { # 预置 buildexecd -sessions 令牌池；已存在即保持，绝不轮换
   local file=$AGENT_DIR/bx-sessions.json
   if [[ -s $file ]]; then
-    chmod 0400 "$file"; chown 10001:10001 "$file"
+    if [[ $DRY_RUN == 0 ]]; then chmod 0400 "$file"; chown 10001:10001 "$file"; fi
     printf 'AGENT: keep   %-28s 已存在，保持不变\n' "bx-sessions.json"
     return 0
   fi
@@ -858,9 +915,9 @@ no_proxy_external_suffix() {
   [[ -n $host ]] && printf ',%s' "$host"
 }
 
-ensure_secret() { # ensure_secret <filename> <owner> <perms>：存在即保持，绝不轮换/打印
+ensure_secret() { # ensure_secret <filename> <owner> <perms> [dir]：存在即保持，绝不轮换/打印
   local name=$1 owner=$2 perms=$3
-  local path="$SECRETS_DIR/$name"
+  local path="${4:-$SECRETS_DIR}/$name"
   if [[ $DRY_RUN == 1 ]]; then
     if [[ -s $path ]]; then
       printf 'SECRET: keep   %-28s 已存在，保持不变\n' "$name"
@@ -874,7 +931,7 @@ ensure_secret() { # ensure_secret <filename> <owner> <perms>：存在即保持�
     return 0
   fi
   local tmp="$path.tmp.$$"
-  sm_rand_secret > "$tmp"
+  (umask 077; sm_rand_secret > "$tmp")
   chmod "$perms" "$tmp"; chown "$owner" "$tmp"
   mv -f "$tmp" "$path"
   mark_change "生成秘密 $path ($perms $owner)"
@@ -933,18 +990,235 @@ ensure_buildexecd_account() {
 }
 
 # ---------------------------------------------------------------------------
+# 自托管控制面。CA 与服务端密钥只留在 root 私有目录。
+ensure_controlplane_pki() {
+  local pki=$RT_DIR/pki name role cn ext
+  if [[ ! -e $pki/ca.pem && ! -e $pki/ca-key.pem ]]; then
+    (umask 077
+     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
+       -subj /CN=shipmate-ca -addext 'basicConstraints=critical,CA:TRUE' \
+       -keyout "$pki/ca-key.pem" -out "$pki/ca.pem")
+    mark_change "生成控制面 CA"
+  fi
+  [[ -s $pki/ca.pem && -s $pki/ca-key.pem ]] || sm_fatal 1 "控制面 CA 不完整"
+  for role in server client; do
+    if [[ $role == server ]]; then
+      cn=localhost
+      ext='subjectAltName=IP:127.0.0.1,DNS:localhost'
+    else
+      cn=shipmate-agent
+      ext='extendedKeyUsage=clientAuth'
+    fi
+    if [[ ! -e $pki/$role.pem && ! -e $pki/$role-key.pem ]]; then
+      (umask 077
+       openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+         -subj "/CN=$cn" -addext "$ext" -keyout "$pki/$role-key.pem" \
+         | openssl x509 -req -days 825 -copy_extensions copy -CA "$pki/ca.pem" \
+             -CAkey "$pki/ca-key.pem" -out "$pki/$role.pem")
+      mark_change "签发 Broker $role 证书"
+    fi
+    [[ -s $pki/$role.pem && -s $pki/$role-key.pem ]] || sm_fatal 1 "控制面 $role 证书或私钥缺失"
+    openssl verify -CAfile "$pki/ca.pem" -purpose "ssl$role" "$pki/$role.pem" >/dev/null
+  done
+  chmod 0400 "$pki"/{ca,server,client}-key.pem
+  for name in ca client client-key; do
+    local dest="$AGENT_DIR/broker-$name.pem"
+    [[ $name != client ]] || dest="$AGENT_DIR/broker-client-cert.pem"
+    if [[ -s $dest ]]; then
+      cmp -s "$pki/$name.pem" "$dest" || sm_fatal 1 "已有 $dest 与本机控制面不匹配"
+      chown 10001:10001 "$dest"
+      chmod 0400 "$dest"
+    else
+      install -m 0400 -o 10001 -g 10001 "$pki/$name.pem" "$dest"
+      mark_change "安装 $dest"
+    fi
+  done
+  ensure_secret broker-admin-token 10001:10001 0400 "$AGENT_DIR"
+}
+
+render_buildexecd_start() {
+  local preset_mode=$1
+  printf '#!/usr/bin/env bash\nset -euo pipefail\n'
+  printf 'RT_DIR=%q\nAGENT_DIR=%q\nSOCKET_DIR=%q\nPRESET=%q\n' "$RT_DIR" "$AGENT_DIR" "$AGENT_SOCKET_DIR" "$PRESET"
+  cat <<'BASH'
+# systemd 从 Agent 的 0400 文件装载本服务独享的只读副本。
+if [[ -n ${CREDENTIALS_DIRECTORY:-} ]]; then AGENT_DIR=$CREDENTIALS_DIRECTORY; fi
+bx=$RT_DIR/buildexecd
+args=(-socket "$SOCKET_DIR/buildexecd.sock" -socket-group 10001
+      -state "$bx/state" -audit "$bx/audit" -sessions "$AGENT_DIR/bx-sessions.json"
+      -sandbox-root "$bx/sandboxes" -sandbox-template default=/bin,/usr/bin,/lib,/lib64,/usr/lib
+      -egress-listen 127.0.0.1:0 -egress-timeout 5m -egress-max-response-bytes 134217728
+      -egress-allow-host docker.m.daocloud.io -preset "$PRESET")
+BASH
+  printf 'args+=(-preset-mode %s)\n' "$preset_mode"
+  if [[ $preset_mode == postgres ]]; then
+    printf 'args+=(-postgres-ref %q)\n' "$PG_IMAGE"
+    cat <<'BASH'
+args+=(-migrations-sha256 "${MIGRATIONS_SHA256:?set MIGRATIONS_SHA256 in buildexecd.env}"
+       -migrations-target "${MIGRATIONS_TARGET:?set MIGRATIONS_TARGET in buildexecd.env}")
+BASH
+  fi
+  cat <<'BASH'
+if [[ -n ${EGRESS_ALLOW_HOSTS:-} ]]; then
+  read -ra hosts <<< "$EGRESS_ALLOW_HOSTS"
+  for host in "${hosts[@]}"; do args+=(-egress-allow-host "$host"); done
+fi
+shopt -s nullglob
+for file in "$bx"/*-oci.json; do args+=(-oci-image "$file"); done
+for file in "$bx"/*-preload.json; do args+=(-predownload-file "$file"); done
+exec "$RT_DIR/bin/buildexecd" "${args[@]}"
+BASH
+}
+
+render_broker_start() {
+  printf '#!/usr/bin/env bash\nset -euo pipefail\nset +x\n'
+  printf 'RT_DIR=%q\nAGENT_DIR=%q\nSOCKET_DIR=%q\n' "$RT_DIR" "$AGENT_DIR" "$AGENT_SOCKET_DIR"
+  printf 'source %q\n' "$ETC_DIR/broker.env"
+  cat <<'BASH'
+: "${BROKER_REPO_OWNER:?missing BROKER_REPO_OWNER}" "${BROKER_BASE_SHA:?missing BROKER_BASE_SHA}"
+export BROKER_REPO_OWNER BROKER_REPO_FULL_NAME BROKER_BASE_SHA
+BROKER_GITHUB_TOKEN=$(<"$BROKER_GITHUB_TOKEN_FILE")
+BROKER_ADMIN_TOKEN=$(<"$AGENT_DIR/broker-admin-token")
+: "${BROKER_GITHUB_TOKEN:?empty GitHub token}" "${BROKER_ADMIN_TOKEN:?empty admin token}"
+export BROKER_GITHUB_TOKEN BROKER_ADMIN_TOKEN
+export BROKER_LISTEN_ADDR=127.0.0.1:8443 BROKER_ADMIN_ADDR=127.0.0.1:9101
+export BROKER_SERVER_CERT="$RT_DIR/pki/server.pem" BROKER_SERVER_KEY="$RT_DIR/pki/server-key.pem"
+export BROKER_CLIENT_CA="$RT_DIR/pki/ca.pem" BROKER_AUDIT_DIR="$RT_DIR/broker"
+export BROKER_SESSION_ID=bootstrap BROKER_SESSION_CLIENT_IDENTITY=shipmate-agent
+export BROKER_TOKEN_OUT="$RT_DIR/broker/session.json"
+export BROKER_BUILDEXECD_ADDR="$SOCKET_DIR/buildexecd.sock"
+export BROKER_BUILDEXECD_SESSIONS="$AGENT_DIR/bx-sessions.json"
+exec "$RT_DIR/bin/broker"
+BASH
+}
+
+render_controlplane_unit() {
+  local service=$1
+  cat <<EOF
+[Unit]
+Description=Shipmate $service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=$RT_DIR/start-$service.sh
+Restart=on-failure
+RestartSec=5
+UMask=0077
+EOF
+  if [[ $service == buildexecd ]]; then
+    cat <<EOF
+User=buildexecd
+Group=buildexecd
+SupplementaryGroups=10001
+LoadCredential=bx-sessions.json:$AGENT_DIR/bx-sessions.json
+EnvironmentFile=-$ETC_DIR/buildexecd.env
+RuntimeDirectory=${AGENT_SOCKET_DIR#/run/}
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+EOF
+  fi
+  printf '\n[Install]\nWantedBy=multi-user.target\n'
+}
+
+step_controlplane() {
+  local preset_mode=postgres bx=$RT_DIR/buildexecd units=/etc/systemd/system
+  local env_file=$ETC_DIR/broker.env owner="" service dir tmp
+  if [[ $PROFILE == web-stateless ]]; then preset_mode=stateless; fi
+
+  if [[ $DRY_RUN == 1 ]]; then
+    plan "install $RT_DIR/{bin,pki,broker}（pki、broker 0700 root:root）"
+    plan "install $bx/{state,audit,sandboxes} (0750 buildexecd:buildexecd)"
+    plan "openssl mTLS CA、Broker SAN=127.0.0.1/localhost、Agent CN=shipmate-agent"
+    plan "install $AGENT_DIR/{broker-ca.pem,broker-client-cert.pem,broker-client-key.pem,broker-admin-token} (0400 10001:10001)"
+    plan "install $env_file (0600 root:root) repo=$APP_REPO"
+    if [[ $preset_mode == postgres ]]; then plan "写入 $ETC_DIR/buildexecd.env 迁移摘要和目标版本"; fi
+    plan "install $RT_DIR/start-broker.sh (0755)"
+    plan "install $RT_DIR/start-buildexecd.sh (0755) -preset-mode $preset_mode -preset $PRESET -sessions $AGENT_DIR/bx-sessions.json"
+    plan "-egress-listen 127.0.0.1:0 -egress-timeout 5m -egress-max-response-bytes 134217728 -oci-image *-oci.json -predownload-file *-preload.json"
+    plan "install $units/shipmate-broker.service $units/shipmate-buildexecd.service"
+    plan "setcap cap_net_admin=ep $RT_DIR/bin/buildexecd（安装二进制后生效）"
+    if [[ ! -x $RT_DIR/bin/buildexecd ]]; then plan "buildexecd 尚未安装，安装后重跑 --with-controlplane"; fi
+    return 0
+  fi
+
+  install -d -o root -g root -m 0755 "$RT_DIR" "$RT_DIR/bin"
+  install -d -o root -g root -m 0700 "$RT_DIR/pki" "$RT_DIR/broker"
+  for dir in "$bx" "$bx/state" "$bx/audit" "$bx/sandboxes"; do
+    [[ ! -L $dir ]] || sm_fatal 1 "拒绝符号链接：$dir"
+    install -d -o buildexecd -g buildexecd -m 0750 "$dir"
+  done
+  ensure_controlplane_pki
+  if [[ ! -e $env_file ]]; then
+    local full_name='${BROKER_REPO_OWNER}/student-app'
+    if [[ $APP_REPO == */* ]]; then
+      owner=${APP_REPO%%/*}
+      full_name=$APP_REPO
+    fi
+    install -m 0600 /dev/null "$env_file"
+    {
+      printf 'BROKER_REPO_OWNER=%s\nBROKER_REPO_FULL_NAME=%s\n' "$owner" "$full_name"
+      printf 'BROKER_GITHUB_TOKEN_FILE=%q\nBROKER_BASE_SHA=\n' "$RT_DIR/broker/github-token"
+    } > "$env_file"
+    mark_change "写入 $env_file（补齐仓库、GitHub 令牌文件与基准 SHA 后启用）"
+  fi
+  chown root:root "$env_file"
+  chmod 0600 "$env_file"
+
+  # 只读取 SQL 文件计算迁移元数据，不执行受管仓脚本。
+  if [[ $preset_mode == postgres && ! -f $ETC_DIR/buildexecd.env ]]; then
+    python3 -B - "$SELF_DIR/../student-app/migrations" > "$ETC_DIR/buildexecd.env" <<'PY'
+import hashlib
+import pathlib
+import sys
+paths = sorted(pathlib.Path(sys.argv[1]).glob("*.up.sql"))
+if paths:
+    tree = hashlib.sha256()
+    for path in paths:
+        tree.update(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n".encode())
+    print("MIGRATIONS_SHA256=" + tree.hexdigest())
+    print("MIGRATIONS_TARGET=" + str(max(int(path.name[:4]) for path in paths)))
+else:
+    print("MIGRATIONS_SHA256=\nMIGRATIONS_TARGET=")
+PY
+    mark_change "写入 $ETC_DIR/buildexecd.env（启动前核对应用迁移摘要与版本）"
+  fi
+
+  tmp=$(mktemp -d)
+  render_buildexecd_start "$preset_mode" > "$tmp/start-buildexecd.sh"
+  render_broker_start > "$tmp/start-broker.sh"
+  for service in buildexecd broker; do
+    write_file_if_changed "$RT_DIR/start-$service.sh" 0755 "$tmp/start-$service.sh"
+    chmod 0755 "$RT_DIR/start-$service.sh"
+    render_controlplane_unit "$service" > "$tmp/shipmate-$service.service"
+    write_file_if_changed "$units/shipmate-$service.service" 0644 "$tmp/shipmate-$service.service"
+    if [[ ! -x $RT_DIR/bin/$service ]]; then sm_warn "$RT_DIR/bin/$service 尚未安装，安装后重跑 --with-controlplane"; fi
+  done
+  rm -rf "$tmp"
+  if [[ -x $RT_DIR/bin/buildexecd && -f $RT_DIR/bin/buildexecd ]]; then
+    if [[ $(getcap "$RT_DIR/bin/buildexecd") != "$RT_DIR/bin/buildexecd cap_net_admin=ep" ]]; then
+      setcap cap_net_admin=ep "$RT_DIR/bin/buildexecd"
+      mark_change "buildexecd cap_net_admin=ep"
+    fi
+  fi
+  systemctl daemon-reload
+  sm_info "控制面单元已安装，配置就绪后执行 systemctl enable --now shipmate-buildexecd.service shipmate-broker.service"
+}
+
+# ---------------------------------------------------------------------------
 # Step 5：内部网络 + PostgreSQL 16 容器 + 三权分立账号
 # ---------------------------------------------------------------------------
 step_database() {
   sm_step "5/7 内部网络 + PostgreSQL 16 + 三权分立账号"
 
   if [[ $DRY_RUN == 1 ]]; then
-    if docker network inspect "$DB_NETWORK" >/dev/null 2>&1; then
+    if [[ $WITH_CONTROLPLANE == 0 ]] && docker network inspect "$DB_NETWORK" >/dev/null 2>&1; then
       printf 'DB: ok    %-20s 内部网络 %s 已存在\n' "network" "$DB_NETWORK"
     else
       plan "docker network create ${DB_NETWORK}（供 app 槽位与 postgres 内部互联，零公网端口）"
     fi
-    if docker_ps_exists "$DB_CONTAINER"; then
+    if [[ $WITH_CONTROLPLANE == 0 ]] && docker_ps_exists "$DB_CONTAINER"; then
       printf 'DB: ok    %-20s PostgreSQL 容器 %s 已存在\n' "container" "$DB_CONTAINER"
     else
       plan "docker run -d --name $DB_CONTAINER --network $DB_NETWORK -v ${DB_VOLUME} ${PG_IMAGE}（不发布任何端口）"
@@ -1065,13 +1339,9 @@ wait_pg_ready() {
 # ---------------------------------------------------------------------------
 # Step 6：systemd 守护注册
 # ---------------------------------------------------------------------------
-step_timers() {
-  sm_step "6/7 守护与定时器注册"
-
-  local tmpd units_d=/etc/systemd/system
-  tmpd=$(mktemp -d)
-
-  cat > "$tmpd/student-deployer.service" <<EOF
+render_timer_unit() {
+  case "$1" in
+    student-deployer.service) cat <<EOF
 # 由 scripts/bootstrap.sh 生成（幂等）
 [Unit]
 Description=Shipmate student-app Deployer (git pull 蓝绿切流)
@@ -1085,7 +1355,8 @@ ExecStart=${DEPLOYER_BIN} apply
 User=root
 Nice=5
 EOF
-  cat > "$tmpd/student-deployer.timer" <<'EOF'
+      ;;
+    student-deployer.timer) cat <<'EOF'
 # 由 scripts/bootstrap.sh 生成（幂等）：轮询间隔 30-60s 抖动窗口
 [Unit]
 Description=Deployer 定时轮询（30-60s）
@@ -1100,7 +1371,8 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 EOF
-  cat > "$tmpd/student-backup.service" <<EOF
+      ;;
+    student-backup.service) cat <<EOF
 # 由 scripts/bootstrap.sh 生成（幂等）
 [Unit]
 Description=Shipmate production database encrypted backup (app_backup + age)
@@ -1116,7 +1388,8 @@ User=root
 Nice=10
 IOSchedulingClass=idle
 EOF
-  cat > "$tmpd/student-backup.timer" <<'EOF'
+      ;;
+    student-backup.timer) cat <<'EOF'
 # 由 scripts/bootstrap.sh 生成（幂等）：每日定时异地加密备份
 [Unit]
 Description=每日异地加密备份定时器
@@ -1129,8 +1402,8 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 EOF
-
-  cat > "$tmpd/student-alerts.service" <<EOF
+      ;;
+    student-alerts.service) cat <<EOF
 [Unit]
 Description=Shipmate independent deployer alert delivery
 Wants=network-online.target
@@ -1143,7 +1416,8 @@ EnvironmentFile=-${ETC_DIR}/notifier.env
 ExecStart=${NOTIFIER_BIN} drain-deployer --outbox ${STATE_DIR}/alerts.jsonl
 User=root
 EOF
-  cat > "$tmpd/student-alerts.timer" <<'EOF'
+      ;;
+    student-alerts.timer) cat <<'EOF'
 [Unit]
 Description=Deliver deployment alerts independently of AgentKit
 
@@ -1155,43 +1429,53 @@ AccuracySec=5s
 [Install]
 WantedBy=timers.target
 EOF
+      ;;
+  esac
+}
 
-  local u changed_any=0
-  for u in student-deployer.service student-deployer.timer student-backup.service student-backup.timer student-alerts.service student-alerts.timer; do
-    if [[ $DRY_RUN == 1 ]]; then
-      if [[ ! -f $units_d/$u ]] || ! cmp -s "$tmpd/$u" "$units_d/$u"; then
+step_timers() {
+  sm_step "6/7 守护与定时器注册"
+
+  local units_d=/etc/systemd/system u timer tmp changed_any=0
+  local timers=(student-deployer.timer)
+  if [[ $PROFILE == postgres-app ]]; then timers+=(student-backup.timer); fi
+  timers+=(student-alerts.timer)
+
+  for timer in "${timers[@]}"; do
+    for u in "${timer%.timer}.service" "$timer"; do
+      if [[ -f $units_d/$u ]] && render_timer_unit "$u" | cmp -s - "$units_d/$u"; then continue; fi
+      if [[ $DRY_RUN == 1 ]]; then
         plan "install $units_d/$u"
+        continue
       fi
-      continue
-    fi
-    if [[ -f $units_d/$u ]] && cmp -s "$tmpd/$u" "$units_d/$u"; then continue; fi
-    install -m 0644 "$tmpd/$u" "$units_d/$u"
-    mark_change "安装 systemd 单元 $u"
-    changed_any=1
+      tmp=$(mktemp "$units_d/.$u.XXXXXX")
+      render_timer_unit "$u" > "$tmp"
+      chmod 0644 "$tmp"
+      mv -f "$tmp" "$units_d/$u"
+      mark_change "安装 systemd 单元 $u"
+      changed_any=1
+    done
   done
 
   if [[ $DRY_RUN == 1 ]]; then
     plan "systemctl daemon-reload"
-    plan "systemctl enable --now student-deployer.timer student-backup.timer student-alerts.timer"
+    plan "systemctl enable --now ${timers[*]}"
     if [[ -x $DEPLOYER_BIN ]]; then printf 'UNIT: ok    %-18s %s\n' "deployer-bin" "$DEPLOYER_BIN"
     else printf 'UNIT: note  %-18s %s 尚未安装；timer 启用后服务会失败，须管理员安装二进制\n' "deployer-bin" "$DEPLOYER_BIN"; fi
     if [[ -x $NOTIFIER_BIN ]]; then printf 'UNIT: ok    %-18s %s\n' "notifier-bin" "$NOTIFIER_BIN"
+    elif [[ $PROFILE == web-stateless ]]; then printf 'UNIT: note  %-18s %s 尚未安装；部署告警保留在 alerts.jsonl\n' "notifier-bin" "$NOTIFIER_BIN"
     else printf 'UNIT: note  %-18s %s 尚未安装；部署告警保留在 alerts.jsonl，备份告警写 alerts-undelivered\n' "notifier-bin" "$NOTIFIER_BIN"; fi
-    rm -rf "$tmpd"
     return 0
   fi
 
-  [[ $changed_any == 1 ]] && { systemctl daemon-reload; mark_change "systemctl daemon-reload"; }
-  if systemctl is-enabled --quiet student-deployer.timer \
-     && systemctl is-enabled --quiet student-backup.timer \
-     && systemctl is-enabled --quiet student-alerts.timer; then
-    : # 三个 timer 均已启用，零变更
-  else
-    systemctl enable --now student-deployer.timer student-backup.timer student-alerts.timer \
-      || { rm -rf "$tmpd"; sm_fatal 1 "systemd timer 启用失败"; }
-    mark_change "启用 student-deployer.timer、student-backup.timer 与 student-alerts.timer"
-  fi
-  rm -rf "$tmpd"
+  if [[ $changed_any == 1 ]]; then systemctl daemon-reload; mark_change "systemctl daemon-reload"; fi
+  for timer in "${timers[@]}"; do
+    if ! systemctl is-enabled --quiet "$timer"; then
+      systemctl enable --now "${timers[@]}" || sm_fatal 1 "systemd timer 启用失败"
+      mark_change "启用 ${timers[*]}"
+      break
+    fi
+  done
 
   install_agent_runtime_unit
 
@@ -1390,14 +1674,39 @@ LISTEN_END
 # 主流程
 # ---------------------------------------------------------------------------
 main() {
-  local arg
-  for arg in "$@"; do
-    case "$arg" in
+  while (( $# )); do
+    case "$1" in
       --dry-run) DRY_RUN=1 ;;
-      -h|--help) sed -n '2,42p' "$0" | sed 's/^#\{1\}//'; exit 0 ;;
-      *) sm_fatal 2 "未知参数：${arg}（支持 --dry-run）" ;;
+      --with-controlplane) WITH_CONTROLPLANE=1 ;;
+      --profile|--mode|--app-repo|--preset)
+        [[ $# -ge 2 && -n $2 ]] || sm_fatal 2 "$1 缺少参数"
+        case "$1" in
+          --profile)
+            [[ $2 == postgres-app || $2 == web-stateless ]] || sm_fatal 2 "--profile 仅支持 postgres-app 或 web-stateless"
+            PROFILE=$2 ;;
+          --mode)
+            [[ $2 == team || $2 == solo ]] || sm_fatal 2 "--mode 仅支持 team 或 solo"
+            MODE=$2 ;;
+          --app-repo)
+            [[ $2 =~ ^[a-zA-Z0-9][a-zA-Z0-9-]*/[a-zA-Z0-9_.-]+$ && $2 != */. && $2 != */.. ]] || sm_fatal 2 "--app-repo 需要 owner/name"
+            APP_REPO=$2 ;;
+          --preset)
+            [[ $2 =~ ^[a-z0-9][a-z0-9_-]{0,63}$ ]] || sm_fatal 2 "--preset 名称非法"
+            PRESET=$2 ;;
+        esac
+        shift ;;
+      -h|--help)
+        printf '%s\n' 'bootstrap.sh [--dry-run] [--profile postgres-app|web-stateless] [--mode team|solo]' \
+          '             [--with-controlplane] [--app-repo owner/name] [--preset name]'
+        sed -n '2,42p' "$0" | sed 's/^#\{1\}//'
+        exit 0 ;;
+      *) sm_fatal 2 "未知参数（见 --help）" ;;
     esac
+    shift
   done
+  if [[ -z $PRESET ]]; then
+    if [[ $PROFILE == web-stateless ]]; then PRESET=web-generic; else PRESET=student-app; fi
+  fi
 
   if [[ $DRY_RUN == 1 ]]; then
     printf '=== bootstrap dry-run plan @ %s (host: %s) ===\n' "$(sm_iso_now)" "$(uname -srm)"
@@ -1406,15 +1715,18 @@ main() {
   fi
 
   # 定时备份与发布门禁共用这份脚本。升级前先检查已有宿主策略，避免覆盖获批版本。
-  if [[ -f $ETC_DIR/host-policy.json && -f $SELF_DIR/backup-db.sh ]]; then
-    python3 - "$ETC_DIR/host-policy.json" "$SELF_DIR/backup-db.sh" <<'PY' || sm_fatal 1 "备份脚本预检失败，未变更宿主"
+  if [[ $PROFILE == postgres-app && -f $ETC_DIR/host-policy.json && -f $SELF_DIR/backup-db.sh ]]; then
+    python3 -B - "$ETC_DIR/host-policy.json" "$SELF_DIR/backup-db.sh" <<'PY' || sm_fatal 1 "备份脚本预检失败，未变更宿主"
 import hashlib
 import json
 import pathlib
 import sys
 
 policy, script = map(pathlib.Path, sys.argv[1:])
-pins = json.loads(policy.read_text(encoding="utf-8"))["ops_scripts_sha256"]
+config = json.loads(policy.read_text(encoding="utf-8"))
+if config.get("app_profile") == "web-stateless":
+    sys.exit(0)
+pins = config["ops_scripts_sha256"]
 if "scripts/backup-db.sh" in pins:
     digest = hashlib.sha256(script.read_bytes()).hexdigest()
     if pins["scripts/backup-db.sh"] != digest:
@@ -1427,7 +1739,12 @@ PY
   step_components
   step_dirs_secrets
   ensure_buildexecd_account
-  step_database
+  if [[ $WITH_CONTROLPLANE == 1 ]]; then step_controlplane; fi
+  if [[ $PROFILE == web-stateless ]]; then
+    printf 'DB: skip  app_profile=web-stateless（无 PostgreSQL 依赖）\n'
+  else
+    step_database
+  fi
   step_timers
   step_firewall
 

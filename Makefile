@@ -20,9 +20,11 @@ self-check:
 	step analyzer-selfcheck python3 -B -m agent.analyzer.selfcheck; \
 	step migration-lint python3 -B scripts/migration-lint.py --self-test; \
 	step github-setup python3 -B scripts/github-setup.py --self-test; \
+	step generate-oci-spec python3 -B scripts/generate-oci-spec.py --self-test; \
 	pyunit tests/acceptance tests/acceptance; \
 	step bash-syntax bash -n scripts/bootstrap.sh scripts/backup-db.sh scripts/restore-verify.sh scripts/lib/common.sh; \
 	step bootstrap-dry-run bash scripts/bootstrap.sh --dry-run; \
+	step bootstrap-stateless-dry-run bash scripts/bootstrap.sh --dry-run --profile web-stateless --mode solo --with-controlplane; \
 	if [ $$fails -eq 0 ]; then printf 'SELF-CHECK: summary ALL PASS\n'; \
 	else printf 'SELF-CHECK: summary FAIL (%d steps failed)\n' $$fails; exit 1; fi
 
