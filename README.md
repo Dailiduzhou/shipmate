@@ -97,6 +97,7 @@ flowchart LR
 | 文档 | 内容定位 |
 | --- | --- |
 | [**docs/README.md**](./docs/README.md) | 文档索引：按「第一次进来读什么」排序 |
+| [**docs/project-status.md**](./docs/project-status.md) | 项目现状与新手友好度评估：阶段 A–C 已实现能力、实机验收结论与剩余上手门槛 |
 | [**docs/delivery.md**](./docs/delivery.md) | 交付说明：交付物、验收结论、复现路径、残留风险 |
 | [**docs/acceptance-report.md**](./docs/acceptance-report.md) | 验收报告：22 套用例、阶段六七、KCI 后端补验、证据边界 |
 
@@ -109,6 +110,8 @@ flowchart LR
 | `cmd/buildexecd/` | [`cmd/buildexecd/AGENTS.md`](./cmd/buildexecd/AGENTS.md) | KCI `SandboxProvider` 快照冻结、独立无特权 `BuildExecutor`、防 DNS 重绑定受控代理 |
 | `cmd/deployer/` | [`cmd/deployer/AGENTS.md`](./cmd/deployer/AGENTS.md) | 生产 Pull 部署器、`ops_commit` 绑定核验、`flock`、WAL `journal` 崩溃收敛与 Caddy 蓝绿切流 |
 | `cmd/notifier/` | [`cmd/notifier/AGENTS.md`](./cmd/notifier/AGENTS.md) | GitHub Webhook 验签去重串行唤醒 + 旁路 AgentKit 的独立人类告警出口 |
+| `cmd/shipmate/` | [`cmd/shipmate/main.go`](./cmd/shipmate/main.go) | 面向使用者的引导式 CLI（`doctor` / `init` / `preload` / `deploy` / `release` / `status` / `rollback` 与中文排障建议） |
+| `examples/` | [`examples/python-starter/`](./examples/python-starter/README.md)、[`examples/node-starter/`](./examples/node-starter/README.md) | 零第三方依赖 Python 与 Node.js 22 无状态示例（各含完整加固版与 `raw-beginner/` 练习版） |
 | `agent/` | [`agent/AGENTS.md`](./agent/AGENTS.md) | `AgentEngine`（`KSADK` + `LangGraph`）编排、只读 Skills 与多语言确定性静态分析器 |
 | `student-app/` | [`student-app/AGENTS.md`](./student-app/AGENTS.md) | 标杆 Go HTTP + PostgreSQL 16 应用（`serve/healthcheck/migrate`）、Expand 迁移与三阶段隔离 CI |
 | `student-ops/` | [`student-ops/AGENTS.md`](./student-ops/AGENTS.md) | 独立生产发布控制仓（固定 Compose/Caddy 模板、秘密挂载权限、`release.yaml` 与 `runbooks/`） |
@@ -127,8 +130,8 @@ make dev-up          # 启动本地 PostgreSQL 16 -> 执行 expand 迁移 -> 启
 make smoke           # 验证 /livez, /readyz, /version, 本地 /internal/smoke 与 SIGTERM 优雅退出
 make dev-down        # 销毁本地开发容器与临时数据卷
 
-# 提交前必跑离线快速自检
-make self-check      # 静态分析器多语言回归 + migration-lint 正负例 + Schema/篡改夹具 + bootstrap --dry-run + 脱敏单测
+# 提交前必跑离线快速自检（14 项全量门禁）
+make self-check      # Go 全包 -race（含 cmd/shipmate）、student-app、Python agent、分析器回归、migration-lint、github-setup、generate-oci-spec、acceptance 单测与双模式 bootstrap --dry-run
 
 # 测试环境自动化安全与恢复验收
 make verify-sec      # SEC01-SEC10 越权、路径逃逸、凭据扫描与重放拦截（要求 100% 拒绝）

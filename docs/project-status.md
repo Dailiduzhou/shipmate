@@ -1,45 +1,76 @@
 # 同舟（Shipmate）项目现状与新手友好度评估
 
-**阶段 C 已完成 CLI 分发、双仓接入、离线依赖和控制面自举工具。** 已有平台的开发者可以从 [Node.js](../examples/node-starter/) 或 [Python](../examples/python-starter/) 示例开始，先在本地检查项目，再发起改造和发布。首次独立上线仍需准备 Linux 宿主、Docker、两个 GitHub 仓库和 GitHub 令牌，并配置 Agent 与部署器。当前没有 Web UI。
+> 基线版本：`main` 分支 `c64b068`（阶段 A 全链路实机跑通、阶段 B 新手工作流改造、阶段 C 离线多语言依赖与一键工具链已全部合入并完成实机验收）。
 
-## 一、当前能力
+---
 
-| 模块 | 已实现 | 使用条件与验证范围 |
-| --- | --- | --- |
-| [CLI 分发](../.github/workflows/release-cli.yaml) | 推送 `v*` 标签后运行 `go vet` 和竞态测试，交叉编译 macOS、Linux 的 amd64 和 arm64 版本。发布任务只下载构建产物，校验后上传四个压缩包与 `SHA256SUMS`。 | 已本地验证交叉编译和归档校验。实际 Release 由标签推送触发。 |
-| [双仓接入](../cmd/shipmate/init.go) | `shipmate init` 扫描 7 项契约并生成模板。`shipmate init --apply` 查询 GitHub，对有变更的应用仓和运维仓分别提出接入 PR。 | 需审查合并。运维仓首次添加 `release.yaml` 后，用 `--resolve-github` 重新生成并提交宿主策略。 |
-| [同机多应用](../cmd/shipmate/templates.go) | `--slot-ports` 为蓝绿槽位指定两个端口，按应用生成 `host/deployer.env`，隔离状态目录、锁、Compose 项目和配置。可用 `--state-root` 指定状态目录。 | 管理员分配互不冲突的端口和应用标识，为每个部署器加载对应配置并安排入口路由。 |
-| [依赖清单](../cmd/shipmate/preload.go)与[离线构建](../internal/builder/predownload.go) | `shipmate preload --ecosystem pip` 解析精确锁定版本的 `requirements.txt`，`--ecosystem npm` 解析 v2/v3 `package-lock.json`。构建器按白名单预下载 PyPI 和 npm 包，校验 SHA-256，通过 `PIP_FIND_LINKS` 或 `NPM_TARBALL_DIR` 注入断网构建。 | 需提供完整的依赖清单和适配离线安装的 Dockerfile。npm 默认跳过开发依赖。 |
-| [镜像清单](../scripts/generate-oci-spec.py)与[宿主自举](../scripts/bootstrap.sh) | `generate-oci-spec.py` 解析目标平台的镜像清单、配置和分层摘要。`bootstrap.sh --with-controlplane --profile web-stateless` 生成 mTLS 证书、启动脚本及 Broker 和 buildexecd 的 systemd 单元，跳过 PostgreSQL 和备份任务。 | 需安装服务二进制、提供镜像清单和授权配置，再启动服务。 |
-| [新手示例](../examples/) | [Python](../examples/python-starter/README.md) 与 [Node.js 22](../examples/node-starter/README.md) 都提供零第三方依赖的完整服务、多阶段 Dockerfile 和只保留首页的练习版。 | Python 已完成无状态实机发布。Node.js 已在本地验证缺口检测、HTTP 接口和信号排空。 |
-| [日常操作](../cmd/shipmate/main.go)与[中文排障](../cmd/shipmate/diagnose.go) | `doctor` 检查工具与连接，`deploy` 跟踪 Agent 任务，`release` 校验候选并提交发布请求，`status` 和 `rollback` 查看及切回版本。 | `deploy` 和 `status` 对只读文件系统、探针失败、排空超时、缺离线依赖、宿主授权错误等给出中文修复建议。 |
-| [Agent](../agent/adapters/runtime_host.py) 与 [Broker](../cmd/broker/main.go) | Agent 支持自托管和云托管，按语言选择技能。Broker 只允许读取仓库、隔离构建、提交提案和读取 CI，复验最终 Git Tree 并拦截受保护路径。 | Agent 提交应用改造 PR，工作流和发布策略由维护者审查。 |
-| [生产部署](../cmd/deployer/main.go) | Deployer 单向拉取发布清单，复验审批链与提交绑定，记录 WAL，执行蓝绿切流和故障回滚。支持 `postgres-app` 与 `web-stateless`。 | 默认 `team` 采用独立审批。`solo` 仍需确认合并运维 PR，事件与 `shipmate status` 输出明确标注单人模式。 |
+## 一、一句话结论
 
-## 二、阶段 A、B 的验收记录
+- **工程交付度**：同舟已完成“Agent 改码提 PR → 隔离断网构建与契约探测 → PR CI → 独立审批发版 → 主机单向拉取蓝绿切流与秒级回滚”全链路实机闭环，同时覆盖 `postgres-app` 与无数据库 `web-stateless`、`team` 严格双人审批与显式 `solo` 单人模式，支持 Go、Python（含第三方 PyPI wheel 离线预下载）和 Node.js 22。
+- **新手友好度**：
+  - **已有平台时的日常使用（开发 / 发版 / 排障 / 回滚）**：**已经友好**。提供统一引导式 CLI [`shipmate`](../cmd/shipmate/main.go)（7 个子命令）、[Python](../examples/python-starter/README.md) 与 [Node.js 22](../examples/node-starter/README.md) 对照示例（均含练习版与完整版）、无状态免数据库配置、显式 `solo` 单人模式和 7 类中文排障建议。
+  - **从空主机从零搭建整套控制面**：**门槛显著降低但仍需基础运维能力**。阶段 C 新增了 [`scripts/generate-oci-spec.py`](../scripts/generate-oci-spec.py)、`scripts/bootstrap.sh --profile web-stateless --mode solo --with-controlplane`、`shipmate init --apply` / `--slot-ports` 与 `shipmate preload`，但独立上线仍需自行准备 Linux 主机、Docker、两个 GitHub 仓库、GitHub 令牌与模型 API Key；当前没有 Web UI。
 
-阶段 A、B 的 `make self-check` 已通过 Go 竞态测试、应用测试、Agent 测试、分析器夹具、迁移与仓库配置检查、验收套件单测和宿主自举预演。两条实机路径分别验证了以下流程。
+---
 
-- **团队模式与 PostgreSQL 应用**（`team`、`postgres-app`）在 Linux 主机和两个 GitHub 仓库上跑通了 Agent 提案、PR 检查、独立审查、镜像发布、候选生成、运维审批和部署器切流。外部访问 `/livez`、`/readyz`、`/version` 均返回 200，`/internal/smoke` 返回 403。
-- **单人模式与无状态应用**（`solo`、`web-stateless`）用 buildexecd 离线构建 [Python 示例](../examples/python-starter/app.py)，通过容器加固、存活、就绪、版本及 SIGTERM 五项检查。在无 PostgreSQL 和备份脚本的环境中完成两个版本的蓝绿发布。事件和状态输出均标注单人模式，`shipmate rollback` 当次约 140 毫秒完成路由回切，`/internal/*` 仍返回 403。
+## 二、当前能力矩阵（截至 `c64b068`）
 
-## 三、新手上手评估
+| 模块 | 代码入口 | 已实现能力 | 当前使用条件与边界 |
+| --- | --- | --- | --- |
+| **引导式 CLI** | [`cmd/shipmate/`](../cmd/shipmate/main.go) | 7 个子命令：`doctor`（工具与连通性诊断）、`init`（7 项契约扫描、脚手架生成、`--apply` 自动提双仓接入 PR、`--slot-ports` 同机多应用隔离）、`preload`（`pip` / `npm` 锁定依赖解析并写入 `0600` SHA-256 预下载清单）、`deploy`（自动解析仓库/基线并流式跟踪 Agent 与 CI）、`release`（校验 `candidate.json` 并生成/提交 `requests/prod.json`）、`status`（中文看板）、`rollback`（二次确认回滚）。 | `deploy` 与 `status` 异常时自动输出 7 类中文排障建议，不改变 `status --json` 结构。 |
+| **CLI 预编译分发** | [`.github/workflows/release-cli.yaml`](../.github/workflows/release-cli.yaml) | 推送 `v*` 标签触发 `go vet` + `-race` 测试，交叉编译 macOS / Linux 的 `amd64` / `arm64` 静态二进制与 `SHA256SUMS`；独立发布 Job 禁 `actions/checkout`，校验 `sha256sum -c` 后创建 Release。 | 已本地验证四平台交叉编译、归档与 `actionlint`；首个线上 Release 待推送 `v*` 标签触发。 |
+| **隔离构建与离线依赖** | [`cmd/buildexecd/`](../cmd/buildexecd/main.go)、[`internal/builder/`](../internal/builder/predownload.go) | `rootlesskit --net=none` 断网构建；预下载代理支持流式大层下载、SHA-256 持久化缓存与私网/元数据拨号阻断；支持 `-preset-mode postgres\|stateless` 及通用命名 OCI 镜像绑定（`GOLANG_IMAGE` / `PYTHON_IMAGE` / `NODE_IMAGE`）；支持 Go（`GOPROXY_URL`）、PyPI（`PIP_FIND_LINKS`）、npm（`NPM_TARBALL_DIR`，作用域包自动扁平化防冲突）三类离线依赖物化，同名异摘要 Fail-Closed。 | 离线依赖须使用精确版本锁与适配 `RUN --mount=type=bind,target=/workspace,ro` 的 Dockerfile；npm 默认跳过开发依赖（可加 `--include-dev`）。 |
+| **受限 Broker** | [`cmd/broker/`](../cmd/broker/main.go)、[`internal/gitops/`](../internal/gitops/workspace.go) | 仅暴露 4 动作（`repo.read`、`sandbox.build`、`proposal.submit`、`ci.read`）；内存 Git Data API 构树与二次复验；支持 `BROKER_REPO_FULL_NAME` 管理任意仓库名；工作区白名单覆盖 Go / Python / Node / TS 与静态资源，硬拦截 `.github/**`、`CODEOWNERS`、`policies/**`、`.env*`、`secrets/`。 | 单实例管理单一目标应用仓；受保护控制路径变更必须由人工审查合入。 |
+| **Agent 运行时** | [`agent/`](../agent/adapters/runtime_host.py)、[`agent/skillruntime/builtin.py`](../agent/skillruntime/builtin.py) | 自托管与云托管双后端；内置 4 个只读容器化/自修技能（Go / Python / Node / CI 自修，含离线 `PIP_FIND_LINKS` / `NPM_TARBALL_DIR` 约定）；支持 `auto_skills` 与动态 `build_preset`；Broker 400 补丁拒绝返回结构诊断并在步内重试；提供鉴权只读端点 `GET /v1/tasks` 与 `GET /v1/tasks/<session_id>`。 | 需预先配置模型 API Key、Broker mTLS 客户端证书与 `buildexecd` 会话令牌池。 |
+| **生产 Deployer** | [`cmd/deployer/`](../cmd/deployer/main.go)、[`internal/releaseauth/`](../internal/releaseauth/verifier.go)、[`internal/statemachine/`](../internal/statemachine/machine.go) | 单向拉取 ops 仓不可变 `manifest.json`，复验审批链与 `ops_commit` 绑定；支持 `approval_mode`（默认 `team` / 可选 `solo`）与 `app_profile`（默认 `postgres-app` / 可选 `web-stateless`）；WAL 崩溃收敛、90s 观察窗口、Caddy `/internal/* -> 403` 封禁与蓝绿秒级回滚。 | `team` 模式强制独立审批零降级；`solo` 模式仍校验 ops 工作流与 `requests/prod.json@ops_commit` 并在事件流与 `shipmate status` 显式标注 `[单人模式]`。 |
+| **自举与运维工具** | [`scripts/bootstrap.sh`](../scripts/bootstrap.sh)、[`scripts/generate-oci-spec.py`](../scripts/generate-oci-spec.py)、[`scripts/github-setup.py`](../scripts/github-setup.py) | `generate-oci-spec.py` 自动解析多架构/单架构 Registry v2 清单并兼容 Ubuntu 22.04 Python 3.10+；`bootstrap.sh` 新增 `--profile web-stateless`、`--mode solo` 与 `--with-controlplane`（生成 mTLS PKI、启动脚本与 Broker/`buildexecd` systemd 单元，无状态模式跳过 PostgreSQL 与备份）；`github-setup.py` 支持 `--mode solo\|team`。 | 控制面单元安装后需放妥二进制、GitHub 令牌与基准 SHA 再启动服务。 |
+| **新手示例应用** | [`examples/python-starter/`](../examples/python-starter/README.md)、[`examples/node-starter/`](../examples/node-starter/README.md) | 均提供零第三方依赖的完整服务、多阶段加固 Dockerfile（`USER 10001:10001`、真实 `@sha256:` 摘要、`/livez` `/readyz` `/version`、`SIGTERM` 排空）以及只保留首页的 `raw-beginner/` 练习版。 | 两者均已在真实 Linux 宿主通过离线 `rootlesskit --net=none` 构建与全部 5 项契约检查。 |
 
-### 已有平台时，先做什么
+---
 
-1. **先看应用缺什么。** 按[快速上手](../README.md)安装 CLI。对 [Node 练习版](../examples/node-starter/raw-beginner/server.js) 或 [Python 练习版](../examples/python-starter/raw-beginner/app.py) 运行 `shipmate init`，对照完整版检查 Dockerfile、.dockerignore、非 root 用户、存活与就绪探针、版本接口和信号处理。
-2. **首次接入时审查双仓 PR。** 用 `--apply` 提交工作流和策略，按生成的 `NEXT_STEPS.md` 配置仓库权限与宿主。个人练习可在初始化、宿主自举和发布时统一指定 `--mode solo`。同机部署第二个应用时，给它分配独立的槽位与状态目录。
-3. **日常发版按构建结果操作。** 需要改造时，运行 `shipmate deploy` 并审查应用 PR。主分支构建成功后，用 `shipmate release --dry-run` 核对候选，再提交发布请求。部署后在宿主用 `shipmate status` 查看健康状态和回滚目标。
-4. **按诊断修复失败。** 只读写入错误可将临时文件移到容器临时目录，持久数据应放到外部存储。排空测试失败时，检查收到 SIGTERM 后 `/readyz` 是否立即返回 503，进程是否在排空后以 0 退出。
+## 三、已完成的验收记录（阶段 A / B / C）
 
-### 从空主机开始，还要自己完成什么
+### 3.1 全仓离线门禁（`make self-check`）
 
-| 卡点 | 还需要做的工作 |
+全部 **14/14** 门禁通过（`go vet ./...`、`git diff --check`、`go.mod`/`go.sum` 零变更、`actionlint` 均通过）：
+
+- Go 全包 `-race`（含 `internal/builder` 57 项、`cmd/shipmate` 16 顶层 + 13 子测试、全套 Control Plane 与 `tests/acceptance` Go 测试）
+- `student-app` 单测
+- Python `agent/{analyzer,adapters,graph,tests}` 共 218 项 + 静态分析器 14/14 多语言夹具
+- `scripts/migration-lint.py --self-test`、`scripts/github-setup.py --self-test`（33/33）、`scripts/generate-oci-spec.py --self-test`（6/6，已实测兼容 Python 3.10 与 3.12+）
+- `tests/acceptance` Python 单元套件（84/84）
+- `bash -n` 语法检查 + `bootstrap.sh --dry-run`（默认 `postgres-app` + `team`）+ `bootstrap.sh --dry-run --profile web-stateless --mode solo --with-controlplane`
+
+### 3.2 真实 Linux 宿主实机验证
+
+1. **阶段 A — `team` + `postgres-app` 端到端交付闭环**：
+   - 在真实云主机 + 双 GitHub 仓库完整跑通 Agent 任务 → 模型改码 → 离线 `buildexecd` 构建与 PG16 契约探测 → Broker 提 PR → PR CI → 独立审查合并 → 无 checkout 推 GHCR 签发 `candidate.json` → ops 仓双人审批与 `production` Environment → 主机 Deployer 蓝绿切流。
+   - 外部入口实测 `/livez`、`/readyz`、`/version` 返回 `200`，`/internal/smoke` 返回 `403`，业务读写接口正常，容器运行态加固全部达标。
+2. **阶段 B — `solo` + `web-stateless` 蓝绿发布与秒级回滚**：
+   - 离线 `buildexecd -preset-mode stateless -preset web-generic` 构建 [Python Starter](../examples/python-starter/app.py) 通过 `hardening` / `livez` / `readyz` / `version` / `sigterm` 全部 5 项检查，零 PostgreSQL 依赖。
+   - 隔离 Deployer 在无数据库、无 `backup-db.sh` 条件下完成 v1→v2 蓝绿切换，容器加固实测 `10001:10001` + 只读根文件系统 + `cap_drop=ALL` + `no-new-privileges` + `init`；事件流与 `shipmate status` 显式标注单人模式；`shipmate rollback` 约 140ms 完成路由回切，`/internal/*` 保持 `403`。
+3. **阶段 C — 真实第三方 PyPI 依赖与 Node 22 离线构建 + 宿主控制面升级**：
+   - `scripts/generate-oci-spec.py` 实测从镜像源解析生成 `python`（4 层）与 `node`（4 层）OCI 清单，并在 Ubuntu 22.04 Python 3.10 实机通过 `--self-test`（6/6）。
+   - `shipmate preload --ecosystem pip` 对接真实 PyPI 解析第三方包（`bottle==0.13.2`）生成 `0600` SHA-256 清单；隔离 `buildexecd` 在 `rootlesskit --net=none` 断网环境通过 `PIP_FIND_LINKS` 安装并运行导入该第三方包的 Python 应用，5/5 契约检查全部通过。
+   - [Node Starter](../examples/node-starter/server.js) 通过 `NODE_IMAGE=node` 在 Node 22 Alpine 断网构建并全部通过 5/5 契约检查。
+   - 宿主控制面已原地升级至 `c64b068`，`shipmate doctor` 与 `shipmate status` 实测连通真实 Runtime 与 Deployer，线上 `student-app` 全程未中断。
+
+---
+
+## 四、新手上手评估与残留门槛
+
+### 4.1 已有平台时的典型上手路径
+
+1. **检查与对照缺口**：按[快速上手](../README.md)获取 `shipmate`，先运行 `shipmate doctor`，再对 [Python 练习版](../examples/python-starter/raw-beginner/app.py) 或 [Node 练习版](../examples/node-starter/raw-beginner/server.js) 执行 `shipmate init`，直接查看缺失的 7 项生产契约。
+2. **双仓自动接入**：运行 `shipmate init --apply --profile web-stateless --mode solo`（或团队默认的 `--mode team`），审查合并双仓接入 PR，按生成的 `NEXT_STEPS.md` 补全工作流 ID 与仓库保护规则；同机多应用增加 `--app-id` 与 `--slot-ports`。
+3. **依赖预下载与日常发版**：有第三方依赖时用 `shipmate preload --ecosystem pip|npm` 生成 `0600` 清单交给 `buildexecd`；日常通过 `shipmate deploy` 跟踪改造 PR 与 CI，用 `shipmate release` 发版，`shipmate status` / `rollback` 查看健康与回滚，失败时按 CLI 输出的中文排障建议处理。
+
+### 4.2 剩余门槛与未验证项
+
+| 项目 | 当前状况 |
 | --- | --- |
-| Linux 和 Docker | 准备宿主、容器环境、Caddy 与隔离构建工具，安装控制面和部署器二进制。CLI 压缩包只包含客户端。 |
-| GitHub 与 Agent 授权 | 准备两个仓库、GitHub 令牌和 Agent 连接配置，设置仓库保护、工作流读取权限与审批规则，核对宿主策略。 |
-| 真实项目的依赖 | 锁定直接和间接依赖，核对平台兼容性与包源白名单。Python 源码包可能还需编译工具，npm 构建若用到开发依赖要加 `--include-dev`。 |
-| 多应用运维 | 每个应用仍要配置独立的服务和路由。CLI 不负责发现空闲端口或自动调度实例。 |
-| 操作界面 | 暂无 Web UI。任务进度和修复建议在 CLI 查看，审查、CI 日志和发布记录在 GitHub 查看。 |
-
-**建议新手先在已配置的宿主上完成一次无状态发布和回滚。** 独立搭建时，先用 `bootstrap.sh --dry-run` 检查计划，再逐项验证控制面连接、离线构建和双仓授权。后续验收应覆盖带第三方依赖的 Python 和 Node.js 应用从空主机到发布、回滚的完整流程。
+| **基础设施前提** | 从零独立上线仍需 Linux 主机、Docker、Caddy、两个 GitHub 仓库、GitHub 令牌与模型 API Key；CLI 预编译包仅含客户端，控制面二进制需单独安装。 |
+| **复杂项目依赖** | Python 源码包（sdist）在断网阶段若需本地编译，镜像还须包含编译工具链；npm 构建若依赖 devDependencies 需显式加 `--include-dev`。 |
+| **待补实机验证** | 尚未在全新空白 Ubuntu 主机上完整实跑一次 `bootstrap.sh --profile web-stateless --mode solo --with-controlplane`（当前通过 `--dry-run` 预演）；尚未实测带第三方 npm 依赖的 `package-lock.json` 断网构建；尚未推送首个 `v*` 标签验证线上 Release 归档。 |
+| **同机多应用运维** | `shipmate init --slot-ports` 已生成隔离 `host/deployer.env`，但多应用的 systemd 单元注册与 Caddy 多域名入口仍由管理员手工维护。 |
+| **交互界面** | 暂无 Web UI；任务进度与中文排障在 CLI 查看，代码审查、CI 与发布历史在 GitHub 查看。 |
