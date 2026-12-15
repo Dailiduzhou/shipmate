@@ -3,6 +3,8 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -535,6 +537,32 @@ esac
 	contains(t, out, "manual_required")
 	out, _ = invoke(t, 1, "", append(rollback, "--yes")...)
 	contains(t, out, "无法回滚")
+
+	s.ManualRequiredReason = "ERR_MANIFEST_UNAUTHORIZED"
+	s.LocalProbeDetail = "connection refused"
+	s.EventsTail = []string{`{"status":"failure","message":"read-only file system"}`, `{"status":"success","message":"SIGTERM"}`}
+	setReport()
+	out, _ = invoke(t, 0, "", args...)
+	contains(t, out, "排障建议：", "host-policy.json", "0.0.0.0:8080", "UID 10001")
+	if strings.Contains(out, "优雅退出") {
+		t.Fatal("successful event caused a diagnostic")
+	}
+	out, _ = invoke(t, 0, "", append(args, "--json")...)
+	var raw map[string]json.RawMessage
+	if json.Unmarshal([]byte(out), &raw) != nil || len(raw) != 2 || raw["tasks"] == nil || raw["deployer"] == nil || strings.Contains(out, "排障建议") {
+		t.Fatal(out)
+	}
+	t.Setenv("STATUS_CODE", "0")
+	s = statemachine.StatusReport{LocalActiveHealthy: true, ExternalHealthy: true, EventsTail: []string{`{"status":"failure","err_code":"ERR_MANIFEST_UNAUTHORIZED"}`}}
+	setReport()
+	out, _ = invoke(t, 0, "", args...)
+	contains(t, out, "排障建议：", "宿主授权校验拒绝")
+	s.EventsTail = []string{`{"status":"success","message":"GET /readyz"}`}
+	setReport()
+	out, _ = invoke(t, 0, "", args...)
+	if strings.Contains(out, "排障建议") {
+		t.Fatal(out)
+	}
 }
 
 func TestCredentialFilePrecedence(t *testing.T) {
@@ -576,4 +604,366 @@ func TestNodeAndDefaultID(t *testing.T) {
 	invoke(t, 0, "", "init", "--dir", dir, "--app-repo", "owner/API_v1", "--ops-repo", "owner/ops", "--out", out)
 	contains(t, read(t, out+"/app/.github/workflows/ci.yaml"), "npm test --if-present")
 	contains(t, read(t, out+"/ops/policies/host-policy.json"), "api-v1", "team", "web-stateless")
+}
+
+func TestInitSlots(t *testing.T) {
+	out := t.TempDir()
+	args := []string{"init", "--dir", starter, "--app-repo", "org/web", "--ops-repo", "org/ops", "--out", out}
+	invoke(t, 0, "", args...)
+	if _, err := os.Stat(out + "/host/deployer.env"); !os.IsNotExist(err) {
+		t.Fatal("unexpected deployer.env without --slot-ports")
+	}
+	for _, ports := range []string{"18180", "1023:18181", "65536:18181", "18180:18180", "blue:green", "18200:18201:18202"} {
+		_, stderr := invoke(t, 1, "", append(args, "--slot-ports", ports)...)
+		contains(t, stderr, "--slot-ports")
+	}
+	args = append(args, "--slot-ports", "18180:18181")
+	invoke(t, 0, "", args...)
+	const want = `STUDENT_DEPLOYER_STATE_DIR=/var/lib/shipmate/web
+STUDENT_DEPLOYER_LOCK_FILE=/var/lib/shipmate/web/deployer.lock
+STUDENT_DEPLOYER_HOST_POLICY=/etc/shipmate/web/host-policy.json
+STUDENT_DEPLOYER_PROFILE_CONF=/etc/shipmate/web/profile.conf
+STUDENT_DEPLOYER_CONFIG_DIR=/etc/shipmate/web/config
+STUDENT_DEPLOYER_CADDYFILE=/etc/shipmate/web/Caddyfile
+STUDENT_DEPLOYER_COMPOSE_PREFIX=web-
+STUDENT_DEPLOYER_SLOT_PORT_BLUE=18180
+STUDENT_DEPLOYER_SLOT_PORT_GREEN=18181
+`
+	if got := read(t, out+"/host/deployer.env"); got != want {
+		t.Fatal(got)
+	}
+	contains(t, read(t, out+"/NEXT_STEPS.md"), "host/deployer.env", "/etc/shipmate/web/config", "--slot-ports 18180:18181")
+	invoke(t, 0, "", append(args, "--state-root", "/srv/web")...)
+	contains(t, read(t, out+"/host/deployer.env"), "STATE_DIR=/srv/web\n", "LOCK_FILE=/srv/web/deployer.lock")
+	for _, path := range []string{"relative", "/srv/web\nBAD=1", "/var/../tmp"} {
+		invoke(t, 1, "", append(args, "--state-root", path)...)
+	}
+}
+
+func TestInitApply(t *testing.T) {
+	out := t.TempDir()
+	args := []string{"init", "--dir", starter, "--app-repo", "org/web", "--ops-repo", "org/ops", "--out", out, "--api-base", githubURL, "--apply"}
+	workflowStatus := 404
+	var writes []string
+	const ci = "web/.github/workflows/ci.yaml"
+	remote := map[string]string{ci: "previous"}
+	stub(t, func(w http.ResponseWriter, r *http.Request) {
+		repo, path, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/repos/org/"), "/")
+		if repo != "web" && repo != "ops" {
+			t.Fatal(r.URL.Path)
+		}
+		var body map[string]string
+		if r.Method != "GET" {
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			writes = append(writes, repo+"/"+path)
+		}
+		head := sha
+		if repo == "ops" {
+			head = strings.Repeat("a", 40)
+		}
+		switch r.Method + " " + path {
+		case "GET ":
+			fmt.Fprintf(w, `{"id":%d}`, map[string]int{"web": 41, "ops": 42}[repo])
+		case "GET actions/workflows/release.yaml":
+			if repo != "ops" {
+				t.Fatal(repo)
+			}
+			w.WriteHeader(workflowStatus)
+			fmt.Fprint(w, `{"id":43}`)
+		case "GET branches/main":
+			fmt.Fprintf(w, `{"commit":{"sha":%q}}`, head)
+		case "POST git/refs":
+			if body["ref"] != "refs/heads/shipmate/init" || body["sha"] != head {
+				t.Fatal("wrong branch", body)
+			}
+			w.WriteHeader(201)
+		case "POST pulls":
+			if body["head"] != "shipmate/init" || body["base"] != "main" {
+				t.Fatal("wrong PR", body)
+			}
+			fmt.Fprintf(w, `{"number":1,"html_url":"https://github.com/org/%s/pull/1?signature=hidden"}`, repo)
+		default:
+			if !strings.HasPrefix(path, "contents/") {
+				t.Fatal(r.URL.Path)
+			}
+			name := strings.TrimPrefix(path, "contents/")
+			key := repo + "/" + name
+			old, exists := remote[key]
+			switch r.Method {
+			case "GET":
+				if r.URL.Query().Get("ref") != head {
+					t.Fatal("unbound file read")
+				}
+				if !exists {
+					http.Error(w, mockToken, 404)
+					return
+				}
+				fmt.Fprintf(w, `{"sha":"old","content":%q}`, base64.StdEncoding.EncodeToString([]byte(old)))
+			case "PUT":
+				_, hasBlob := body["sha"]
+				if body["branch"] != "shipmate/init" || hasBlob != exists || exists && body["sha"] != "old" {
+					t.Fatal("wrong upsert", key)
+				}
+				data, err := base64.StdEncoding.DecodeString(body["content"])
+				local := map[string]string{"web": "app", "ops": "ops"}[repo]
+				if err != nil || len(data) == 0 || string(data) != read(t, filepath.Join(out, local, name)) {
+					t.Fatal("wrong file", key)
+				}
+				remote[key] = string(data)
+				fmt.Fprintf(w, `{"commit":{"sha":%q}}`, sha)
+			default:
+				t.Fatal(r.Method)
+			}
+		}
+	})
+	msg, _ := invoke(t, 0, "", args...)
+	contains(t, msg, "https://github.com/org/web/pull/1", "https://github.com/org/ops/pull/1", "--resolve-github")
+	if strings.Contains(msg, "hidden") {
+		t.Fatal("signed URL disclosed")
+	}
+	want := []string{"web/git/refs", "web/contents/.github/workflows/ci.yaml", "web/contents/.github/workflows/image-publish.yaml", "web/pulls",
+		"ops/git/refs", "ops/contents/.github/workflows/release.yaml", "ops/contents/policies/host-policy.json", "ops/pulls"}
+	if !reflect.DeepEqual(writes, want) {
+		t.Fatal(writes)
+	}
+	policy := remote["ops/policies/host-policy.json"]
+	if err := schema.Validate(schema.NameHostPolicy, []byte(policy)); err != nil {
+		t.Fatal(err)
+	}
+	contains(t, policy, `"app_repo_id": "41"`, `"ops_repo_id": "42"`, `"release_workflow_id": "0"`)
+	contains(t, read(t, out+"/NEXT_STEPS.md"), "shipmate/init", "--resolve-github")
+
+	writes = nil
+	workflowStatus = 200
+	invoke(t, 0, "", args...)
+	contains(t, remote["ops/policies/host-policy.json"], `"release_workflow_id": "43"`)
+	if !reflect.DeepEqual(writes, []string{"ops/git/refs", "ops/contents/policies/host-policy.json", "ops/pulls"}) {
+		t.Fatal("unchanged files were written", writes)
+	}
+	writes = nil
+	workflowStatus = 403
+	_, stderr := invoke(t, 1, "", args...)
+	contains(t, stderr, "HTTP 403")
+	workflowStatus = 404
+	invoke(t, 1, "", append(args, "--apply=false", "--resolve-github")...)
+	if len(writes) != 0 {
+		t.Fatal("unexpected writes on error")
+	}
+}
+
+func checkPreload(t *testing.T, path string, want ...preloadItem) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm() != 0600 {
+		t.Fatal(info, err)
+	}
+	raw, err := json.MarshalIndent(want, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := read(t, path); got != string(raw)+"\n" {
+		t.Fatalf("preload = %s, want %s", got, raw)
+	}
+}
+
+func TestPreloadPip(t *testing.T) {
+	dir := t.TempDir()
+	input, out := dir+"/requirements.txt", dir+"/preload.json"
+	write(t, input, "# comment\n\npure==1.0 # pinned\nlinux==2\nsource==3\npure==1.0\n", 0600)
+	write(t, out, "previous", 0644)
+	digest := strings.Repeat("a", 64)
+	calls := 0
+	stub(t, func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.Method != "GET" || r.Header.Get("Authorization") != "" || r.URL.Host != "127.0.0.1:1234" {
+			t.Fatal("wrong PyPI request")
+		}
+		names := []string{"pkg-1.tar.gz", "pkg-1-cp312-cp312-manylinux_2_17_aarch64.whl", "pkg-1-cp311-cp311-manylinux_x86_64.whl"}
+		switch r.URL.Path {
+		case "/pypi/pure/1.0/json":
+			names = append(names, "pkg-1-cp312-cp312-manylinux_x86_64.whl", "pkg-1-py3-none-any.whl")
+		case "/pypi/linux/2/json":
+			names = append(names, "pkg-1-cp38-abi3-manylinux_x86_64.whl", "pkg-1-cp312-cp312-manylinux_2_17_x86_64.whl")
+		case "/pypi/source/3/json":
+		default:
+			t.Fatal(r.URL.Path)
+		}
+		var files []map[string]any
+		for _, name := range names {
+			kind, host := "bdist_wheel", "files.pythonhosted.org"
+			if strings.HasSuffix(name, ".tar.gz") {
+				kind, host = "sdist", "pypi.org"
+			}
+			files = append(files, map[string]any{"filename": name, "packagetype": kind, "url": "https://" + host + "/" + name, "digests": map[string]string{"sha256": digest}})
+		}
+		if err := json.NewEncoder(w).Encode(map[string]any{"urls": files}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	args := []string{"preload", "--ecosystem", "pip", "--input", input, "--out", out, "--pypi-base", "http://127.0.0.1:1234/pypi/"}
+	msg, _ := invoke(t, 0, "", args...)
+	contains(t, msg, "3 个依赖包", "buildexecd -egress-allow-host files.pythonhosted.org -egress-allow-host pypi.org")
+	if calls != 3 {
+		t.Fatal(calls)
+	}
+	checkPreload(t, out,
+		preloadItem{"https://files.pythonhosted.org/pkg-1-cp312-cp312-manylinux_2_17_x86_64.whl", digest},
+		preloadItem{"https://files.pythonhosted.org/pkg-1-py3-none-any.whl", digest},
+		preloadItem{"https://pypi.org/pkg-1.tar.gz", digest})
+	original := read(t, out)
+	digest = strings.ToUpper(digest)
+	invoke(t, 1, "", args...)
+	for _, bad := range []string{"flask>=2.0", "-e .", "foo==*", "https://example.test/pkg", "foo==1/../../bad"} {
+		write(t, input, "# comment\n\n"+bad, 0600)
+		_, stderr := invoke(t, 1, "", args...)
+		contains(t, stderr, "第 3 行需固定精确版本，例如 flask==3.1.0")
+	}
+	if read(t, out) != original {
+		t.Fatal("failed resolution replaced existing file")
+	}
+}
+
+func TestPreloadNPM(t *testing.T) {
+	dir := t.TempDir()
+	input, out := dir+"/package-lock.json", dir+"/preload.json"
+	const offline = "https://registry.npmjs.org/a/-/a-1.tgz"
+	const online = "http://localhost:8080/b.tgz"
+	const dev = "https://registry.npmjs.org/dev/-/dev-1.tgz"
+	const tarball = "synthetic tarball"
+	hash := sha512.Sum512([]byte(tarball))
+	short := sha256.Sum256([]byte("offline"))
+	sri := "sha256-" + base64.StdEncoding.EncodeToString(short[:])
+	lock := fmt.Sprintf(`{"lockfileVersion":3,"packages":{
+		"":{"resolved":"invalid"},
+		"node_modules/a":{"resolved":%q,"integrity":%q},
+		"node_modules/b":{"resolved":%q,"integrity":"sha512-%s"},
+		"node_modules/c":{"link":true},
+		"node_modules/d":{"resolved":%q,"integrity":%q,"dev":true},
+		"node_modules/d/node_modules/b":{"resolved":%q,"integrity":"sha512-%s"}
+	}}`, offline, sri, online, base64.StdEncoding.EncodeToString(hash[:]), dev, sri, online, base64.StdEncoding.EncodeToString(hash[:]))
+	write(t, input, lock, 0600)
+	calls := 0
+	payload := tarball
+	stub(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.String() != online || r.Header.Get("Authorization") != "" {
+			t.Fatal("unexpected request")
+		}
+		calls++
+		fmt.Fprint(w, payload)
+	})
+	args := []string{"preload", "--ecosystem", "npm", "--input", input, "--out", out}
+	msg, _ := invoke(t, 0, "", args...)
+	contains(t, msg, "2 个依赖包", "-egress-allow-host localhost -egress-allow-host registry.npmjs.org")
+	items := []preloadItem{{online, fmt.Sprintf("%x", sha256.Sum256([]byte(tarball)))}, {offline, fmt.Sprintf("%x", short)}}
+	checkPreload(t, out, items...)
+	invoke(t, 0, "", append(args, "--include-dev")...)
+	items = append(items, preloadItem{dev, fmt.Sprintf("%x", short)})
+	checkPreload(t, out, items...)
+	payload = tarball + "tampered"
+	_, stderr := invoke(t, 1, "", args...)
+	contains(t, stderr, "SHA-512", "不匹配")
+	checkPreload(t, out, items...)
+	if calls != 3 {
+		t.Fatal("duplicate download", calls)
+	}
+}
+
+func TestWheelCompatibility(t *testing.T) {
+	for _, tc := range []struct {
+		tags, python, platform string
+		compatible             bool
+	}{
+		{"py2.py3-none-any", "cp312", "manylinux", true},
+		{"cp38-abi3-manylinux2014_x86_64", "cp312", "manylinux", true},
+		{"cp313-abi3-manylinux2014_x86_64", "cp312", "manylinux", false},
+		{"cp311-cp311-linux_x86_64", "cp311", "manylinux", true},
+		{"cp312-cp312-musllinux_1_2_x86_64", "cp312", "manylinux", false},
+		{"cp312-cp312-musllinux_1_2_x86_64", "cp312", "musllinux", true},
+		{"cp312-cp312-win_amd64", "cp312", "win", false},
+		{"cp312-cp312-manylinux2014_aarch64", "cp312", "manylinux", false},
+	} {
+		file := pypiFile{PackageType: "bdist_wheel", Filename: "demo-1-" + tc.tags + ".whl"}
+		if (file.rank(tc.python, tc.platform) > 0) != tc.compatible {
+			t.Errorf("unexpected compatibility for %+v", tc)
+		}
+	}
+}
+
+func TestPreloadRejectsInvalidInputs(t *testing.T) {
+	dir := t.TempDir()
+	input, out := dir+"/lock", dir+"/out"
+	stub(t, func(w http.ResponseWriter, r *http.Request) { t.Fatal("unexpected network request") })
+	args := []string{"preload", "--ecosystem", "npm", "--input", input, "--out", out}
+	sri := "sha256-" + base64.StdEncoding.EncodeToString(make([]byte, 32))
+	for _, tc := range []struct{ url, integrity string }{
+		{"http://example.test/pkg.tgz", sri},
+		{"https://user:hidden@example.test/pkg.tgz", sri},
+		{"https://example.test/pkg.tgz?sig=hidden", sri},
+		{"https://example.test/pkg.zip", sri},
+		{"https://example.test/pkg.tgz", "sha256-YQ=="},
+		{"https://example.test/pkg.tgz", "sha512-%%"},
+		{"https://example.test/pkg.tgz", "sha1-YQ=="},
+		{"https://example.test/pkg.tgz", ""},
+	} {
+		write(t, input, fmt.Sprintf(`{"lockfileVersion":2,"packages":{"entry":{"resolved":%q,"integrity":%q}}}`, tc.url, tc.integrity), 0600)
+		_, stderr := invoke(t, 1, "", args...)
+		if strings.Contains(stderr, "hidden") {
+			t.Fatal("secret in error")
+		}
+	}
+	invoke(t, 1, "", append(args, "--ecosystem", "pip", "--pypi-base", "http://mirror.example.test")...)
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Fatal("invalid input produced a file")
+	}
+}
+
+func TestDiagnoseHints(t *testing.T) {
+	for i, tc := range []struct {
+		text, want string
+	}{
+		{"EROFS|permission denied|read-only file system", "UID 10001"},
+		{"ERR_CANDIDATE_REJECTED|livez|readyz|connection refused", "0.0.0.0:8080"},
+		{"SIGTERM|graceful shutdown|503 while draining", "退出码 0"},
+		{"ERR_MANIFEST_UNAUTHORIZED|host policy", "host-policy.json"},
+		{"could not find a version|EAI_AGAIN|ENOTFOUND|temporary failure in name resolution", "shipmate preload"},
+		{"ERR_POLICY_PROTECTED_PATH", "docs/proposals/"},
+		{"ERR_SESSION_POOL_EXHAUSTED", "bx-sessions.json"},
+	} {
+		for _, text := range strings.Split(tc.text, "|") {
+			hints := diagnoseHints(text, strings.ToUpper(text))
+			if len(hints) != 1 || !strings.Contains(hints[0], tc.want) {
+				t.Fatalf("rule %d: %v", i, hints)
+			}
+		}
+	}
+	if len(diagnoseHints("ok", "success")) != 0 {
+		t.Fatal("unexpected hint")
+	}
+}
+
+func TestDeployDiagnostics(t *testing.T) {
+	stub(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /repos/org/web", "GET /repos/org/web/actions/workflows/ci.yaml":
+			fmt.Fprint(w, `{"id":12}`)
+		case "GET /repos/org/web/branches/main":
+			fmt.Fprintf(w, `{"commit":{"sha":%q}}`, sha)
+		case "POST /v1/tasks":
+			w.WriteHeader(202)
+			fmt.Fprint(w, `{"session_id":"s1","status":"accepted"}`)
+		case "GET /v1/tasks/s1":
+			fmt.Fprintf(w, `{"status":"completed","termination":"ERR_MANIFEST_UNAUTHORIZED","escalation_detail":"Read-only file system %s","human_todo_md":"SIGTERM https://example.test/log?sig=hidden","trace":[{"node":"build","ok":false,"error_kind":"ENOTFOUND"}]}`, mockKey)
+		default:
+			t.Fatal(r.URL.Path)
+		}
+	})
+	out, _ := invoke(t, 1, "", "deploy", "--app-repo", "org/web", "--title", "test", "--api-base", githubURL, "--runtime-url", runtimeURL)
+	before, after, ok := strings.Cut(out, "排障建议：")
+	if !ok || strings.Contains(out, "hidden") || strings.Count(out, "排障建议：") != 1 {
+		t.Fatal(out)
+	}
+	contains(t, before, "termination=ERR_MANIFEST_UNAUTHORIZED", "Read-only file system", "SIGTERM")
+	contains(t, after, "UID 10001", "优雅退出", "shipmate preload", "host-policy.json")
 }

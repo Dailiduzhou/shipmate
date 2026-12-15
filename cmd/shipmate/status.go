@@ -51,6 +51,41 @@ func (c *cli) printSlots(s *statemachine.StatusReport) {
 	}
 }
 
+func statusHints(s *statemachine.StatusReport) []string {
+	var texts []string
+	failed := s.ManualRequired
+	if s.ManualRequired {
+		texts = append(texts, s.ManualRequiredReason)
+	}
+	if !s.LocalActiveHealthy {
+		texts = append(texts, s.LocalProbeDetail)
+	}
+	for _, line := range s.EventsTail {
+		var event statemachine.Event
+		if json.Unmarshal([]byte(line), &event) == nil && event.Status != "" {
+			switch strings.ToLower(event.Status) {
+			case "failure", "failed", "error":
+				failed = true
+			default:
+				continue
+			}
+		}
+		texts = append(texts, line)
+	}
+	hints := diagnoseHints(texts...)
+	if len(hints) == 0 {
+		switch {
+		case !s.LocalActiveHealthy:
+			return []string{"检查当前槽位的容器日志和 GET /readyz 响应，确认部署器使用了正确的槽位端口。"}
+		case !s.ExternalHealthy:
+			return []string{"检查 Caddy 的上游端口和外部域名，确认 GET /version 正常且 /internal/* 返回 403。"}
+		case failed:
+			return []string{"运行 shipmate status --json，核对 manual_required_reason 和 events_tail 中的失败步骤及错误码。"}
+		}
+	}
+	return hints
+}
+
 func (c *cli) status(ctx context.Context, args []string) error {
 	f := c.flags("status")
 	bin := f.String("deployer-bin", "student-deployer", "部署器路径")
@@ -83,6 +118,16 @@ func (c *cli) status(ctx context.Context, args []string) error {
 		return errReported
 	}
 	if *machine {
+		for i := range list.Tasks {
+			list.Tasks[i].Termination = c.safeText(list.Tasks[i].Termination)
+		}
+		if s != nil {
+			s.ManualRequiredReason = c.safeText(s.ManualRequiredReason)
+			s.LocalProbeDetail = c.safeText(s.LocalProbeDetail)
+			for i, line := range s.EventsTail {
+				s.EventsTail[i] = c.safeText(line)
+			}
+		}
 		raw, err := json.Marshal(map[string]any{"deployer": s, "tasks": list.Tasks})
 		if err != nil {
 			return err
@@ -97,17 +142,18 @@ func (c *cli) status(ctx context.Context, args []string) error {
 		}
 		fmt.Fprintf(c.out, "审批模式 %s  应用类型 %s\n", c.redact.RedactString(mode), c.redact.RedactString(s.AppProfile))
 		if s.ManualRequired {
-			fmt.Fprintln(c.out, "[manual_required] 自动部署已冻结", c.redact.RedactString(s.ManualRequiredReason))
+			fmt.Fprintln(c.out, "[manual_required] 自动部署已冻结", c.safeText(s.ManualRequiredReason))
 		}
 		c.printSlots(s)
 		fmt.Fprintf(c.out, "本地健康=%t  外部健康=%t  /internal/* 403=%t\n", s.LocalActiveHealthy, s.ExternalHealthy, s.ExternalInternalBlocked)
+		c.printHints(statusHints(s))
 	}
 	if list.Tasks != nil {
 		fmt.Fprintln(c.out, "近期 Agent 任务")
 		w := tabwriter.NewWriter(c.out, 0, 2, 2, ' ', 0)
 		fmt.Fprintln(w, "session_id\trepo\tstatus\ttermination\tpr_number")
 		for _, t := range list.Tasks {
-			fmt.Fprintln(w, c.redact.RedactString(fmt.Sprintf("%s\t%s\t%s\t%s\t%d", t.SessionID, t.Repo, t.Status, t.Termination, t.number())))
+			fmt.Fprintln(w, c.safeText(fmt.Sprintf("%s\t%s\t%s\t%s\t%d", t.SessionID, t.Repo, t.Status, t.Termination, t.number())))
 		}
 		return w.Flush()
 	}

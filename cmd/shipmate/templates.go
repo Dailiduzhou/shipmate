@@ -1,6 +1,9 @@
 package main
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+)
 
 func (o initOptions) templates(stack string) map[string]string {
 	test := map[string]string{"python": "python3 -m compileall .", "go": "go vet ./... && go test ./...", "node": "npm test --if-present", "unknown": "test -f Dockerfile"}[stack]
@@ -14,7 +17,7 @@ func (o initOptions) templates(stack string) map[string]string {
 	}
 	render := strings.NewReplacer("@APP@", o.id, "@REPO@", strings.ToLower(o.app), "@MODE@", o.mode, "@PROFILE@", o.profile,
 		"@TEST@", test, "@META@", meta, "@GATE@", gate, "@NEEDS@", needs, "@DOMAIN@", o.domain)
-	return map[string]string{
+	files := map[string]string{
 		"app/.github/workflows/ci.yaml":            render.Replace(ciWorkflow),
 		"app/.github/workflows/image-publish.yaml": render.Replace(imageWorkflow),
 		"ops/.github/workflows/release.yaml":       render.Replace(releaseWorkflow),
@@ -22,7 +25,22 @@ func (o initOptions) templates(stack string) map[string]string {
 		"host/config/prod-cfg-v1.yaml":             config,
 		"NEXT_STEPS.md":                            o.nextSteps(),
 	}
+	if o.blue != 0 {
+		files["host/deployer.env"] = fmt.Sprintf(deployerEnv, o.stateRoot, o.id, o.blue, o.green)
+	}
+	return files
 }
+
+const deployerEnv = `STUDENT_DEPLOYER_STATE_DIR=%[1]s
+STUDENT_DEPLOYER_LOCK_FILE=%[1]s/deployer.lock
+STUDENT_DEPLOYER_HOST_POLICY=/etc/shipmate/%[2]s/host-policy.json
+STUDENT_DEPLOYER_PROFILE_CONF=/etc/shipmate/%[2]s/profile.conf
+STUDENT_DEPLOYER_CONFIG_DIR=/etc/shipmate/%[2]s/config
+STUDENT_DEPLOYER_CADDYFILE=/etc/shipmate/%[2]s/Caddyfile
+STUDENT_DEPLOYER_COMPOSE_PREFIX=%[2]s-
+STUDENT_DEPLOYER_SLOT_PORT_BLUE=%[3]d
+STUDENT_DEPLOYER_SLOT_PORT_GREEN=%[4]d
+`
 
 const hostProfile = `tls_mode=http
 # 同源策略采用 caddyctl 的精确来源列表
@@ -358,12 +376,7 @@ jq --arg hash "$hash" '.ops_scripts_sha256["scripts/backup-db.sh"] = $hash' ops/
 mv policy.tmp ops/policies/host-policy.json
 ~~~`
 	}
-	return strings.NewReplacer("@APP@", o.id, "@APPREPO@", o.app, "@OPS@", o.ops, "@MODE@", o.mode, "@PROFILE@", o.profile,
-		"@DIR@", shellQuote(o.dir), "@OUT@", shellQuote(o.out), "@DOMAIN@", o.domain, "@DB@", db, "@APPROVAL@", approval, "@PRESET@", preset, "@MIGRATION@", migration).Replace(`# @APP@ · @PROFILE@ · @MODE@
-
-## 1. 安装工作流
-
-从运行 init 的目录开始。准备两个已有 main 分支的仓库，应用源码已推送至 @APPREPO@。配置 GITHUB_TOKEN、SHIPMATE_RUNTIME_URL 和 SHIPMATE_RUNTIME_API_KEY_FILE，确保 gh 可访问两个仓库。只把各自的工作流提交到对应仓库。以下命令为首次安装创建两个 PR。
+	install := `从运行 init 的目录开始。准备两个已有 main 分支的仓库，应用源码已推送至 @APPREPO@。配置 GITHUB_TOKEN、SHIPMATE_RUNTIME_URL 和 SHIPMATE_RUNTIME_API_KEY_FILE，确保 gh 可访问两个仓库。只把各自的工作流提交到对应仓库。以下命令为首次安装创建两个 PR。
 
 ~~~bash
 set -euo pipefail
@@ -385,7 +398,32 @@ for pair in app:@APPREPO@ ops:@OPS@; do
   git -C "$work/$kind" push -u origin setup/shipmate
   gh pr create -R "$repo" --head setup/shipmate --base main --title "Install Shipmate workflows" --body "Review workflow permissions"
 done
-~~~
+~~~`
+	if o.apply {
+		install = `审查并合并 @APPREPO@ 与 @OPS@ 的 shipmate/init 接入 PR。已跳过的仓库无需重复提交。配置 GITHUB_TOKEN、SHIPMATE_RUNTIME_URL 和 SHIPMATE_RUNTIME_API_KEY_FILE。在运行 init 的目录准备运维仓。
+
+~~~bash
+set -euo pipefail
+shipmate doctor
+out=@OUT@
+work=$(mktemp -d)
+gh repo clone @OPS@ "$work/ops" -- --branch main
+~~~`
+	}
+	hostDir, slotArgs, envInstall, envNote := "/etc/student-app", "", "", ""
+	if o.blue != 0 {
+		hostDir = "/etc/shipmate/" + o.id
+		slotArgs = fmt.Sprintf(" --slot-ports %d:%d --state-root %s", o.blue, o.green, o.stateRoot)
+		envInstall = "sudo install -D -m 0644 host/deployer.env " + hostDir + "/deployer.env\n"
+		envNote = "为该应用的部署器服务设置 EnvironmentFile=" + hostDir + "/deployer.env。运行 status 和 rollback 时也要加载同一份环境变量。"
+	}
+	return strings.NewReplacer("@APP@", o.id, "@APPREPO@", o.app, "@OPS@", o.ops, "@MODE@", o.mode, "@PROFILE@", o.profile,
+		"@HOSTDIR@", hostDir, "@SLOTS@", slotArgs, "@ENVINSTALL@", envInstall, "@ENVNOTE@", envNote,
+		"@DIR@", shellQuote(o.dir), "@OUT@", shellQuote(o.out), "@DOMAIN@", o.domain, "@DB@", db, "@APPROVAL@", approval, "@PRESET@", preset, "@MIGRATION@", migration).Replace(`# @APP@ · @PROFILE@ · @MODE@
+
+## 1. 安装工作流
+
+` + install + `
 
 合并两份工作流。在 @OPS@ 启用不可变发布，设置 Actions Secret STUDENT_APP_READER_TOKEN，授予应用仓 Actions 只读权限。@APPROVAL@
 
@@ -395,7 +433,7 @@ release.yaml 进入 main 后，在同一终端执行。三个 ID 必须大于 0�
 
 ~~~bash
 set -euo pipefail
-shipmate init --dir @DIR@ --out @OUT@ --app-repo @APPREPO@ --ops-repo @OPS@ --app-id @APP@ --mode @MODE@ --profile @PROFILE@ --domain @DOMAIN@ --resolve-github
+shipmate init --dir @DIR@ --out @OUT@ --app-repo @APPREPO@ --ops-repo @OPS@ --app-id @APP@ --mode @MODE@ --profile @PROFILE@ --domain @DOMAIN@@SLOTS@ --resolve-github
 cd "$out"
 ~~~
 
@@ -408,18 +446,20 @@ git -C "$work/ops" switch -c setup/policy origin/main
 mkdir -p "$work/ops/policies"
 cp ops/policies/host-policy.json "$work/ops/policies/"
 git -C "$work/ops" add policies/host-policy.json
-git -C "$work/ops" commit -m "Bind production policy"
-git -C "$work/ops" push -u origin setup/policy
-gh pr create -R @OPS@ --head setup/policy --base main --title "Bind production policy" --body "Review host policy"
+if ! git -C "$work/ops" diff --cached --quiet; then
+  git -C "$work/ops" commit -m "Bind production policy"
+  git -C "$work/ops" push -u origin setup/policy
+  gh pr create -R @OPS@ --head setup/policy --base main --title "Bind production policy" --body "Review host policy"
+fi
 ~~~
 
-合并策略 PR。将已审核的策略与 host 目录同步到装好 student-deployer、Docker、Caddy 和宿主模板的生产机。在该机的输出目录运行。
+如有策略 PR，先合并。将已审核的策略与 host 目录同步到装好 student-deployer、Docker、Caddy 和宿主模板的生产机。在该机的输出目录运行。@ENVNOTE@
 
 ~~~bash
 set -euo pipefail
-sudo install -D -m 0644 ops/policies/host-policy.json /etc/student-app/host-policy.json
-sudo install -D -m 0644 host/profile.conf /etc/student-app/profile.conf
-sudo install -D -m 0644 host/config/prod-cfg-v1.yaml /etc/student-app/config/prod-cfg-v1.yaml
+@ENVINSTALL@sudo install -D -m 0644 ops/policies/host-policy.json @HOSTDIR@/host-policy.json
+sudo install -D -m 0644 host/profile.conf @HOSTDIR@/profile.conf
+sudo install -D -m 0644 host/config/prod-cfg-v1.yaml @HOSTDIR@/config/prod-cfg-v1.yaml
 ~~~
 
 ## 3. 提交应用改造与发布

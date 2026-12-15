@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Dailiduzhou/shipmate/internal/atomicfile"
 	"github.com/Dailiduzhou/shipmate/internal/schema"
 )
 
@@ -151,6 +152,29 @@ type initOptions struct {
 	*repositories
 	id, profile, domain, dir, out string
 	appID, opsID, workflowID      string
+	stateRoot                     string
+	blue, green                   uint64
+	apply                         bool
+}
+
+func (o *initOptions) configureSlots(ports string) error {
+	if ports == "" && o.stateRoot == "" {
+		return nil
+	}
+	blue, green, _ := strings.Cut(ports, ":")
+	b, errB := strconv.ParseUint(blue, 10, 16)
+	g, errG := strconv.ParseUint(green, 10, 16)
+	if errB != nil || errG != nil || b < 1024 || g < 1024 || b == g {
+		return errors.New("--slot-ports 需指定两个不同的 1024..65535 端口，例如 18180:18181")
+	}
+	o.blue, o.green = b, g
+	if o.stateRoot == "" {
+		o.stateRoot = "/var/lib/shipmate/" + o.id
+	}
+	if !regexp.MustCompile(`^/[a-zA-Z0-9_./-]+$`).MatchString(o.stateRoot) || filepath.Clean(o.stateRoot) != o.stateRoot {
+		return errors.New("--state-root 需为规范的绝对目录路径，仅允许字母、数字、_、-、. 和 /")
+	}
+	return nil
 }
 
 func (o *initOptions) resolve(ctx context.Context, g *api) error {
@@ -163,7 +187,9 @@ func (o *initOptions) resolve(ctx context.Context, g *api) error {
 		return err
 	}
 	w, err := g.GetWorkflow(ctx, o.ops, "release.yaml")
-	if err != nil {
+	// GetWorkflow returns the HTTP status in the error text. Only first-time
+	// onboarding may proceed without an existing release workflow.
+	if err != nil && !(o.apply && strings.HasSuffix(err.Error(), " HTTP 404")) {
 		return err
 	}
 	o.appID, o.opsID, o.workflowID = strconv.FormatInt(app.ID, 10), strconv.FormatInt(ops.ID, 10), strconv.FormatInt(w.ID, 10)
@@ -201,6 +227,9 @@ func (c *cli) initApp(ctx context.Context, args []string) error {
 	f.StringVar(&o.opsID, "ops-repo-id", "0", "运维仓数字 ID")
 	f.StringVar(&o.workflowID, "release-workflow-id", "0", "发布工作流数字 ID")
 	resolve := f.Bool("resolve-github", false, "从 GitHub 读取仓库和工作流 ID")
+	f.BoolVar(&o.apply, "apply", false, "解析 GitHub ID 并在应用仓和运维仓创建接入 PR")
+	ports := f.String("slot-ports", "", "隔离蓝绿槽位端口，例如 18180:18181")
+	f.StringVar(&o.stateRoot, "state-root", "", "与 --slot-ports 配合使用，默认 /var/lib/shipmate/<app-id>")
 	if err := parse(f, args); err != nil {
 		return err
 	}
@@ -213,6 +242,9 @@ func (c *cli) initApp(ctx context.Context, args []string) error {
 	if o.id == "" {
 		o.id = defaultID(o.app)
 	}
+	if err := o.configureSlots(*ports); err != nil {
+		return err
+	}
 	scan, err := scanAppDir(o.dir)
 	if err != nil {
 		return err
@@ -223,8 +255,9 @@ func (c *cli) initApp(ctx context.Context, args []string) error {
 			o.profile = "postgres-app"
 		}
 	}
-	if *resolve {
-		g, err := c.connect(auth, false)
+	var g *api
+	if *resolve || o.apply {
+		g, err = c.connect(auth, false)
 		if err != nil {
 			return err
 		}
@@ -236,7 +269,7 @@ func (c *cli) initApp(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(c.out, "应用 %s  技术栈 %s  profile=%s  mode=%s\n", o.id, scan.stack, o.profile, o.mode)
+	fmt.Fprintf(c.out, "应用 %s  技术栈 %s  profile=%s  mode=%s\n", c.redact.RedactString(o.id), scan.stack, o.profile, o.mode)
 	missing := false
 	for _, key := range checks {
 		status := "已有"
@@ -254,7 +287,57 @@ func (c *cli) initApp(ctx context.Context, args []string) error {
 	if err = writeTemplates(o.out, files); err != nil {
 		return err
 	}
-	fmt.Fprintln(c.out, "下一步请看", filepath.Join(o.out, "NEXT_STEPS.md"))
+	fmt.Fprintln(c.out, "下一步请看", c.redact.RedactString(filepath.Join(o.out, "NEXT_STEPS.md")))
+	if o.apply {
+		if o.workflowID == "0" {
+			fmt.Fprintln(c.out, "运维仓尚无 release.yaml，release_workflow_id 暂为 0。合并运维仓 PR 后请重新运行 shipmate init --resolve-github，并提交更新后的 host-policy.json。")
+		}
+		if err := c.onboard(ctx, g, o.app, files, "app/.github/workflows/ci.yaml", "app/.github/workflows/image-publish.yaml"); err != nil {
+			return err
+		}
+		return c.onboard(ctx, g, o.ops, files, "ops/.github/workflows/release.yaml", "ops/policies/host-policy.json")
+	}
+	return nil
+}
+
+func (c *cli) onboard(ctx context.Context, g *api, repo string, files map[string]string, names ...string) error {
+	const branch = "shipmate/init"
+	base, err := g.GetBranchHeadSHA(ctx, repo, "main")
+	if err != nil {
+		return err
+	}
+	// Compare against the exact commit used for the branch. Avoid an empty PR
+	// (and an orphan branch) when main already has every requested file.
+	changed := false
+	for _, name := range names {
+		_, path, _ := strings.Cut(name, "/")
+		blob, old, err := g.GetFileContent(ctx, repo, path, base)
+		if err != nil {
+			return err
+		}
+		data := []byte(files[name])
+		if bytes.Equal(old, data) {
+			continue
+		}
+		if !changed {
+			if err := g.CreateBranch(ctx, repo, branch, base); err != nil {
+				return err
+			}
+			changed = true
+		}
+		if _, err := g.PutFileContent(ctx, repo, path, branch, "接入 Shipmate "+path, data, blob); err != nil {
+			return err
+		}
+	}
+	if !changed {
+		fmt.Fprintln(c.out, c.redact.RedactString(repo), "main 已包含接入配置，跳过 PR")
+		return nil
+	}
+	pr, err := g.CreatePR(ctx, repo, "接入 Shipmate", branch, "main", "请审查工作流权限和部署配置。")
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(c.out, "接入 PR", c.safeText(pr.URL))
 	return nil
 }
 
@@ -278,22 +361,7 @@ func writeTemplates(out string, files map[string]string) error {
 				return fmt.Errorf("输出路径不是普通目录 %s", dir)
 			}
 		}
-		f, err := os.CreateTemp(dir, ".shipmate-*")
-		if err != nil {
-			return err
-		}
-		_, err = f.WriteString(data)
-		if err == nil {
-			err = f.Chmod(0644)
-		}
-		if closeErr := f.Close(); err == nil {
-			err = closeErr
-		}
-		if err == nil {
-			err = os.Rename(f.Name(), filepath.Join(out, name))
-		}
-		if err != nil {
-			os.Remove(f.Name())
+		if err := atomicfile.Write(filepath.Join(out, name), []byte(data), 0644); err != nil {
 			return err
 		}
 	}

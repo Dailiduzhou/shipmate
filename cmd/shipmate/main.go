@@ -28,8 +28,9 @@ func run(args []string, in io.Reader, out, errOut io.Writer) int {
 	c.redact.RegisterCanary(os.Getenv("GITHUB_TOKEN"), os.Getenv("SHIPMATE_RUNTIME_API_KEY"), os.Getenv("STUDENT_DEPLOYER_GITHUB_TOKEN"))
 	commands := map[string]func(context.Context, []string) error{
 		"doctor": c.doctor, "init": c.initApp, "deploy": c.deploy, "release": c.release, "status": c.status, "rollback": c.rollback,
+		"preload": c.preload,
 	}
-	const usage = "用法：shipmate doctor | init | deploy | release | status | rollback  （子命令加 --help 查看参数）"
+	const usage = "用法：shipmate doctor | init | deploy | release | status | rollback | preload  （子命令加 --help 查看参数）"
 	if len(args) == 0 || commands[args[0]] == nil {
 		if len(args) > 0 && (args[0] == "help" || args[0] == "-h" || args[0] == "--help") {
 			fmt.Fprintln(out, usage)
@@ -47,9 +48,16 @@ func run(args []string, in io.Reader, out, errOut io.Writer) int {
 		return exit.ExitCode()
 	}
 	if !errors.Is(err, errReported) {
-		fmt.Fprintln(errOut, c.redact.RedactString(err.Error()))
+		fmt.Fprintln(errOut, c.safeText(err.Error()))
 	}
 	return 1
+}
+
+// Strip signed query strings before displaying API-provided text.
+var urlQuery = regexp.MustCompile(`(?i)(https?://[^\s"<>?]+)\?[^\s"<>]*`)
+
+func (c *cli) safeText(text string) string {
+	return c.redact.RedactString(urlQuery.ReplaceAllString(text, "$1"))
 }
 
 var errReported = errors.New("检查失败")

@@ -113,7 +113,7 @@ func (c *cli) followTask(ctx context.Context, r *api, sid, repo string, interval
 					line += fmt.Sprintf(" %s=%v", k, v)
 				}
 			}
-			fmt.Fprintln(c.out, c.redact.RedactString(line))
+			fmt.Fprintln(c.out, c.safeText(line))
 			if n, ok := row["pr_number"].(float64); ok {
 				pr = int(n)
 			}
@@ -130,12 +130,23 @@ func (c *cli) followTask(ctx context.Context, r *api, sid, repo string, interval
 				fmt.Fprintf(c.out, "成功 %s\n审查并合并应用 PR，待 image-publish.yaml 成功后执行 shipmate release --app-repo %s --ops-repo <owner/name>\n", link, repo)
 				return nil
 			}
-			fmt.Fprintln(c.out, "termination="+c.redact.RedactString(t.Termination))
+			fmt.Fprintln(c.out, "termination="+c.safeText(t.Termination))
 			for _, s := range []string{t.Detail, t.Todo} {
 				if s != "" {
-					fmt.Fprintln(c.out, c.redact.RedactString(s))
+					fmt.Fprintln(c.out, c.safeText(s))
 				}
 			}
+			texts := []string{t.Termination, t.Detail, t.Todo}
+			for _, row := range t.Trace {
+				if row["ok"] != true {
+					texts = append(texts, fmt.Sprint(row))
+				}
+			}
+			hints := diagnoseHints(texts...)
+			if len(hints) == 0 {
+				hints = []string{"用上方的 session_id 查找 Runtime 任务记录，核对最后失败的步骤和 error_kind。"}
+			}
+			c.printHints(hints)
 			return errReported
 		}
 		if !pending && (t.Status == "ci_pending" || t.Termination == "ci_pending") && pr > 0 {
