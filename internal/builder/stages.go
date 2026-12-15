@@ -99,6 +99,12 @@ func (e *Executor) buildStage(j *job) error {
 	if e.hasModuleProxy() {
 		buildArgv = append(buildArgv, "--opt", "build-arg:GOPROXY_URL=file:///workspace/.shipmate-goproxy")
 	}
+	if e.hasPipWheelhouse() {
+		buildArgv = append(buildArgv, "--opt", "build-arg:PIP_FIND_LINKS=/workspace/.shipmate-pip-wheels")
+	}
+	if e.hasNpmTarballs() {
+		buildArgv = append(buildArgv, "--opt", "build-arg:NPM_TARBALL_DIR=/workspace/.shipmate-npm-tarballs")
+	}
 	res, err := e.runner.Run(j.ctx, buildArgv, e.cfg.JobBudget)
 	j.capture(res)
 	if err != nil {

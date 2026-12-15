@@ -64,6 +64,21 @@ class BuiltinSkillsTest(unittest.TestCase):
                              "GET /version", "app_id", "source_sha", "build_id", "SIGTERM", "503"):
                     self.assertIn(term, content)
 
+    def test_web_skills_use_readonly_offline_dependencies(self):
+        registry = build_default_registry()
+        for name, arg, install in (
+            ("containerize-python-web", "PIP_FIND_LINKS",
+             'pip install --no-cache-dir --no-index --find-links="${PIP_FIND_LINKS}" -r requirements.txt'),
+            ("containerize-node-web", "NPM_TARBALL_DIR",
+             'npm install --offline --no-audit --no-fund --omit=dev "${NPM_TARBALL_DIR}"/*.tgz'),
+        ):
+            with self.subTest(skill=name):
+                content = registry.get(name).content
+                self.assertIn(f'ARG {arg}=""', content)
+                self.assertIn("RUN --mount=type=bind,target=/workspace,ro", content)
+                self.assertIn(install, content)
+                self.assertIn("仅在 CI 且参数为空时可联网", content)
+
 
 class RegistrationTest(unittest.TestCase):
     def test_register_and_get(self):

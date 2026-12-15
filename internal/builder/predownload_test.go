@@ -224,6 +224,64 @@ func TestOfflineModuleFiles(t *testing.T) {
 	}
 }
 
+func TestPipWheelName(t *testing.T) {
+	const base = "https://files.pythonhosted.org/packages/"
+	const wheel = "flask-3.1.0-py3-none-any.whl"
+	for raw, want := range map[string]string{
+		base + "a/b/" + wheel: wheel,
+		"https://pypi.tuna.tsinghua.edu.cn/packages/Flask-3.1.tar.gz": "Flask-3.1.tar.gz",
+		"https://mirrors.aliyun.com/pypi/a_1.whl":                     "a_1.whl",
+		"https://mirrors.cloud.tencent.com/pypi/a.whl":                "a.whl",
+		"https://pypi.org/a.tar.gz":                                   "a.tar.gz",
+		"https://files.pythonhosted.org.invalid/a.whl":                "",
+		"http://pypi.org/a.whl":                                       "",
+		base + wheel + "?signature=x":                                 "",
+		base + wheel + "#hash":                                        "",
+		base + "../" + wheel:                                          "",
+		base + "a..b.whl":                                             "",
+		base + "a%2Fb.whl":                                            "",
+		base + "a%5Cb.whl":                                            "",
+		base + "a%20b.whl":                                            "",
+		base + ".hidden.whl":                                          "",
+		base + "a.zip":                                                "",
+		base + "a.py":                                                 "",
+	} {
+		if got := pipWheelName(PreloadArtifact{URL: raw}); got != want {
+			t.Errorf("pipWheelName(%q) = %q, want %q", raw, got, want)
+		}
+	}
+}
+
+func TestNpmTarballName(t *testing.T) {
+	const base = "https://registry.npmjs.org/"
+	const mirror = "https://registry.npmmirror.com/npm/"
+	const pkg = "pkg/-/pkg-1.0.0.tgz"
+	for raw, want := range map[string]string{
+		base + pkg:                 "pkg-1.0.0.tgz",
+		base + "@scope/" + pkg:     "scope__pkg-1.0.0.tgz",
+		mirror + pkg:               "pkg-1.0.0.tgz",
+		mirror + "@a.b_c-1/" + pkg: "a.b_c-1__pkg-1.0.0.tgz",
+		"https://mirrors.cloud.tencent.com/npm/" + pkg:    "pkg-1.0.0.tgz",
+		"https://mirrors.huaweicloud.com/repo/npm/" + pkg: "pkg-1.0.0.tgz",
+		"https://private.invalid/" + pkg:                  "",
+		"http://registry.npmjs.org/" + pkg:                "",
+		base + pkg + "?signature=x":                       "",
+		base + pkg + "#hash":                              "",
+		mirror + "../" + pkg:                              "",
+		base + "%2e%2e/" + pkg:                            "",
+		base + "@bad%20scope/" + pkg:                      "",
+		base + "@scope/-/pkg.tgz":                         "",
+		base + "pkg/pkg.tgz":                              "",
+		base + "pkg/-/pkg.tar.gz":                         "",
+		base + "pkg/-/pkg..tgz":                           "",
+		base + "pkg/-/.pkg.tgz":                           "",
+	} {
+		if got := npmTarballName(PreloadArtifact{URL: raw}); got != want {
+			t.Errorf("npmTarballName(%q) = %q, want %q", raw, got, want)
+		}
+	}
+}
+
 func checkCachedArtifact(t *testing.T, cachePath, target string, want []byte) {
 	t.Helper()
 	info, err := os.Lstat(cachePath)

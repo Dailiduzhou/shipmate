@@ -65,6 +65,7 @@ type BuildExecutor interface {
    - Linux 构建节点安装 `rootlesskit`、BuildKit 与 Docker，并为 buildexecd 的非特权账号配置 user namespace、subuid 与 subgid。每个作业以 `rootlesskit --net=none --port-driver=none --pidns` 启动独立 `buildkitd`；OCI worker 的 `host` 指该无网命名空间，不是宿主网络。基础镜像和依赖须预置，试构建缓存与 `main` 发布缓存不混用。
    - OCI 镜像的 `reference` 匹配 `^[a-z][a-z0-9_-]{0,31}$` 时，按清单摘要绑定到同名 BuildKit 上下文，并传入大写名称加 `_IMAGE` 的构建参数（`-` 转为 `_`），如 `GOLANG_IMAGE=golang`、`PYTHON_IMAGE=python`、`NODE_IMAGE=node`。
    - 受信预下载清单中来自 `proxy.golang.org` 或 `goproxy.cn` 的公开 Go 模块文件（`.info`、`.mod`、`.zip`）经摘要校验后放入保留路径 `.shipmate-goproxy`，通过只读挂载离线编译。清单须包含构建依赖的模块文件，以及 `go.sum` 中历史版本的 `.mod` 文件。
+   - 公开 PyPI 源及镜像的 `.whl`、`.tar.gz` 经 SHA256 校验后硬链接至 `.shipmate-pip-wheels`（`PIP_FIND_LINKS=/workspace/.shipmate-pip-wheels`），npm 的 `.tgz` 硬链接至 `.shipmate-npm-tarballs`（`NPM_TARBALL_DIR=/workspace/.shipmate-npm-tarballs`）。`@scope/pkg` 的文件名加 `scope__` 前缀。同名同摘要去重，同名异摘要在启动 BuildKit 前失败。仅命中对应包时传入构建参数，Dockerfile 用 `RUN --mount=type=bind,target=/workspace,ro` 离线安装。
    - 临时 PostgreSQL 为每个作业生成独立口令，迁移和服务分别只挂载 `app_migrator` 和 `app_rw` 对应文件。容器名仅使用作业 ID 前 32 位，审计与回收标签使用完整 ID。
    - 若需预下载新增语言依赖，仅在独立无秘密预下载阶段经 `buildexecd` 内置受控正向代理访问白名单包源（限制域名、方法 `GET/HEAD`、响应大小上限，禁跨域重定向），并在 `net.Dialer.Control` 层对 DNS 解析后的最终目标 IP 强制阻断：
      - 代理由 `-egress-listen` 指定回环 IP 字面量监听，`-egress-allow-host` 逐项配置精确域名，`-egress-max-response-bytes` 限制单次响应大小（默认 64 MiB）。缺项或监听非回环地址时启动失败。客户端使用 absolute-form GET/HEAD。`-egress-timeout` 限制预下载与监听代理的单次上游请求时长（含响应体，默认 `5m`，须大于零）。已知长度的 GET 直接流式转发，未知长度的响应在限额内缓冲后转发。

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -66,6 +67,102 @@ func (e *Executor) hasModuleProxy() bool {
 	return false
 }
 
+var (
+	pipArchive = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*\.(whl|tar\.gz)$`)
+	npmArchive = regexp.MustCompile(`^/(?:[A-Za-z0-9._-]+/)*(?:@([A-Za-z0-9._-]+)/)?[A-Za-z0-9._-]+/-/([A-Za-z0-9][A-Za-z0-9._-]*\.tgz)$`)
+)
+
+func publicArchiveURL(artifact PreloadArtifact) *url.URL {
+	u, err := url.Parse(artifact.URL)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
+		strings.Contains(u.Path, "..") || strings.HasSuffix(u.Path, "/") || strings.Contains(strings.ToLower(u.RawPath), "%2f") {
+		return nil
+	}
+	return u
+}
+
+func pipWheelName(artifact PreloadArtifact) string {
+	u := publicArchiveURL(artifact)
+	if u == nil {
+		return ""
+	}
+	switch u.Host {
+	case "files.pythonhosted.org", "pypi.tuna.tsinghua.edu.cn", "mirrors.aliyun.com", "mirrors.cloud.tencent.com", "pypi.org":
+		if name := path.Base(u.Path); pipArchive.MatchString(name) {
+			return name
+		}
+	}
+	return ""
+}
+
+func npmTarballName(artifact PreloadArtifact) string {
+	u := publicArchiveURL(artifact)
+	if u == nil {
+		return ""
+	}
+	switch u.Host {
+	case "registry.npmjs.org", "registry.npmmirror.com", "mirrors.cloud.tencent.com", "mirrors.huaweicloud.com":
+		match := npmArchive.FindStringSubmatch(u.Path)
+		if match == nil {
+			return ""
+		}
+		if match[1] != "" {
+			return match[1] + "__" + match[2]
+		}
+		return match[2]
+	}
+	return ""
+}
+
+func (e *Executor) hasPipWheelhouse() bool {
+	for _, artifact := range e.cfg.Predownloads {
+		if pipWheelName(artifact) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Executor) hasNpmTarballs() bool {
+	for _, artifact := range e.cfg.Predownloads {
+		if npmTarballName(artifact) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// 保留目录必须新建，仅对本次作业内同名同摘要的链接去重。
+func (e *Executor) linkPredownloads(root, dir string, nameOf func(PreloadArtifact) string) error {
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		return err
+	}
+	linked := make(map[string]string)
+	for _, artifact := range e.cfg.Predownloads {
+		name := nameOf(artifact)
+		if name == "" {
+			continue
+		}
+		if digest, ok := linked[name]; ok {
+			if digest != artifact.SHA256 {
+				return fmt.Errorf("predownload filename collision: %s", name)
+			}
+			continue
+		}
+		dst := filepath.Join(dir, name)
+		if parent := filepath.Dir(dst); parent != dir {
+			if err := os.MkdirAll(parent, 0o700); err != nil {
+				return err
+			}
+		}
+		if err := os.Link(filepath.Join(root, artifact.SHA256), dst); err != nil {
+			return err
+		}
+		linked[name] = artifact.SHA256
+	}
+	return nil
+}
+
 func (e *Executor) predownloadStage(j *job) error {
 	if len(e.cfg.Predownloads) == 0 && len(e.cfg.OCIImages) == 0 {
 		return nil
@@ -89,22 +186,18 @@ func (e *Executor) predownloadStage(j *job) error {
 		}
 	}
 	if e.hasModuleProxy() {
-		dir := filepath.Join(j.dir, "context", ".shipmate-goproxy")
-		if err := os.Mkdir(dir, 0o700); err != nil {
+		if err := e.linkPredownloads(root, filepath.Join(j.dir, "context", ".shipmate-goproxy"), modulePath); err != nil {
 			return err
 		}
-		for _, artifact := range e.cfg.Predownloads {
-			name := modulePath(artifact)
-			if name == "" {
-				continue
-			}
-			dst := filepath.Join(dir, name)
-			if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
-				return err
-			}
-			if err := os.Link(filepath.Join(root, artifact.SHA256), dst); err != nil {
-				return err
-			}
+	}
+	if e.hasPipWheelhouse() {
+		if err := e.linkPredownloads(root, filepath.Join(j.dir, "context", ".shipmate-pip-wheels"), pipWheelName); err != nil {
+			return err
+		}
+	}
+	if e.hasNpmTarballs() {
+		if err := e.linkPredownloads(root, filepath.Join(j.dir, "context", ".shipmate-npm-tarballs"), npmTarballName); err != nil {
+			return err
 		}
 	}
 	for _, image := range e.cfg.OCIImages {

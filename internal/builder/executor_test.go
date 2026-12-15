@@ -2,9 +2,13 @@ package builder
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -719,6 +723,126 @@ func TestNamedOCIImageBindings(t *testing.T) {
 				!containsPair(build, "--opt", "context:"+tc.ref+"=oci-layout:"+tc.ref+"@sha256:"+digest) ||
 				!containsPair(build, "--opt", "build-arg:"+tc.arg+"="+tc.ref) {
 				t.Fatalf("missing OCI binding: %v", build)
+			}
+		})
+	}
+}
+
+// 以 URL 路径作为上游响应体，让同名不同路径的归档具有不同摘要。
+func newOfflineBuild(t *testing.T, urls ...string) (*Executor, *fakeRunner, *job) {
+	t.Helper()
+	ex, runner, _ := newTestExecutor(t)
+	upstream := &stubRegistryTransport{responses: make(map[string]stubRegistryResponse)}
+	for _, raw := range urls {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := []byte(u.Path)
+		upstream.responses[u.Path] = stubRegistryResponse{status: http.StatusOK, body: body}
+		ex.cfg.Predownloads = append(ex.cfg.Predownloads, PreloadArtifact{
+			URL: raw, SHA256: fmt.Sprintf("%x", sha256.Sum256(body)),
+		})
+	}
+	proxy, err := NewEgressProxy(EgressProxyConfig{
+		AllowedHosts:     []string{"files.pythonhosted.org", "registry.npmjs.org", "proxy.golang.org"},
+		MaxResponseBytes: 1024, Transport: upstream,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ex.cfg.EgressProxy = proxy
+	j := &job{ctx: context.Background(), id: JobID(strings.Repeat("a", 64)), dir: t.TempDir(), preset: webPreset(), image: "candidate/web"}
+	if err := os.Mkdir(filepath.Join(j.dir, "context"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return ex, runner, j
+}
+
+func TestOfflineDependencyBuild(t *testing.T) {
+	const wheel = "flask-3.1.0-py3-none-any.whl"
+	const tarball = "pkg-1.0.0.tgz"
+	const mod = "example.org/pkg/@v/v1.0.0.mod"
+	archives := []struct{ host, path, dir, name string }{
+		{"files.pythonhosted.org", "/packages/" + wheel, ".shipmate-pip-wheels", wheel},
+		{"registry.npmjs.org", "/@scope/pkg/-/" + tarball, ".shipmate-npm-tarballs", "scope__" + tarball},
+		{"registry.npmjs.org", "/pkg/-/" + tarball, ".shipmate-npm-tarballs", tarball},
+		{"proxy.golang.org", "/" + mod, ".shipmate-goproxy", mod},
+	}
+	var urls []string
+	for _, a := range archives {
+		urls = append(urls, "https://"+a.host+a.path)
+	}
+	// 每项声明两次，下载和目录硬链接都应去重。
+	ex, runner, j := newOfflineBuild(t, slices.Concat(urls, urls)...)
+	if err := ex.buildStage(j); err != nil {
+		t.Fatal(err)
+	}
+	upstream := ex.cfg.EgressProxy.client.Transport.(*stubRegistryTransport)
+	if got := upstream.calls.Load(); int(got) != len(archives) {
+		t.Errorf("upstream calls = %d, want %d", got, len(archives))
+	}
+	for i, a := range archives {
+		dir := filepath.Join(j.dir, "context", a.dir)
+		if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != 0o700 {
+			t.Fatalf("directory %s: %v %v", dir, info, err)
+		}
+		checkCachedArtifact(t, filepath.Join(j.dir, "content", ex.cfg.Predownloads[i].SHA256),
+			filepath.Join(dir, a.name), []byte(a.path))
+	}
+	var build []string
+	for _, argv := range runner.argv() {
+		if argv[0] == "buildctl" {
+			build = argv
+		}
+	}
+	for _, arg := range []string{
+		"build-arg:PIP_FIND_LINKS=/workspace/.shipmate-pip-wheels",
+		"build-arg:NPM_TARBALL_DIR=/workspace/.shipmate-npm-tarballs",
+		"build-arg:GOPROXY_URL=file:///workspace/.shipmate-goproxy",
+	} {
+		if !containsPair(build, "--opt", arg) {
+			t.Errorf("missing --opt %s in %v", arg, build)
+		}
+	}
+}
+
+func TestOfflineBuildKeepsSignedArchivesPrivate(t *testing.T) {
+	ex, runner, j := newOfflineBuild(t,
+		"https://files.pythonhosted.org/a.whl?signature=private",
+		"https://registry.npmjs.org/pkg/-/pkg.tgz?signature=private",
+		"https://proxy.golang.org/example.org/pkg/@v/v1.0.0.mod")
+	if err := ex.buildStage(j); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(filepath.Join(j.dir, "context"))
+	if err != nil || len(entries) != 1 || entries[0].Name() != ".shipmate-goproxy" {
+		t.Fatalf("unexpected context entries: %v %v", entries, err)
+	}
+	for _, argv := range runner.argv() {
+		if argv[0] == "buildctl" {
+			if !containsPair(argv, "--opt", "build-arg:GOPROXY_URL=file:///workspace/.shipmate-goproxy") ||
+				containsPrefix(argv, "build-arg:PIP_FIND_LINKS=") || containsPrefix(argv, "build-arg:NPM_TARBALL_DIR=") {
+				t.Fatalf("unexpected build arguments: %v", argv)
+			}
+			return
+		}
+	}
+	t.Fatal("buildctl did not run")
+}
+
+func TestOfflineDependencyCollisionStopsBeforeBuildkit(t *testing.T) {
+	for _, tc := range []struct{ name, first, second string }{
+		{"pip", "https://files.pythonhosted.org/a/pkg.whl", "https://files.pythonhosted.org/b/pkg.whl"},
+		{"npm", "https://registry.npmjs.org/@scope/pkg/-/pkg.tgz", "https://registry.npmjs.org/npm/@scope/pkg/-/pkg.tgz"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ex, runner, j := newOfflineBuild(t, tc.first, tc.second)
+			if err := ex.buildStage(j); err == nil || !strings.Contains(err.Error(), "filename collision") {
+				t.Fatalf("expected filename collision, got %v", err)
+			}
+			if calls := runner.argv(); len(calls) > 0 {
+				t.Fatalf("started build despite collision: %v", calls)
 			}
 		})
 	}

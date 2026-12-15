@@ -95,7 +95,14 @@ def builtin_skills() -> tuple[Skill, ...]:
             content="规程：containerize-python-web（只读，FastAPI / Flask / stdlib）\n"
                     + _WEB_CONTRACT.format(
                         image_arg="ARG PYTHON_IMAGE=python:3.12-slim",
-                        build="构建阶段安装依赖，运行阶段只复制应用和运行依赖，禁写字节码缓存。"),
+                        build=(
+                            '构建阶段声明 ARG PIP_FIND_LINKS=""。有依赖时将 requirements.txt 复制到工作目录，'
+                            "用 RUN --mount=type=bind,target=/workspace,ro 只读挂载构建上下文。"
+                            'PIP_FIND_LINKS 非空时执行 pip install --no-cache-dir --no-index '
+                            '--find-links="${PIP_FIND_LINKS}" -r requirements.txt，缺包即失败。'
+                            "仅在 CI 且参数为空时可联网执行 pip install --no-cache-dir -r requirements.txt。"
+                            "运行阶段只复制应用和运行依赖，禁写字节码缓存。"
+                        )),
             read_only=True,
         ),
         Skill(
@@ -105,7 +112,14 @@ def builtin_skills() -> tuple[Skill, ...]:
             content="规程：containerize-node-web（只读，Node.js / TypeScript，Express / Nest / Next / http）\n"
                     + _WEB_CONTRACT.format(
                         image_arg="ARG NODE_IMAGE=node:22-alpine",
-                        build="按锁文件安装依赖并编译，运行阶段只复制运行产物和生产依赖。"),
+                        build=(
+                            '构建阶段声明 ARG NPM_TARBALL_DIR=""。有依赖时将 package.json 和锁文件复制到工作目录，'
+                            "用 RUN --mount=type=bind,target=/workspace,ro 只读挂载构建上下文。"
+                            "NPM_TARBALL_DIR 非空时执行 npm install --offline --no-audit --no-fund "
+                            '--omit=dev "${NPM_TARBALL_DIR}"/*.tgz，缺包即失败。'
+                            "仅在 CI 且参数为空时可联网按锁文件安装依赖。"
+                            "编译后，运行阶段只复制运行产物和生产依赖。"
+                        )),
             read_only=True,
         ),
         Skill(
