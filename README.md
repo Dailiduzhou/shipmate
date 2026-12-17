@@ -28,7 +28,7 @@ shipmate init --apply --dir examples/node-starter --app-repo "$APP_REPO" \
 
 在 Linux 主机上用 `scripts/bootstrap.sh --profile web-stateless --mode solo --with-controlplane --app-repo "$APP_REPO" --dry-run` 预览，核对后去掉 `--dry-run` 执行。
 
-自举完成后，在宿主上用 root 安装或升级控制面二进制。`sudo shipmate host install --release v1.1.0` 从 GitHub Release 下载与主机架构对应的控制面安装包，核对摘要后替换 `broker`、`buildexecd`、`student-deployer` 和 `student-notifier`，并写入运行时镜像引用；安装前在运行的服务会重启并确认保持运行，未运行的服务保持不变。主机无法访问 GitHub 时，先把安装包上传到宿主，再运行 `sudo shipmate host install --bundle <安装包> --sha256 <发布页上的摘要>`。加上 `--dry-run` 只打印安装计划。
+自举完成后，在宿主上用 root 安装或升级控制面二进制。`sudo shipmate host install --release v1.1.0` 从 GitHub Release 下载与主机架构对应的控制面安装包，核对摘要后替换 `broker`、`buildexecd`、`student-deployer` 和 `student-notifier`，并写入运行时镜像引用；安装前在运行的服务会重启并确认保持运行，未运行的服务保持不变。安装包里每个文件的目标架构必须与宿主一致，否则在替换前退出。安装全程持有宿主级锁，另一个安装正在进行时直接退出。主机无法访问 GitHub 时，先把安装包上传到宿主，再运行 `sudo shipmate host install --bundle <安装包> --sha256 <发布页上的摘要>`。加上 `--dry-run` 只打印安装计划。
 
 用 [`scripts/generate-oci-spec.py`](scripts/generate-oci-spec.py) 生成基础镜像清单。第三方依赖用 `shipmate preload --ecosystem pip` 或 `shipmate preload --ecosystem npm`，通过 `--input` 指定锁定版本的依赖文件，`--out` 指定输出清单。将清单交给 `buildexecd` 预下载，详见 [Node 示例](examples/node-starter/README.md)。
 

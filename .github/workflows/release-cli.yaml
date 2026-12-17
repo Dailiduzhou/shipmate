@@ -67,21 +67,32 @@ jobs:
           if-no-files-found: error
 
   image:
-    runs-on: ubuntu-24.04
+    # 每种架构在自己的原生 Runner 上构建，运行时镜像随后合并为多平台索引。
     permissions: { contents: read }
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@11bd71901bbeb5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
       - name: Build runtime image
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          docker build -f tools/agent-runtime/Dockerfile -t shipmate-agent-runtime:ci .
-          docker save -o runtime-image.tar shipmate-agent-runtime:ci
+          docker build --platform "linux/$ARCH" -f tools/agent-runtime/Dockerfile -t "shipmate-agent-runtime:$ARCH" .
+          docker save -o "runtime-image-$ARCH.tar" "shipmate-agent-runtime:$ARCH"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: runtime-image
-          path: runtime-image.tar
+          name: runtime-image-${{ matrix.arch }}
+          path: runtime-image-${{ matrix.arch }}.tar
           if-no-files-found: error
 
   publish:
@@ -94,9 +105,13 @@ jobs:
         with:
           name: shipmate-cli
           path: dist
-      - uses: actions/download-artifact@d3f86a106a0bac45b97a628896c90dbdf5c8093
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: runtime-image
+          name: runtime-image-amd64
+          path: image
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: runtime-image-arm64
           path: image
       - name: Push runtime image
         env:
@@ -105,12 +120,24 @@ jobs:
           set -euo pipefail
           image="ghcr.io/${GITHUB_REPOSITORY,,}/shipmate-agent-runtime"
           printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker load -i image/runtime-image.tar
-          docker tag shipmate-agent-runtime:ci "$image:$GITHUB_REF_NAME"
-          docker push "$image:$GITHUB_REF_NAME"
-          digest=$(docker buildx imagetools inspect "$image:$GITHUB_REF_NAME" --format '{{json .Manifest}}' \
-            | python3 -c 'import json, sys; print(json.load(sys.stdin)["digest"])')
-          printf '%s@%s\n' "$image" "$digest" > dist/runtime-image.txt
+          for arch in amd64 arm64; do
+            docker load -i "image/runtime-image-$arch.tar"
+            docker tag "shipmate-agent-runtime:$arch" "$image:$GITHUB_REF_NAME-$arch"
+            docker push "$image:$GITHUB_REF_NAME-$arch"
+          done
+          docker buildx imagetools create -t "$image:$GITHUB_REF_NAME" \
+            "$image:$GITHUB_REF_NAME-amd64" "$image:$GITHUB_REF_NAME-arm64"
+          docker buildx imagetools inspect "$image:$GITHUB_REF_NAME" --format '{{json .Manifest}}' > index.json
+          python3 - index.json "$image" <<'PY'
+          import json, sys
+          index = json.load(open(sys.argv[1], encoding="utf-8"))
+          platforms = {f"{m['platform']['os']}/{m['platform']['architecture']}" for m in index["manifests"]}
+          missing = {"linux/amd64", "linux/arm64"} - platforms
+          if missing:
+              sys.exit(f"runtime image index is missing platforms: {sorted(missing)}")
+          with open("dist/runtime-image.txt", "w", encoding="utf-8") as out:
+              out.write(f"{sys.argv[2]}@{index['digest']}\n")
+          PY
       - name: Verify archives and publish release
         working-directory: dist
         env:

@@ -44,6 +44,7 @@ class HostInstallCliTest(unittest.TestCase):
     def test_invalid_invocations_exit_two(self):
         for args in (("host",), ("host", "install"), ("host", "install", "--release", "v1/../x"),
                      ("host", "install", "--bundle", "b.tar.gz"),
+                     ("host", "install", "--release", "v1.0.0", "--sha256", "a" * 64),
                      ("host", "install", "--release", "v1.0.0", "--bundle", "b.tar.gz",
                       "--sha256", "a" * 64)):
             with self.subTest(args=args):

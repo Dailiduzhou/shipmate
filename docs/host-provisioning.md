@@ -102,7 +102,7 @@ sudo shipmate host install --bundle shipmate-control-linux-amd64.tar.gz \
   --sha256 "$(grep ' shipmate-control-linux-amd64.tar.gz$' SHA256SUMS | cut -d' ' -f1)"
 ```
 
-安装命令把 `broker`、`buildexecd` 放到 `/opt/shipmate-rt/bin/`，把 `student-deployer`、`student-notifier` 放到 `/usr/local/bin/`，属主 root，权限 0755，并为 `buildexecd` 设置沙箱受控出口所需的 `cap_net_admin`。原二进制保存在 `/opt/shipmate-rt/bin/prev/`；安装后有服务未能保持运行时，安装命令会恢复原二进制并以非零状态退出。
+安装命令把 `broker`、`buildexecd` 放到 `/opt/shipmate-rt/bin/`，把 `student-deployer`、`student-notifier` 放到 `/usr/local/bin/`，属主 root，权限 0755，并为 `buildexecd` 设置沙箱受控出口所需的 `cap_net_admin`。安装前在运行的服务会重启并确认保持运行，未运行的服务保持不变。`--sha256` 只用于 `--bundle`，与 `--release` 同时指定时报用法错误。安装包内文件的目标架构与宿主不一致时，安装命令在替换前退出。原二进制保存在 `/opt/shipmate-rt/bin/prev/`；镜像拉取、文件替换或服务健康检查失败时，安装命令恢复原二进制和原镜像引用，并报告每一步的恢复结果。
 
 `bootstrap.sh` 只安装 systemd 单元与目录结构；二进制与文件能力由本步骤提供，
 缺失时 `student-deployer.timer` 会启动失败并在日志中明确提示。

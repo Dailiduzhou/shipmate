@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"debug/elf"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"os"
@@ -28,20 +30,29 @@ const (
 	hostOldRef   = "ghcr.io/example/shipmate-agent-runtime@sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
 )
 
+var (
+	errHostPull    = errors.New("unknown manifest")
+	errHostMasked  = errors.New("Unit is masked")
+	errHostRestart = errors.New("systemctl: transport failed")
+)
+
 type fakeHostOps struct {
-	uid       int
-	assets    map[string][]byte
-	fetched   []string
-	pulled    []string
-	pullErr   error
-	setcaps   []string
-	getcapErr error
-	restarted []string
-	up        map[string]bool
-	crashes   map[string]bool // 重启后退出运行
-	loops     map[string]bool // 重启后仍显示运行，但自动重启计数持续增加
-	counts    map[string]int
-	tick      int
+	uid         int
+	assets      map[string][]byte
+	fetched     []string
+	pulled      []string
+	pullErr     error
+	setcaps     []string
+	getcapErr   error // 只影响第一次查询：新二进制的权限设置失败，恢复旧版本后恢复正常
+	getcapsSeen map[string]int
+	restartErr  error // 每次重启都返回的错误
+	restarted   []string
+	up          map[string]bool
+	activeErr   map[string]error // 查询这些单元的运行状态时返回的错误
+	crashes     map[string]bool  // 重启后退出运行
+	loops       map[string]bool  // 重启后仍显示运行，但自动重启计数持续增加
+	counts      map[string]int
+	tick        int
 }
 
 func (o *fakeHostOps) euid() int { return o.uid }
@@ -66,7 +77,8 @@ func (o *fakeHostOps) setcap(path string) error {
 }
 
 func (o *fakeHostOps) getcap(path string) (string, error) {
-	if o.getcapErr != nil {
+	o.getcapsSeen[path]++
+	if o.getcapErr != nil && o.getcapsSeen[path] == 1 {
 		return "", o.getcapErr
 	}
 	for _, done := range o.setcaps {
@@ -79,24 +91,27 @@ func (o *fakeHostOps) getcap(path string) (string, error) {
 
 func (o *fakeHostOps) restart(_ context.Context, unit string) error {
 	o.restarted = append(o.restarted, unit)
-	o.counts[unit] = 0
-	if o.crashes[unit] {
-		o.up[unit] = false
-		o.counts[unit]++
+	o.counts[unit]++
+	if o.restartErr != nil {
+		return o.restartErr
 	}
+	o.up[unit] = !(o.crashes[unit] && o.counts[unit] == 1)
 	return nil
 }
 
 func (o *fakeHostOps) active(_ context.Context, unit string) (bool, error) {
+	if err := o.activeErr[unit]; err != nil {
+		return false, err
+	}
 	return o.up[unit], nil
 }
 
 func (o *fakeHostOps) restarts(_ context.Context, unit string) (int, error) {
-	if o.loops[unit] {
+	if o.loops[unit] && o.counts[unit] == 1 {
 		o.tick++
 		return o.tick, nil
 	}
-	return o.counts[unit], nil
+	return 0, nil
 }
 
 type hostFixture struct {
@@ -123,8 +138,10 @@ func newHostFixture(t *testing.T) *hostFixture {
 			t.Fatal(err)
 		}
 	}
-	ops := &fakeHostOps{assets: map[string][]byte{}, up: map[string]bool{}, counts: map[string]int{}}
-	return &hostFixture{paths, ops, &hostInstaller{paths: paths, ops: ops, settle: 0, poll: time.Millisecond, patience: 20 * time.Millisecond}}
+	paths.lockFile = filepath.Join(t.TempDir(), "host-install.lock")
+	ops := &fakeHostOps{assets: map[string][]byte{}, up: map[string]bool{}, counts: map[string]int{}, getcapsSeen: map[string]int{}}
+	lock := func() (func(), error) { return lockHostInstall(paths.lockFile) }
+	return &hostFixture{paths, ops, &hostInstaller{paths: paths, ops: ops, lock: lock, settle: 0, poll: time.Millisecond, patience: 20 * time.Millisecond}}
 }
 
 type hostEntry struct {
@@ -134,9 +151,23 @@ type hostEntry struct {
 
 func (e hostEntry) content() []byte {
 	if e.data == nil {
-		return []byte(e.name)
+		return hostElf(runtime.GOARCH, e.name)
 	}
 	return e.data
+}
+
+// hostElf 生成带指定处理器架构的最小 ELF 文件，payload 附在文件头之后。
+func hostElf(goarch, payload string) []byte {
+	machine := elf.EM_X86_64
+	if goarch == "arm64" {
+		machine = elf.EM_AARCH64
+	}
+	buf := new(bytes.Buffer)
+	for _, word := range []any{[]byte{0x7f, 'E', 'L', 'F', 2, 1, 1, 0}, make([]byte, 8), uint16(2), machine, uint32(1),
+		uint64(0), uint64(0), uint64(0), uint32(0), uint16(64), uint16(56), uint16(0), uint16(64), uint16(0), uint16(0)} {
+		binary.Write(buf, binary.LittleEndian, word)
+	}
+	return append(buf.Bytes(), []byte(payload)...)
 }
 
 func hostTar(t *testing.T, entries []hostEntry) []byte {
@@ -203,7 +234,7 @@ func hostReleaseOptions() hostOptions {
 func hostInstalledContents() map[string][]byte {
 	files := map[string][]byte{}
 	for _, name := range hostBinaries {
-		files[name] = []byte(name)
+		files[name] = hostElf(runtime.GOARCH, name)
 	}
 	return files
 }
@@ -302,13 +333,14 @@ func TestHostInstallFromRelease(t *testing.T) {
 func TestHostInstallRejectsBadArguments(t *testing.T) {
 	digest := strings.Repeat("a", 64)
 	for name, args := range map[string][]string{
-		"两种来源都未指定": {},
-		"同时指定两种来源": {"--release", hostTestTag, "--bundle", "b.tar.gz", "--sha256", digest},
-		"本地包缺少摘要":  {"--bundle", "b.tar.gz"},
-		"非法版本标签":   {"--release", "v1/../x"},
-		"非法仓库名":    {"--release", hostTestTag, "--source-repo", "../x"},
-		"非法摘要":     {"--bundle", "b.tar.gz", "--sha256", "abc"},
-		"镜像引用没有摘要": {"--release", hostTestTag, "--runtime-image", "ghcr.io/x:latest"},
+		"两种来源都未指定":              {},
+		"同时指定两种来源":              {"--release", hostTestTag, "--bundle", "b.tar.gz", "--sha256", digest},
+		"本地包缺少摘要":               {"--bundle", "b.tar.gz"},
+		"非法版本标签":                {"--release", "v1/../x"},
+		"非法仓库名":                 {"--release", hostTestTag, "--source-repo", "../x"},
+		"非法摘要":                  {"--bundle", "b.tar.gz", "--sha256", "abc"},
+		"镜像引用没有摘要":              {"--release", hostTestTag, "--runtime-image", "ghcr.io/x:latest"},
+		"release 与 sha256 同时指定": {"--release", hostTestTag, "--sha256", digest},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var out bytes.Buffer
@@ -387,7 +419,7 @@ func TestHostInstallRejectsInvalidBundles(t *testing.T) {
 	escape := slices.Clone(valid)
 	escape[0] = hostEntry{"../" + hostBinaries[0], "", nil}
 	tampered := slices.Clone(valid)
-	tampered[0] = hostEntry{hostBinaries[0], "", []byte("tampered " + hostBinaries[0])}
+	tampered[0] = hostEntry{hostBinaries[0], "", hostElf(runtime.GOARCH, "tampered "+hostBinaries[0])}
 	dropped := hostBinariesExcept(hostBinaries[3])
 	cases := map[string]struct {
 		archive []byte
@@ -457,7 +489,7 @@ func TestHostInstallRollsBackWhenAUnitCannotStayUp(t *testing.T) {
 			arrange(fx.ops)
 			old := fx.seed(t)
 			_, err := fx.run(t, hostReleaseOptions())
-			if err == nil || !strings.Contains(err.Error(), "已恢复原二进制") {
+			if err == nil || !strings.Contains(err.Error(), "已恢复原版本") {
 				t.Fatalf("错误为 %v，期望回退提示", err)
 			}
 			hostExpectFiles(t, fx, old, 0o755)
@@ -472,7 +504,7 @@ func TestHostInstallRollsBackWhenSetcapFails(t *testing.T) {
 	fx.publishArchive(t, hostArchive(t, valid, valid))
 	fx.ops.getcapErr = errors.New("operation not permitted")
 	_, err := fx.run(t, hostReleaseOptions())
-	if err == nil || !strings.Contains(err.Error(), "已恢复原二进制") {
+	if err == nil || !strings.Contains(err.Error(), "已恢复原版本") {
 		t.Fatalf("错误为 %v，期望回退提示", err)
 	}
 	hostExpectFiles(t, fx, old, 0o755)
@@ -558,8 +590,13 @@ func TestHostInstallRuntimeImage(t *testing.T) {
 		publish(t, fx)
 		writeRef(t, fx, hostOldRef)
 		fx.ops.pullErr = errors.New("unknown manifest")
-		if _, err := fx.run(t, hostReleaseOptions()); err == nil || !strings.Contains(err.Error(), "未改写镜像引用") {
+		old := fx.seed(t)
+		if _, err := fx.run(t, hostReleaseOptions()); err == nil || !strings.Contains(err.Error(), "未安装任何内容") {
 			t.Fatalf("错误为 %v，期望拉取失败", err)
+		}
+		hostExpectFiles(t, fx, old, 0o755)
+		if _, err := os.Stat(filepath.Join(fx.paths.binDir, "prev")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("镜像拉取失败时不应替换或备份二进制")
 		}
 		if got, _ := hostRead(t, fx.paths.imageFile); !strings.Contains(got, hostOldRef) {
 			t.Errorf("镜像引用被改写为 %q", got)
@@ -572,7 +609,7 @@ func TestHostInstallRuntimeImage(t *testing.T) {
 		publish(t, fx)
 		writeRef(t, fx, hostOldRef)
 		fx.ops.crashes = map[string]bool{hostRuntimeUnit: true}
-		if _, err := fx.run(t, hostReleaseOptions()); err == nil || !strings.Contains(err.Error(), "已恢复原镜像引用") {
+		if _, err := fx.run(t, hostReleaseOptions()); err == nil || !strings.Contains(err.Error(), "已恢复原版本") {
 			t.Fatalf("错误为 %v，期望恢复原镜像引用", err)
 		}
 		if got, _ := hostRead(t, fx.paths.imageFile); !strings.Contains(got, hostOldRef) {
