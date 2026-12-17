@@ -17,8 +17,8 @@
 
 | 模块 | 代码入口 | 已实现能力 | 当前使用条件与边界 |
 | --- | --- | --- | --- |
-| **引导式 CLI** | [`cmd/shipmate/`](../cmd/shipmate/main.go) | 7 个子命令：`doctor`（工具与连通性诊断）、`init`（7 项契约扫描、脚手架生成、`--apply` 自动提双仓接入 PR、`--slot-ports` 同机多应用隔离）、`preload`（`pip` / `npm` 锁定依赖解析并写入 `0600` SHA-256 预下载清单）、`deploy`（自动解析仓库/基线并流式跟踪 Agent 与 CI）、`release`（校验 `candidate.json` 并生成/提交 `requests/prod.json`）、`status`（中文看板）、`rollback`（二次确认回滚）。 | `deploy` 与 `status` 异常时自动输出 7 类中文排障建议，不改变 `status --json` 结构。 |
-| **CLI 预编译分发** | [`.github/workflows/release-cli.yaml`](../.github/workflows/release-cli.yaml) | 推送 `v*` 标签触发 `go vet` + `-race` 测试，交叉编译 macOS / Linux 的 `amd64` / `arm64` 静态二进制与 `SHA256SUMS`；独立发布 Job 禁 `actions/checkout`，校验 `sha256sum -c` 后创建 Release。 | 已本地验证四平台交叉编译、归档与 `actionlint`；首个线上 Release 待推送 `v*` 标签触发。 |
+| **引导式 CLI** | [`cmd/shipmate/`](../cmd/shipmate/main.go) | 8 个子命令：`doctor`（工具与连通性诊断）、`init`（7 项契约扫描、脚手架生成、`--apply` 自动提双仓接入 PR、`--slot-ports` 同机多应用隔离）、`preload`（`pip` / `npm` 锁定依赖解析并写入 `0600` SHA-256 预下载清单）、`host install`（root 安装或升级控制面二进制并写入运行时镜像引用，已在真实宿主完成一次安装）、`deploy`（自动解析仓库/基线并流式跟踪 Agent 与 CI）、`release`（校验 `candidate.json` 并生成/提交 `requests/prod.json`）、`status`（中文看板）、`rollback`（二次确认回滚）。 | `deploy` 与 `status` 异常时自动输出 7 类中文排障建议，不改变 `status --json` 结构。 |
+| **CLI 预编译分发** | [`.github/workflows/release-cli.yaml`](../.github/workflows/release-cli.yaml) | 推送 `v*` 标签触发 `go vet` + `-race` 测试，交叉编译 macOS / Linux 的 `amd64` / `arm64` 静态二进制与 `SHA256SUMS`，同时构建 Linux `amd64` / `arm64` 的控制面安装包（`broker`、`buildexecd`、`student-deployer`、`student-notifier` 与 `manifest.json`），并把 Agent 运行时镜像推送到 GHCR、把固定摘要写入 `runtime-image.txt`；独立发布 Job 禁 `actions/checkout`，校验 `sha256sum -c` 后创建 Release。 | 已本地验证四平台交叉编译、归档与 `actionlint`；首个线上 Release 待推送 `v*` 标签触发。 |
 | **隔离构建与离线依赖** | [`cmd/buildexecd/`](../cmd/buildexecd/main.go)、[`internal/builder/`](../internal/builder/predownload.go) | `rootlesskit --net=none` 断网构建；预下载代理支持流式大层下载、SHA-256 持久化缓存与私网/元数据拨号阻断；支持 `-preset-mode postgres\|stateless` 及通用命名 OCI 镜像绑定（`GOLANG_IMAGE` / `PYTHON_IMAGE` / `NODE_IMAGE`）；支持 Go（`GOPROXY_URL`）、PyPI（`PIP_FIND_LINKS`）、npm（`NPM_TARBALL_DIR`，作用域包自动扁平化防冲突）三类离线依赖物化，同名异摘要 Fail-Closed。 | 离线依赖须使用精确版本锁与适配 `RUN --mount=type=bind,target=/workspace,ro` 的 Dockerfile；npm 默认跳过开发依赖（可加 `--include-dev`）。 |
 | **受限 Broker** | [`cmd/broker/`](../cmd/broker/main.go)、[`internal/gitops/`](../internal/gitops/workspace.go) | 仅暴露 4 动作（`repo.read`、`sandbox.build`、`proposal.submit`、`ci.read`）；内存 Git Data API 构树与二次复验；支持 `BROKER_REPO_FULL_NAME` 管理任意仓库名；工作区白名单覆盖 Go / Python / Node / TS 与静态资源，硬拦截 `.github/**`、`CODEOWNERS`、`policies/**`、`.env*`、`secrets/`。 | 单实例管理单一目标应用仓；受保护控制路径变更必须由人工审查合入。 |
 | **Agent 运行时** | [`agent/`](../agent/adapters/runtime_host.py)、[`agent/skillruntime/builtin.py`](../agent/skillruntime/builtin.py) | 自托管与云托管双后端；内置 4 个只读容器化/自修技能（Go / Python / Node / CI 自修，含离线 `PIP_FIND_LINKS` / `NPM_TARBALL_DIR` 约定）；支持 `auto_skills` 与动态 `build_preset`；Broker 400 补丁拒绝返回结构诊断并在步内重试；提供鉴权只读端点 `GET /v1/tasks` 与 `GET /v1/tasks/<session_id>`。 | 需预先配置模型 API Key、Broker mTLS 客户端证书与 `buildexecd` 会话令牌池。 |
@@ -69,8 +69,8 @@
 
 | 项目 | 当前状况 |
 | --- | --- |
-| **基础设施前提** | 从零独立上线仍需 Linux 主机、Docker、Caddy、两个 GitHub 仓库、GitHub 令牌与模型 API Key；CLI 预编译包仅含客户端，控制面二进制需单独安装。 |
+| **基础设施前提** | 从零独立上线仍需 Linux 主机、Docker、Caddy、两个 GitHub 仓库、GitHub 令牌与模型 API Key；命令行客户端与控制面安装包由同一个发布工作流产出。 |
 | **复杂项目依赖** | Python 源码包（sdist）在断网阶段若需本地编译，镜像还须包含编译工具链；npm 构建若依赖 devDependencies 需显式加 `--include-dev`。 |
-| **待补实机验证** | 尚未在全新空白 Ubuntu 主机上完整实跑一次 `bootstrap.sh --profile web-stateless --mode solo --with-controlplane`（当前通过 `--dry-run` 预演）；尚未实测带第三方 npm 依赖的 `package-lock.json` 断网构建；尚未推送首个 `v*` 标签验证线上 Release 归档。 |
+| **待补实机验证** | 尚未在全新空白 Ubuntu 主机上完整实跑一次 `bootstrap.sh --profile web-stateless --mode solo --with-controlplane`（当前通过 `--dry-run` 预演）；尚未实测带第三方 npm 依赖的 `package-lock.json` 断网构建；尚未推送首个 `v*` 标签验证线上 Release 归档（控制面安装包与运行时镜像的发布也依赖这次触发）。 |
 | **同机多应用运维** | `shipmate init --slot-ports` 已生成隔离 `host/deployer.env`，但多应用的 systemd 单元注册与 Caddy 多域名入口仍由管理员手工维护。 |
 | **交互界面** | 暂无 Web UI；任务进度与中文排障在 CLI 查看，代码审查、CI 与发布历史在 GitHub 查看。 |

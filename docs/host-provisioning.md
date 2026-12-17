@@ -89,23 +89,20 @@ curl -fsSL https://mirrors.aliyun.com/golang/go1.23.4.linux-amd64.tar.gz -o /tmp
 tar -C /usr/local -xzf /tmp/go.tgz && rm -f /tmp/go.tgz && export PATH=/usr/local/go/bin:$PATH
 ```
 
-拉取源码并构建四个二进制：
+安装或升级四个控制面二进制。主机能访问 GitHub 时，用 root 从 Release 安装：
 
 ```bash
-# github.com 直连 TLS 不稳时用镜像 tarball（与 git clone 等价）
-mkdir -p /opt/shipmate-src
-curl -fsSL "https://镜像加速源/https://github.com/Dailiduzhou/shipmate/archive/refs/heads/main.tar.gz" \
-  | tar -C /opt/shipmate-src --strip-components=1 -xz
-# 或直连：git clone https://github.com/Dailiduzhou/shipmate.git /opt/shipmate-src
-cd /opt/shipmate-src
-for c in broker buildexecd deployer notifier; do
-  go build -trimpath -o /usr/local/bin/student-$c ./cmd/$c
-done
-chmod 0755 /usr/local/bin/student-*
-# buildexecd 需要宿主侧 CAP_NET_ADMIN 装配沙箱受控出口（veth + 白名单代理）
-setcap cap_net_admin=+ep /usr/local/bin/student-buildexecd
-getcap /usr/local/bin/student-buildexecd
+sudo shipmate host install --release v1.1.0
 ```
+
+主机无法访问 GitHub 时，先下载对应架构的 `shipmate-control-linux-<arch>.tar.gz` 和 `SHA256SUMS`，把两个文件上传到宿主，再运行：
+
+```bash
+sudo shipmate host install --bundle shipmate-control-linux-amd64.tar.gz \
+  --sha256 "$(grep ' shipmate-control-linux-amd64.tar.gz$' SHA256SUMS | cut -d' ' -f1)"
+```
+
+安装命令把 `broker`、`buildexecd` 放到 `/opt/shipmate-rt/bin/`，把 `student-deployer`、`student-notifier` 放到 `/usr/local/bin/`，属主 root，权限 0755，并为 `buildexecd` 设置沙箱受控出口所需的 `cap_net_admin`。原二进制保存在 `/opt/shipmate-rt/bin/prev/`；安装后有服务未能保持运行时，安装命令会恢复原二进制并以非零状态退出。
 
 `bootstrap.sh` 只安装 systemd 单元与目录结构；二进制与文件能力由本步骤提供，
 缺失时 `student-deployer.timer` 会启动失败并在日志中明确提示。

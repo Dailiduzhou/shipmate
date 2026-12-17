@@ -1,4 +1,4 @@
-name: Release shipmate CLI
+name: Release shipmate CLI and control plane
 
 on:
   push:
@@ -36,6 +36,28 @@ jobs:
             tar -czf "dist/$name.tar.gz" -C dist shipmate
             mv dist/shipmate "dist/$name"
           done
+      - name: Build and package control plane
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            export GOOS=linux GOARCH="$arch"
+            mkdir "dist/control-$arch"
+            for pair in broker:broker buildexecd:buildexecd deployer:student-deployer notifier:student-notifier; do
+              go build -mod=readonly -trimpath -ldflags="-s -w" -o "dist/control-$arch/${pair#*:}" "./cmd/${pair%%:*}"
+            done
+            (
+              cd "dist/control-$arch"
+              printf '{"version":"%s","files":{"broker":"%s","buildexecd":"%s","student-deployer":"%s","student-notifier":"%s"}}\n' \
+                "$GITHUB_REF_NAME" \
+                "$(sha256sum broker | cut -d' ' -f1)" \
+                "$(sha256sum buildexecd | cut -d' ' -f1)" \
+                "$(sha256sum student-deployer | cut -d' ' -f1)" \
+                "$(sha256sum student-notifier | cut -d' ' -f1)" > manifest.json
+              tar -czf "../shipmate-control-linux-$arch.tar.gz" broker buildexecd student-deployer student-notifier manifest.json
+            )
+          done
           cd dist
           sha256sum shipmate-*.tar.gz > SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -44,16 +66,51 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  image:
+    runs-on: ubuntu-24.04
+    permissions: { contents: read }
+    steps:
+      - uses: actions/checkout@11bd71901bbeb5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build runtime image
+        run: |
+          set -euo pipefail
+          docker build -f tools/agent-runtime/Dockerfile -t shipmate-agent-runtime:ci .
+          docker save -o runtime-image.tar shipmate-agent-runtime:ci
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: runtime-image
+          path: runtime-image.tar
+          if-no-files-found: error
+
   publish:
-    needs: build
+    needs: [build, image]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
-    permissions: { contents: write }
+    permissions: { contents: write, packages: write }
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: shipmate-cli
           path: dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b97a628896c90dbdf5c8093
+        with:
+          name: runtime-image
+          path: image
+      - name: Push runtime image
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}/shipmate-agent-runtime"
+          printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker load -i image/runtime-image.tar
+          docker tag shipmate-agent-runtime:ci "$image:$GITHUB_REF_NAME"
+          docker push "$image:$GITHUB_REF_NAME"
+          digest=$(docker buildx imagetools inspect "$image:$GITHUB_REF_NAME" --format '{{json .Manifest}}' \
+            | python3 -c 'import json, sys; print(json.load(sys.stdin)["digest"])')
+          printf '%s@%s\n' "$image" "$digest" > dist/runtime-image.txt
       - name: Verify archives and publish release
         working-directory: dist
         env:
@@ -62,4 +119,4 @@ jobs:
           set -euo pipefail
           sha256sum -c SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --generate-notes shipmate-*.tar.gz SHA256SUMS
+            --verify-tag --generate-notes shipmate-*.tar.gz SHA256SUMS runtime-image.txt

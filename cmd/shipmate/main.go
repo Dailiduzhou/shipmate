@@ -28,9 +28,9 @@ func run(args []string, in io.Reader, out, errOut io.Writer) int {
 	c.redact.RegisterCanary(os.Getenv("GITHUB_TOKEN"), os.Getenv("SHIPMATE_RUNTIME_API_KEY"), os.Getenv("STUDENT_DEPLOYER_GITHUB_TOKEN"))
 	commands := map[string]func(context.Context, []string) error{
 		"doctor": c.doctor, "init": c.initApp, "deploy": c.deploy, "release": c.release, "status": c.status, "rollback": c.rollback,
-		"preload": c.preload,
+		"preload": c.preload, "host": c.hostInstall,
 	}
-	const usage = "用法：shipmate doctor | init | deploy | release | status | rollback | preload  （子命令加 --help 查看参数）"
+	const usage = "用法：shipmate doctor | init | deploy | release | status | rollback | preload | host install  （子命令加 --help 查看参数）"
 	if len(args) == 0 || commands[args[0]] == nil {
 		if len(args) > 0 && (args[0] == "help" || args[0] == "-h" || args[0] == "--help") {
 			fmt.Fprintln(out, usage)
@@ -49,6 +49,9 @@ func run(args []string, in io.Reader, out, errOut io.Writer) int {
 	}
 	if !errors.Is(err, errReported) {
 		fmt.Fprintln(errOut, c.safeText(err.Error()))
+	}
+	if errors.Is(err, errUsage) {
+		return 2
 	}
 	return 1
 }
